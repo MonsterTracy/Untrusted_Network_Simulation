@@ -28,7 +28,7 @@ REUSED_AUDIT_READERS = (
     'configs/paper/tom-backbone-study-v1.json',
 )
 
-# 仅接受已核对的 SHA-256 校验函数原样抽取；每项同时绑定审计旧字节与当前新字节。
+# 仅接受已核对的等价重构；每项同时绑定审计旧字节与当前新字节。
 READER_REFACTOR_SHA256 = {
     'werewolf/artifact_io/canonical.py': (
         '5063a6f47906fa7beb3183abc8d85faaa277d42173402e472d05d879b9a0f3f6',
@@ -36,6 +36,9 @@ READER_REFACTOR_SHA256 = {
     'werewolf/canonical_collection/pre.py': (
         '36c9e0330a6507acea9149af15eb09627720e63ac863af6d19dee48338446812',
         '51474cd2deeb9ba58653ab074f2bda0f5002e96bdc0953457cbd62d13cf7a498'),
+    'werewolf/structured_history.py': (
+        '6c102b1834eac70d649f6bc55a5749c724ad433b98153afd4e777d677cba5777',
+        'ab2be9ba4547aebd9bf261091397df567a99c41fb55c57796b53fd0d09fe3409'),
 }
 
 

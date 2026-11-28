@@ -48,6 +48,7 @@ def audited_readers(tmp_path, monkeypatch):
     hashes.update({
         'werewolf/artifact_io/canonical.py': '5063a6f47906fa7beb3183abc8d85faaa277d42173402e472d05d879b9a0f3f6',
         'werewolf/canonical_collection/pre.py': '36c9e0330a6507acea9149af15eb09627720e63ac863af6d19dee48338446812',
+        'werewolf/structured_history.py': '6c102b1834eac70d649f6bc55a5749c724ad433b98153afd4e777d677cba5777',
     })
     monkeypatch.setattr(capsule_build, 'ROOT', root)
     monkeypatch.setattr(capsule_build, '_audit_packet', lambda *a, **kw: {
