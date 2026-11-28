@@ -34,7 +34,7 @@ from werewolf.tom.protocol import BOOTSTRAP_VERSION, bootstrap_indices  # noqa: 
 
 DESTINATION = frozen.DATA / "dtrs/report-state-probability"
 LAMBDA_GRID = (1e-4, 1e-3, 1e-2, 1e-1, 1.)
-SOLVER_OPTIONS = {"maxiter": 1000, "gtol": 1e-9, "ftol": 1e-12}
+SOLVER_OPTIONS = {"maxiter": 1000, "gtol": 1e-7, "ftol": 1e-12}
 BOOTSTRAP_REPLICATES = 10_000
 STATE_NAMES = ("E0", "E1", "E2")
 METHODS = tuple(probability.METHOD_FEATURES)
