@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from scripts import observer_dtrs_matrix_candidates as study
-from tests.observer_dtrs.test_matrix_planner import HEAD, P, TEAM, discussion, panel_for
+from tests.observer_dtrs.test_matrix_planner import HEAD, P, TEAM, _reply, discussion, panel_for
 from tests.observer_dtrs.test_speech_consequences import model, parent_matrix, predictor
 from werewolf.agents.gpt_agent import GPTAgent
 from werewolf.artifact_io import canonical_json_bytes, canonical_jsonl_bytes, publish_artifact
@@ -53,10 +53,10 @@ class Client:
             props = fmt["json_schema"]["schema"]["properties"]
             if name == "matrix_discussion_plans":
                 data = json.loads(prompt.split("\n\nDISCUSSION ACTION SEMANTICS")[0].splitlines()[-1])
-                plans = [{"joint_index": 0, "first_aux_content_index": -1,
-                          "second_aux_content_index": -1, "aux_vote_stance_index": 0}
-                         for _ in data["joint_options_by_cell"]]
+                assert kwargs["max_tokens"] == 512 and 6145 + kwargs["max_tokens"] <= 8192
+                plans = _reply(data["joint_options_by_cell"])["plans"]
             else:
+                assert kwargs.get("max_tokens") in (None, 2048)
                 count = props["plans"]["minItems"]
                 assert count == props["plans"]["maxItems"] > 2
                 assert all(field not in prompt for field in ("main_action_indices", "task_index", "Self-I", "Team-V"))
@@ -80,7 +80,8 @@ class Client:
             match = re.search(r"候选(\d+)", prompt)
             # 文本可变，只有每第三个候选有非空 V1。
             content = f"{speaker} | point_as_non_werewolf | {speaker}" if int(match.group(1)) % 3 == 0 else "NONE"
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content), finish_reason="stop")])
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content), finish_reason="stop")],
+                               usage={"prompt_tokens": 6145, "completion_tokens": 180})
 
 
 @pytest.mark.parametrize("fail_free", [False, True])
@@ -176,8 +177,9 @@ def test_cohort_must_reproduce_seal_before_generation(tmp_path, monkeypatch):
         study.load_cohort(tmp_path / "mechanism", plan, "input", None, mate_ref, tmp_path / "e1", "e1")
 
 
-def test_matrix_transport_uses_one_simple_array_item_for_every_cell():
-    from werewolf.agents.llm_agent import day_cognition_response_format
+def test_matrix_transport_constrains_auxiliary_fields_per_cell():
+    from werewolf.agents.llm_agent import day_cognition_response_format, matrix_joint_options
+    from werewolf.agents.prompt_template_v0 import project_discussion_content_indices, project_discussion_vote_stances
 
     _, _, _, _, panel, prepared, _, _ = _item()
     alive, _, snapshot, table = prepared
@@ -185,12 +187,21 @@ def test_matrix_transport_uses_one_simple_array_item_for_every_cell():
     schema = day_cognition_response_format(supports_json_schema=True, candidate_snapshot=snapshot,
                                            claim_ids=(), matrix_tasks=active)["json_schema"]["schema"]
     plans = schema["properties"]["plans"]
-    assert plans["type"] == "array"
-    assert plans["minItems"] == plans["maxItems"] == len(active)
-    assert set(plans["items"]["properties"]) == {
-        "joint_index", "first_aux_content_index", "second_aux_content_index", "aux_vote_stance_index",
-    }
-    assert "oneOf" not in json.dumps(plans)
+    assert plans["type"] == "object" and plans["required"] == list(active)
+    for cell, options in matrix_joint_options(active).items():
+        rule = plans["properties"][cell]
+        vote = cell.endswith("-V")
+        for joint, (_, main) in enumerate(options):
+            fields, = (v["properties"] for v in rule.get("anyOf", [rule])
+                       if joint in v["properties"]["joint_index"]["enum"])
+            if vote and main == 0:
+                assert set(fields) == {"joint_index"}
+                continue
+            assert set(fields) == ({"joint_index", "content"} if vote else {"joint_index", "content", "vote"})
+            assert fields["content"]["maxItems"] == (2 if vote else 1)
+            assert fields["content"]["items"]["enum"] == list(project_discussion_content_indices(snapshot))
+            if not vote:
+                assert fields["vote"]["enum"] == list(range(len(project_discussion_vote_stances(snapshot))))
 
 
 def test_cognition_400_preserves_only_redacted_rejection_details():
@@ -224,33 +235,31 @@ def test_cognition_400_preserves_only_redacted_rejection_details():
 def test_cognition_only_probe_requests_one_batch_and_no_actor():
     client = Client()
     backend = OpenAICompatibleBackend(client=client, default_model="mock", supports_json_schema=True)
-    row = study.evaluate_cognition_case(_item(), "3wd", agent=GPTAgent(backend=backend, model_name="mock"))
+    row = study.evaluate_cognition_case(_item(), agent=GPTAgent(backend=backend, model_name="mock", gameplay_max_tokens=2048))
     assert row["status"] == "ok" and row["requested_candidates"] == row["legal_plans"] > 2
     assert len(row["requests"]) == 1 and row["requests"][0]["status"] == "response_received"
+    assert row["context_headroom"] == 8192 - 6145 - 512
     assert client.actor_attempts == client.parser_attempts == 0
 
 
-def test_probe_selection_covers_previous_failures_success_and_candidate_counts(tmp_path, monkeypatch):
+def test_probe_selects_only_four_pres_from_prior_frozen_3wd(tmp_path, monkeypatch):
     rows, cohort = [], []
-    kind = "observer_dtrs_speech_matrix_candidates"
-    for index, size in enumerate((1, 2, 3, 6, 7)):
-        entry = {"game_id": f"mock-{index}", "boundary_id": f"pre-{index}"}
-        record = {"status": "ok", "requested_candidates": size}
-        if size == 1:
-            record = {**record, "status": "failed", "stage": "plan_generation", "error": {"type": "BackendError"},
-                      "operations": [{"requests": [{"error_type": "BadRequestError"}]}]}
-        if size == 2:
-            record = {**record, "status": "failed", "stage": "plan_generation", "error": {
-                "type": "BeliefValidationError", "message": "矩阵主动作不符合已选任务：Self-V"}}
-        rows.append({**entry, "arms": {arm: record for arm in study.matrix.ARMS}})
+    kind = study.COGNITION_CHECK_TYPE
+    for game, size in (("001785", 6), ("000508", 3), ("002745", 2), ("000044", 1)):
+        entry = {"game_id": f"mock-game-{game}-seed-1", "boundary_id": f"pre-{game}"}
+        record = {**entry, "status": "ok" if size == 1 else "failed", "requested_candidates": size}
+        rows.extend({**record, "arm": arm} for arm in study.matrix.ARMS)
         cohort.append((entry, None, None, None, None, None,
                        {"arms": {arm: {"budget": size} for arm in study.matrix.ARMS}}))
     artifact = publish_artifact(tmp_path / "baseline", manifest_fields={
         "artifact_type": kind, "schema_version": kind, "artifact_identity": "baseline",
         "mechanism_manifest_digest": study.MECHANISM_DIGEST,
     }, files={"records.jsonl": canonical_jsonl_bytes(rows)})
-    monkeypatch.setattr(study, "PRIOR_CANDIDATES_DIGEST", artifact.manifest_digest)
+    monkeypatch.setattr(study, "PRIOR_COGNITION_DIGEST", artifact.manifest_digest)
     selected = study.select_cognition_cases(tmp_path / "baseline", cohort)
-    assert [size for _, _, size, _ in selected] == [1, 2, 3, 6, 7]
-    assert [failure for *_, failure in selected[:3]] == ["bad_request", "task_action_mismatch", "success"]
-    assert selected == study.select_cognition_cases(tmp_path / "baseline", cohort)
+    assert [(row[0]["boundary_id"], size, status) for row, size, status in selected] == [
+        ("pre-000044", 1, "ok"), ("pre-002745", 2, "failed"),
+        ("pre-000508", 3, "failed"), ("pre-001785", 6, "failed"),
+    ]
+    with pytest.raises(ValueError, match="PRE 或预算与原实验不符"):
+        study.select_cognition_cases(tmp_path / "baseline", cohort[1:])

@@ -1114,15 +1114,12 @@ DISCUSSION ACTION SEMANTICS
 {pre_speech_belief_block}
 
 MATRIX TASK OPTIONS
-按 joint_options_by_cell 的格序返回 plans 数组，每格恰好一项。整批只返回一次。
-每格的 joint_index 是该格选项数组的零基位置。每个选项为 [task_index, 原生主动作索引]。
-public_basis 可在 public_evidence 中查到公开动作、选票或议程。Self、Mate、Team 是私有规划范围。
-required_premise 的 POS/NEG 是获许可的预测方向，不表示实际公开发言或真实私人报告。
-
-I/R 的主动作已经由选项确定，并居内容首位。first_aux_content_index 为可选的第二内容动作，
-或以 -1 表示无辅助。second_aux_content_index 必须为 -1。aux_vote_stance_index 可选下表票向，0 表示无票向。
-V 的主票向由选项确定，aux_vote_stance_index 必须为 0。两个内容辅助字段依次选择下表内容绝对索引，
-空辅助填 -1。从前向后填，内容索引不可重复。V 的主票向为 0 时两个内容辅助字段必须都为 -1，原生编译为空计划。
+每格选一个 joint_index，即 joint_options_by_cell 中该格选项的零基位置。选项是 [任务索引, 主动作索引]。
+tasks 每行是 [任务索引, public_evidence 的零基行号列表, 前提或 null]。
+前提为 [观察者, Self/Mate/Team, POS/NEG]，分别预测命中发言狼、存活队友或至少一只存活狼，并非实际报告。
+I/R 的主内容已确定。content 可为空或填一个不同的辅助内容。vote 填票向索引，无票向填 0。
+V 的主票向已确定。非零票向用 content 填 0–2 个不同内容，按实际发言顺序排列，无 vote 字段。
+V 主票向为 0 时只填 joint_index，表示原生空计划。content 使用下表绝对索引，空辅助填 []。
 
 {json.dumps(matrix_tasks, ensure_ascii=False, separators=(",", ":"))}
 
@@ -1132,9 +1129,7 @@ DISCUSSION ACTION SEMANTICS
 {content_candidate_text}
 独立票向索引：
 {vote_stance_text}
-只返回 plans 和 preferred_index。每个计划含 joint_index、first_aux_content_index、
-second_aux_content_index 和 aux_vote_stance_index。preferred_index 是评分前首选的计划数组位置，从 0 开始。
-不要输出公开正文或私人分析。"""
+只返回 plans（按格名键入每格一份计划）及 preferred_index（评分前首选在 joint_options_by_cell 格序中的零基位置）。"""
 
     if conditioned_cognition is not None:
         return f"""{context}

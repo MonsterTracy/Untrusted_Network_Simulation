@@ -8,6 +8,7 @@ from werewolf.agents.llm_agent import (
     GameplayGenerationExhausted,
     GameplaySpeechQualityError,
     LLMAgent,
+    MATRIX_COGNITION_MAX_TOKENS,
     RoleReportValidationError,
     belief_response_format,
     day_cognition_response_format,
@@ -573,12 +574,12 @@ class GPTAgent(LLMAgent):
         claim_ids = tuple(claim.claim_id for claim in claim_catalog)
         matrix_records = None
         if matrix_tasks is not None:
-            from werewolf.observer_dtrs.matrix_planner import task_records
-
-            records = task_records(matrix_tasks)
-            for group in records.values():
-                for task in group:
-                    del task["main_action_indices"]  # 联合选项已经携带同一主动作信息。
+            evidence_indices = {tuple(row["reference"]): index for index, row in enumerate(matrix_evidence)}
+            records = {
+                cell: [(index, [evidence_indices[ref] for ref in task.public_basis], task.required_premise)
+                       for index, task in tasks.items()]
+                for cell, tasks in matrix_tasks.items()
+            }
             matrix_records = {"tasks": records, "public_evidence": matrix_evidence,
                               "joint_options_by_cell": matrix_joint_options(matrix_tasks)}
         prompt = build_day_cognition_prompt(
@@ -653,6 +654,7 @@ class GPTAgent(LLMAgent):
     def plan_matrix_speech(self, observation, *, pre_speech_belief, snapshot, tasks, evidence, fixed_public_context=None):
         """由同一批 Cognition 选择各格计划和评分前首选。"""
         temperature, max_tokens = self._request_limits()
+        max_tokens = MATRIX_COGNITION_MAX_TOKENS if max_tokens is None else min(max_tokens, MATRIX_COGNITION_MAX_TOKENS)
         with model_request_details(kind="day_cognition", attempt=1):
             (decoded, preferred), _, claims = self._generate_day_cognition_once(
                 observation, pre_speech_belief=pre_speech_belief, temperature=temperature, max_tokens=max_tokens,

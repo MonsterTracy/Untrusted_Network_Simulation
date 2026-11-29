@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from scripts import analyze_observer_dtrs_speech_candidates as candidates
 from scripts import evaluate_observer_dtrs_speech_consequences as replay
 from scripts import observer_dtrs_matrix_diagnostic as diagnostic
-from werewolf.agents.llm_agent import BeliefValidationError, GameplayGenerationExhausted
+from werewolf.agents.llm_agent import BeliefValidationError, GameplayGenerationExhausted, MATRIX_COGNITION_MAX_TOKENS
 from werewolf.artifact_io import canonical_json_bytes, open_artifact_envelope, read_artifact_file
 from werewolf.backends import BackendError
 from werewolf.backends.openai_compatible import model_request_context
@@ -323,74 +323,58 @@ def summarize(rows):
     return {**_summary(rows), "strata": {key: _summary(group) for key, group in groups.items()}, "case_boundaries": cases}
 
 
-PRIOR_CANDIDATES_DIGEST = "a1b4e29bf54604200f9420ff7157f18b28b518a608ac4b2b0d067bf37f4ce63f"
-COGNITION_CHECK_DIRECTORY = "speech-matrix-cognition-feasibility"
+PRIOR_COGNITION_DIGEST = "a8dddc0418a71d0d763a88cf872301329ccd27f942514b10a05c524ccbce4da9"
+COGNITION_CHECK_DIRECTORY = "speech-matrix-3wd-cognition-feasibility"
+COGNITION_CHECK_TYPE = "observer_dtrs_speech_matrix_cognition_feasibility"
+COGNITION_CASES = (("000044", 1), ("002745", 2), ("000508", 3), ("001785", 6))
+QWEN_CONTEXT_LIMIT = 8192  # configs/deployment/qwen35-9b.yaml 的 max-model-len
 CANDIDATE_DIRECTORY = "speech-matrix-candidates-joint-options"
 
 
 def select_cognition_cases(path, cohort):
-    """从前次封存结果固定复测名单，每类状态和每种可获得预算各取首例。"""
-    archive = open_artifact_envelope(path, expected_artifact_type="observer_dtrs_speech_matrix_candidates",
-                                     expected_schema_version="observer_dtrs_speech_matrix_candidates")
-    if archive.manifest_digest != PRIOR_CANDIDATES_DIGEST or archive.manifest.get("mechanism_manifest_digest") != MECHANISM_DIGEST:
-        raise ValueError("复测需要原固定 PRE 失败实验的封存结果")
+    """只复测旧封存产物的四个 3WD PRE，沿用其父 PRE 和预算。"""
+    archive = open_artifact_envelope(path, expected_artifact_type=COGNITION_CHECK_TYPE,
+                                     expected_schema_version=COGNITION_CHECK_TYPE)
+    if archive.manifest_digest != PRIOR_COGNITION_DIGEST or archive.manifest.get("mechanism_manifest_digest") != MECHANISM_DIGEST:
+        raise ValueError("复测需要原 Cognition 可行性封存产物")
     old = [json.loads(line) for line in read_artifact_file(archive, "records.jsonl").splitlines()]
-    pool = []
-    for index, (row, item) in enumerate(zip(old, cohort, strict=True)):
-        entry = item[0]
-        if any(row.get(field) != value for field, value in entry.items()):
-            raise ValueError("复测候选 PRE 与原实验不符")
-        for arm in matrix.ARMS:
-            previous = row["arms"][arm]
-            budget = item[6]["arms"][arm]["budget"]
-            if previous["requested_candidates"] != budget:
-                raise ValueError("复测预算与原实验不符")
-            if previous["status"] == "ok":
-                group = "success"
-            elif (previous["stage"] == "plan_generation" and previous["error"]["type"] == "BeliefValidationError"
-                  and previous["error"]["message"].startswith("矩阵主动作不符合已选任务")):
-                group = "task_action_mismatch"
-            elif previous["stage"] == "plan_generation" and any(
-                    call.get("error_type") == "BadRequestError" for op in previous["operations"] for call in op["requests"]):
-                group = "bad_request"
-            else:
-                continue
-            pool.append((index, arm, budget, group))
-
+    by_pre = {candidates.pre_key(item[0]): item for item in cohort}
     selected = []
-    for wanted in ("bad_request", "task_action_mismatch", "success"):
-        match = next((row for row in pool if row[3] == wanted), None)
-        if match is None:
-            raise ValueError(f"原封存结果缺少复测分层：{wanted}")
-        selected.append(match)
-    for budget in (1, 2, 3, 6, 7):
-        if any(row[2] == budget for row in selected):
-            continue
-        match = next((row for row in pool if row[2] == budget), None)
-        if match is not None:
-            selected.append(match)
+    for game, budget in COGNITION_CASES:
+        matches = [row for row in old if row["arm"] == "3wd" and f"-game-{game}-" in row["game_id"]]
+        if len(matches) != 1:
+            raise ValueError(f"原封存结果缺少唯一的 3WD 案例：{game}")
+        prior = matches[0]
+        item = by_pre.get(candidates.pre_key(prior))
+        if (item is None or prior["requested_candidates"] != budget
+                or item[6]["arms"]["3wd"]["budget"] != budget):
+            raise ValueError(f"3WD 复测 PRE 或预算与原实验不符：{game}")
+        selected.append((item, budget, prior["status"]))
     return selected
 
 
-def evaluate_cognition_case(item, arm, *, agent):
+def evaluate_cognition_case(item, *, agent):
     """仅验证一次矩阵 Cognition 请求及合法计划解码。"""
     entry, pre, team, _, panel, prepared, mechanism, _ = item
     alive, observers, snapshot, table = prepared
     public, _ = public_speech_context(pre, team, observers)
     observation = _native_actor_observation(pre)
-    active = matrix.active_tasks(table, matrix.permissions(panel, double=len(alive) == 2, arm=arm))
+    active = matrix.active_tasks(table, matrix.permissions(panel, double=len(alive) == 2, arm="3wd"))
     requests = []
-    result = {**entry, "arm": arm, "requested_candidates": mechanism["arms"][arm]["budget"],
+    result = {**entry, "arm": "3wd", "requested_candidates": mechanism["arms"]["3wd"]["budget"],
               "activated": list(active), "requests": requests}
     start = perf_counter()
     try:
         with model_request_context(requests, gameplay_only=True, phase=pre.public_temporal_state.phase.value,
-                                   step=pre.step_index, seat=observation["current_act_idx"], method=f"{arm}:cognition"):
+                                   step=pre.step_index, seat=observation["current_act_idx"], method="3wd:cognition"):
             plans, preferred, _ = matrix_plan_batch(agent, observation, None, snapshot, active,
                                                     matrix.public_basis_records(pre, active), fixed_public_context=public)
     except (BackendError, BeliefValidationError) as error:
         result.update(status="failed", error=candidates.error_detail(error))
     else:
         result.update(status="ok", preferred_index=preferred, legal_plans=len(plans))
+    input_tokens = requests[0]["input_tokens"] if requests else None
+    result["context_headroom"] = (QWEN_CONTEXT_LIMIT - MATRIX_COGNITION_MAX_TOKENS - input_tokens
+                                  if type(input_tokens) is int else None)
     result["seconds"] = perf_counter() - start
     return result

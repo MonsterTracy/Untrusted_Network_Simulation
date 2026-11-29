@@ -200,6 +200,29 @@ def matrix_joint_options(matrix_tasks):
             for cell, tasks in matrix_tasks.items()}
 
 
+MATRIX_COGNITION_MAX_TOKENS = 512
+
+
+def _matrix_plan_schema(options, *, vote_cell, content_indices, vote_count):
+    def variant(joint_indices, *, empty=False):
+        fields = {"joint_index": {"type": "integer", "enum": joint_indices}}
+        if not empty:
+            fields["content"] = {"type": "array", "minItems": 0, "maxItems": 2 if vote_cell else 1,
+                                 "items": {"type": "integer", "enum": list(content_indices)}}
+        if not vote_cell:
+            fields["vote"] = {"type": "integer", "enum": list(range(vote_count))}
+        return {"type": "object", "additionalProperties": False, "required": list(fields), "properties": fields}
+
+    if not vote_cell:
+        return variant(list(range(len(options))))
+    # 主票向 0 表示原生空计划，Schema 不提供辅助字段。
+    nonempty = [index for index, (_, main) in enumerate(options) if main != 0]
+    empty = [index for index, (_, main) in enumerate(options) if main == 0]
+    if empty and nonempty:
+        return {"anyOf": [variant(nonempty), variant(empty, empty=True)]}
+    return variant(empty or nonempty, empty=bool(empty))
+
+
 def day_cognition_response_format(
     *,
     supports_json_schema,
@@ -239,18 +262,18 @@ def day_cognition_response_format(
         "public_vote_stance_index": {"type": "integer", "enum": list(range(len(vote_stances)))},
     }
     if matrix_tasks is not None:
-        # 单个固定长度数组及统一标量对象，合法关系由原子选项在本地解码。
-        count = len(matrix_tasks)
-        fields = ("joint_index", "first_aux_content_index", "second_aux_content_index", "aux_vote_stance_index")
+        cells = {
+            cell: _matrix_plan_schema(options, vote_cell=cell.endswith("-V"),
+                                      content_indices=content_indices, vote_count=len(vote_stances))
+            for cell, options in matrix_joint_options(matrix_tasks).items()
+        }
         return {"type": "json_schema", "json_schema": {
             "name": "matrix_discussion_plans", "strict": True,
             "schema": {"type": "object", "additionalProperties": False, "required": ["plans", "preferred_index"],
                        "properties": {
-                           "plans": {"type": "array", "minItems": count, "maxItems": count,
-                                     "items": {"type": "object", "additionalProperties": False,
-                                               "required": list(fields),
-                                               "properties": {name: {"type": "integer"} for name in fields}}},
-                           "preferred_index": {"type": "integer", "enum": list(range(count))},
+                           "plans": {"type": "object", "additionalProperties": False,
+                                     "required": list(cells), "properties": cells},
+                           "preferred_index": {"type": "integer", "enum": list(range(len(cells)))},
                        }},
         }}
     if free_budget is not None:
@@ -553,32 +576,40 @@ def parse_matrix_discussion_plans(raw, *, candidate_snapshot, matrix_tasks):
     if not isinstance(payload, dict) or set(payload) != {"plans", "preferred_index"}:
         raise BeliefValidationError("矩阵发言必须提供 plans 和 preferred_index")
     plans, preferred = payload["plans"], payload["preferred_index"]
-    if not isinstance(plans, list) or len(plans) != len(matrix_tasks):
+    if not isinstance(plans, dict) or set(plans) != set(matrix_tasks):
         raise BeliefValidationError("矩阵发言必须恰好覆盖所有激活格")
     if type(preferred) is not int or not 0 <= preferred < len(matrix_tasks):
         raise BeliefValidationError("矩阵发言首选索引无效")
     content = frozenset(project_discussion_content_indices(candidate_snapshot))
     stance_count = len(project_discussion_vote_stances(candidate_snapshot))
     decoded = []
-    fields = ("joint_index", "first_aux_content_index", "second_aux_content_index", "aux_vote_stance_index")
-    for (cell, options), item in zip(matrix_joint_options(matrix_tasks).items(), plans, strict=True):
-        if not isinstance(item, dict) or set(item) != set(fields) or any(type(item[k]) is not int for k in fields):
+    for cell, options in matrix_joint_options(matrix_tasks).items():
+        item = plans[cell]
+        if not isinstance(item, dict):
             raise BeliefValidationError(f"矩阵计划字段无效：{cell}")
-        joint, first, second, vote = (item[k] for k in fields)
-        if not 0 <= joint < len(options):
+        joint = item.get("joint_index")
+        if type(joint) is not int or not 0 <= joint < len(options):
             raise BeliefValidationError(f"矩阵联合索引无效：{cell}")
         task_index, main = options[joint]
-        if (first != -1 and first not in content) or (second != -1 and second not in content):
+        vote_cell = cell.endswith("-V")
+        if vote_cell and main == 0:
+            if set(item) != {"joint_index"}:
+                raise BeliefValidationError(f"矩阵投票计划辅助动作无效：{cell}")
+            decoded.append((task_index, (), 0))
+            continue
+        fields = {"joint_index", "content"} if vote_cell else {"joint_index", "content", "vote"}
+        if set(item) != fields or not isinstance(item["content"], list):
+            raise BeliefValidationError(f"矩阵计划字段无效：{cell}")
+        auxiliary = tuple(item["content"])
+        if any(type(index) is not int or index not in content for index in auxiliary):
             raise BeliefValidationError(f"矩阵辅助内容索引无效：{cell}")
-        if second != -1 and (first == -1 or first == second):
-            raise BeliefValidationError(f"矩阵辅助内容顺序或重复无效：{cell}")
-        auxiliary = tuple(index for index in (first, second) if index != -1)
-        if cell.endswith("-V"):
-            if vote != 0 or (main == 0 and auxiliary):
+        if vote_cell:
+            if len(auxiliary) > 2 or len(set(auxiliary)) != len(auxiliary):
                 raise BeliefValidationError(f"矩阵投票计划辅助动作无效：{cell}")
             indices, stance = auxiliary, main
         else:
-            if second != -1 or main in auxiliary or not 0 <= vote < stance_count:
+            vote = item["vote"]
+            if len(auxiliary) > 1 or main in auxiliary or type(vote) is not int or not 0 <= vote < stance_count:
                 raise BeliefValidationError(f"矩阵内容计划辅助动作无效：{cell}")
             indices, stance = (main, *auxiliary), vote
         decoded.append((task_index, indices, stance))

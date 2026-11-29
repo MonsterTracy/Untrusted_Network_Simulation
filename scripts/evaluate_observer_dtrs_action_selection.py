@@ -400,9 +400,9 @@ def main(argv=None):
     matrix_diagnostic.add_argument("--probability-artifact", type=Path, default=probability_study.DESTINATION)
     matrix_candidates = commands.add_parser("matrix-candidates", help="封存固定 PRE 的矩阵及等预算候选评价")
     matrix_candidates.add_argument("--candidate-jsonl", type=Path, required=True)
-    matrix_candidates.add_argument("--check-cognition", action="store_true", help="只复测原实验的预定 Cognition 小样本")
-    matrix_candidates.add_argument("--prior-candidates-artifact", type=Path,
-                                   default=replay.frozen.DATA / "dtrs/speech-matrix-candidates")
+    matrix_candidates.add_argument("--check-cognition", action="store_true", help="只复测原封存的四个 Matrix-3WD Cognition PRE")
+    matrix_candidates.add_argument("--prior-cognition-artifact", type=Path,
+                                   default=replay.frozen.DATA / "dtrs/speech-matrix-cognition-feasibility")
     matrix_candidates.add_argument("--capsule", type=Path)
     matrix_candidates.add_argument("--capsule-digest")
     matrix_candidates.add_argument("--probability-artifact", type=Path, default=probability_study.DESTINATION)
@@ -444,21 +444,25 @@ def main(argv=None):
         cohort = fixed.load_cohort(args.mechanism_artifact, plan, candidate_digest, publication, teammate,
                                    args.probability_artifact, probability_study.E1_MANIFEST_DIGEST)
         if args.check_cognition:
-            cases = fixed.select_cognition_cases(args.prior_candidates_artifact, cohort)
+            cases = fixed.select_cognition_cases(args.prior_cognition_artifact, cohort)
             print(json.dumps({"scope": "cognition_check_plan", "cases": [
-                {"game_id": cohort[index][0]["game_id"], "boundary_id": cohort[index][0]["boundary_id"],
-                 "arm": arm, "budget": size, "prior_status": group} for index, arm, size, group in cases
+                {"game_id": item[0]["game_id"], "boundary_id": item[0]["boundary_id"],
+                 "arm": "3wd", "budget": size, "prior_status": status} for item, size, status in cases
             ]}, ensure_ascii=False), flush=True)
             agent, settings = generation.load_agent(args.runtime_config)
-            rows = [{**fixed.evaluate_cognition_case(cohort[index], arm, agent=agent), "prior_status": group}
-                    for index, arm, _, group in cases]
-            summary = {"scope": "cognition_interface_feasibility", "cases": len(rows),
+            rows = [{**fixed.evaluate_cognition_case(item, agent=agent), "prior_status": status}
+                    for item, _, status in cases]
+            summary = {"scope": "cognition_interface_feasibility", "arm": "3wd", "cases": len(rows),
                        "mechanism_manifest_digest": fixed.MECHANISM_DIGEST,
-                       "prior_candidates_manifest_digest": fixed.PRIOR_CANDIDATES_DIGEST,
+                       "prior_cognition_manifest_digest": fixed.PRIOR_COGNITION_DIGEST,
                        "runtime_config_sha256": settings["runtime_config_sha256"],
-                       "budgets": sorted({size for _, _, size, _ in cases}),
-                       "all_accepted_and_valid": bool(rows) and all(row["status"] == "ok" for row in rows)}
-            kind = "observer_dtrs_speech_matrix_cognition_feasibility"
+                       "budgets": [size for _, size, _ in cases],
+                       "context_limit": fixed.QWEN_CONTEXT_LIMIT,
+                       "max_output_tokens": fixed.MATRIX_COGNITION_MAX_TOKENS,
+                       "all_accepted_and_valid": all(row["status"] == "ok" for row in rows),
+                       "all_within_context": all(row["context_headroom"] is not None and row["context_headroom"] >= 0
+                                                 for row in rows)}
+            kind = fixed.COGNITION_CHECK_TYPE
             archive = publish_artifact(destination, manifest_fields={
                 "artifact_type": kind, "schema_version": kind, "artifact_identity": destination.name, **summary,
             }, files={"results.json": canonical_json_bytes(summary), "records.jsonl": canonical_jsonl_bytes(rows)})

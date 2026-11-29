@@ -198,13 +198,16 @@ def test_single_wolf_and_map_tie_and_independence():
 
 
 def _reply(joint_options):
-    plans = []
+    plans = {}
     for cell, options in joint_options.items():
         vote_cell = cell.endswith("-V")
         position = next((i for i, (_, main) in enumerate(options) if vote_cell and main == 0), 0)
         _, main = options[position]
-        plans.append({"joint_index": position, "first_aux_content_index": -1 if vote_cell else int(main == 0),
-                      "second_aux_content_index": -1, "aux_vote_stance_index": 0})
+        plans[cell] = {"joint_index": position}
+        if not vote_cell:
+            plans[cell].update(content=[int(main == 0)], vote=0)
+        elif main != 0:
+            plans[cell]["content"] = []
     return {"plans": plans, "preferred_index": int(len(plans) > 2)}
 
 
@@ -214,7 +217,15 @@ def test_semantic_index_masks_and_preferred_contract():
     reply = _reply(matrix_joint_options(tasks))
     decoded, _ = parse_matrix_discussion_plans(json.dumps(reply), candidate_snapshot=native, matrix_tasks=tasks)
     assert len(decoded[0][1]) == 2 and decoded[-1][1:] == ((), 0)
-    reply["plans"][-1]["first_aux_content_index"] = 0
+    reply["plans"] = dict(reversed(list(reply["plans"].items())))
+    reordered, _ = parse_matrix_discussion_plans(json.dumps(reply), candidate_snapshot=native, matrix_tasks=tasks)
+    assert reordered == decoded
+    first = reply["plans"][next(iter(tasks))]
+    first["content"] = [decoded[0][1][0]]
+    with pytest.raises(BeliefValidationError, match="内容计划辅助动作"):
+        parse_matrix_discussion_plans(json.dumps(reply), candidate_snapshot=native, matrix_tasks=tasks)
+    first["content"] = []
+    reply["plans"][next(reversed(tasks))]["content"] = [0]
     with pytest.raises(BeliefValidationError, match="投票计划辅助动作"):
         parse_matrix_discussion_plans(json.dumps(reply), candidate_snapshot=native, matrix_tasks=tasks)
     assert _conditioned_selection([.3, .4, .31], 2, optimize=True)["selected_index"] == 1
@@ -231,14 +242,13 @@ class MatrixBackend(ConditionedBackend):
         block = messages[-1]["content"].split("\n\nDISCUSSION ACTION SEMANTICS", 1)[0]
         payload = json.loads(block.splitlines()[-1])
         tasks = payload["tasks"]
-        refs = {tuple(row["reference"]) for row in payload["public_evidence"]}
-        assert all(tuple(ref) in refs for options in tasks.values() for task in options for ref in task["public_basis"])
+        assert all(0 <= ref < len(payload["public_evidence"])
+                   for options in tasks.values() for _, refs, _ in options for ref in refs)
         plan_schema = schema["schema"]["properties"]["plans"]
         joint = payload["joint_options_by_cell"]
-        assert list(joint) == list(tasks) and plan_schema["minItems"] == plan_schema["maxItems"] == len(tasks)
-        assert all("main_action_indices" not in task for group in tasks.values() for task in group)
+        assert list(joint) == list(tasks) == plan_schema["required"]
         for cell, options in tasks.items():
-            assert {task["task_index"] for task in options} == {index for index, _ in joint[cell]}
+            assert {index for index, _, _ in options} == {index for index, _ in joint[cell]}
         self.plans.append(tasks)
         result = _reply(joint)
         if self.failure == "planner":
@@ -389,9 +399,12 @@ def test_joint_options_preserve_all_original_task_actions_and_native_auxiliary(c
             reply = _reply(options)
             auxiliary = (3, 4) if cell.endswith("-V") and main else () if main == 0 else (3,)
             vote = 0 if cell.endswith("-V") else 1
-            reply["plans"][slot] = {"joint_index": joint, "first_aux_content_index": auxiliary[0] if auxiliary else -1,
-                                     "second_aux_content_index": auxiliary[1] if len(auxiliary) == 2 else -1,
-                                     "aux_vote_stance_index": vote}
+            plan = reply["plans"][cell] = {"joint_index": joint}
+            if cell.endswith("-V"):
+                if main:
+                    plan["content"] = list(auxiliary)
+            else:
+                plan.update(content=list(auxiliary), vote=vote)
             reply["preferred_index"] = count - 1
             decoded, preferred = parse_matrix_discussion_plans(
                 json.dumps(reply), candidate_snapshot=native, matrix_tasks=active)
@@ -401,7 +414,7 @@ def test_joint_options_preserve_all_original_task_actions_and_native_auxiliary(c
             if cell.endswith("-V") and main == 0:
                 assert compiled == (DiscussionAct("no_commitment", None),)
 
-        reply["plans"][slot]["joint_index"] = len(choices)
+        reply["plans"][cell]["joint_index"] = len(choices)
         with pytest.raises(BeliefValidationError, match="联合索引"):
             parse_matrix_discussion_plans(json.dumps(reply), candidate_snapshot=native, matrix_tasks=active)
 
