@@ -13,6 +13,7 @@ from werewolf.agents.llm_agent import (
     day_cognition_response_format,
     night_action_response_format,
     parse_belief_response,
+    parse_conditioned_discussion_plans,
     parse_day_cognition_response,
     parse_vote_response,
     validate_gameplay_public_speech,
@@ -529,6 +530,7 @@ class GPTAgent(LLMAgent):
         *,
         pre_speech_belief,
         tom_context=None,
+        conditioned_cognition=None,
         temperature,
         max_tokens,
     ):
@@ -538,6 +540,7 @@ class GPTAgent(LLMAgent):
                 observation,
                 pre_speech_belief=pre_speech_belief,
                 tom_context=tom_context,
+                conditioned_cognition=conditioned_cognition,
                 temperature=temperature,
                 max_tokens=max_tokens,
                 attempt=attempt,
@@ -550,6 +553,7 @@ class GPTAgent(LLMAgent):
         *,
         pre_speech_belief,
         tom_context=None,
+        conditioned_cognition=None,
         temperature,
         max_tokens,
         attempt,
@@ -565,6 +569,7 @@ class GPTAgent(LLMAgent):
             claim_catalog=claim_catalog,
             pre_speech_belief=pre_speech_belief,
             tom_context=tom_context,
+            conditioned_cognition=conditioned_cognition,
         )
         content, metadata = self._chat_with_metadata(
             [{"role": "user", "content": prompt}],
@@ -583,6 +588,7 @@ class GPTAgent(LLMAgent):
                 ),
                 candidate_snapshot=candidate_snapshot,
                 claim_ids=claim_ids,
+                plan_batch=conditioned_cognition is not None,
             ),
             extra_body={"chat_template_kwargs": {"enable_thinking": False}},
         )
@@ -591,6 +597,9 @@ class GPTAgent(LLMAgent):
                 f"Day cognition response was truncated "
                 f"(player={player_id}, phase={phase!r})"
             )
+        if conditioned_cognition is not None:
+            plans = parse_conditioned_discussion_plans(content, candidate_snapshot=candidate_snapshot)
+            return plans, candidate_snapshot, claim_catalog
         report = parse_day_cognition_response(
             content,
             player_id=player_id,
@@ -599,6 +608,23 @@ class GPTAgent(LLMAgent):
             claim_ids=claim_ids,
         )
         return report, candidate_snapshot, claim_catalog
+
+    def plan_conditioned_speech(self, observation, *, pre_speech_belief, cognition):
+        """在同一发言机会中生成有序计划，首项是认知阶段首选。"""
+        temperature, max_tokens = self._request_limits()
+        plans, snapshot, claims = self._generate_day_cognition(
+            observation, pre_speech_belief=pre_speech_belief, conditioned_cognition=cognition,
+            temperature=temperature, max_tokens=max_tokens,
+        )
+        return tuple(compile_discussion_intent(snapshot, public_content_action_indices=indices,
+                                              public_vote_stance_index=stance) for indices, stance in plans), claims
+
+    def realize_conditioned_speech(self, observation, *, discussion_acts, claim_catalog):
+        """逐份实现原生计划，动作偏差交由实际解析记录。"""
+        temperature, max_tokens = self._request_limits()
+        return self._generate_public_speech(observation, discussion_acts=discussion_acts, claim_catalog=claim_catalog,
+                                            temperature=temperature, max_tokens=max_tokens,
+                                            require_plan_targets=False)
 
     def _generate_public_speech(
         self,
@@ -610,6 +636,7 @@ class GPTAgent(LLMAgent):
         max_tokens,
         direct_prompt=None,
         multimind_belief=None,
+        require_plan_targets=True,
     ):
         """生成并校验提交给环境的公开发言。"""
 
@@ -625,6 +652,7 @@ class GPTAgent(LLMAgent):
                 validation_error=last_error,
                 direct_prompt=direct_prompt,
                 multimind_belief=multimind_belief,
+                require_plan_targets=require_plan_targets,
             ),
         )
 
@@ -640,6 +668,7 @@ class GPTAgent(LLMAgent):
         validation_error,
         direct_prompt,
         multimind_belief=None,
+        require_plan_targets=True,
     ):
         phase = observation.get("phase")
         player_id = observation.get("current_act_idx")
@@ -695,8 +724,8 @@ class GPTAgent(LLMAgent):
             finish_reason=metadata["finish_reason"],
             player_id=player_id,
             phase=phase,
-            # MultiMind 的计划遵从由提交后的 V1 标注衡量。原冻结意图继续校验目标。
-            required_player_ids=() if multimind_belief is not None else (
+            # 候选实现和 MultiMind 的计划遵从由实际 V1 衡量。
+            required_player_ids=() if not require_plan_targets or multimind_belief is not None else (
                 act.target
                 for act in discussion_acts
                 if act.target is not None

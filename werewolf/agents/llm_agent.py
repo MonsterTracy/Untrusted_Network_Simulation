@@ -198,6 +198,7 @@ def day_cognition_response_format(
     supports_json_schema,
     candidate_snapshot,
     claim_ids,
+    plan_batch=False,
 ):
     if supports_json_schema is not True:
         raise BackendError(
@@ -220,6 +221,36 @@ def day_cognition_response_format(
 
     content_indices = project_discussion_content_indices(candidate_snapshot)
     vote_stances = project_discussion_vote_stances(candidate_snapshot)
+    intent_properties = {
+        "public_content_selection": _ranked_selection_schema(
+            first_field="first_index",
+            first_schema={"type": "integer", "enum": list(content_indices)},
+            candidate_count=len(content_indices),
+        ),
+        "public_vote_stance_index": {"type": "integer", "enum": list(range(len(vote_stances)))},
+    }
+    if plan_batch:
+        return {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "conditioned_discussion_plans",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["plans"],
+                    "properties": {
+                        "plans": {
+                            "type": "array", "minItems": 1, "maxItems": 2,
+                            "items": {
+                                "type": "object", "additionalProperties": False,
+                                "required": list(intent_properties), "properties": intent_properties,
+                            },
+                        },
+                    },
+                },
+            },
+        }
     return {
         "type": "json_schema",
         "json_schema": {
@@ -234,18 +265,7 @@ def day_cognition_response_format(
                     "evidence_selection",
                 ],
                 "properties": {
-                    "public_content_selection": _ranked_selection_schema(
-                        first_field="first_index",
-                        first_schema={
-                            "type": "integer",
-                            "enum": list(content_indices),
-                        },
-                        candidate_count=len(content_indices),
-                    ),
-                    "public_vote_stance_index": {
-                        "type": "integer",
-                        "enum": list(range(len(vote_stances))),
-                    },
+                    **intent_properties,
                     "evidence_selection": _ranked_selection_schema(
                         first_field="first_claim_id",
                         first_schema={
@@ -456,6 +476,27 @@ def parse_day_cognition_response(
         public_vote_stance_index=vote_stance_index,
         evidence_claim_ids=evidence_claim_ids,
     )
+
+
+def parse_conditioned_discussion_plans(raw_response, *, candidate_snapshot):
+    """读取有序候选并沿用原生内容索引及投票立场解码。"""
+    try:
+        payload = json.loads(raw_response)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise BeliefValidationError("条件发言计划响应不是有效 JSON") from exc
+    if (not isinstance(payload, dict) or set(payload) != {"plans"}
+            or not isinstance(payload["plans"], list) or not 1 <= len(payload["plans"]) <= 2):
+        raise BeliefValidationError("条件发言计划须包含一至两份计划")
+    plans = []
+    for item in payload["plans"]:
+        if not isinstance(item, dict) or set(item) != {"public_content_selection", "public_vote_stance_index"}:
+            raise BeliefValidationError("条件发言计划须包含内容动作和投票立场")
+        indices = decode_public_content_selection(item["public_content_selection"], candidate_snapshot=candidate_snapshot)
+        stance = item["public_vote_stance_index"]
+        if type(stance) is not int or not 0 <= stance < len(project_discussion_vote_stances(candidate_snapshot)):
+            raise BeliefValidationError("条件发言计划投票立场索引无效")
+        plans.append((indices, stance))
+    return tuple(plans)
 
 
 def validate_role_report(

@@ -252,13 +252,15 @@ def publish_plan(path, plan):
 
 
 def run_campaign(campaign_path=None, *, resume=False, split_protocol_path=None, split_protocol_digest=None,
-                 storage_profile=None, online_policy=None):
+                 storage_profile=None, online_policy=None, seed_namespace=None):
     storage_profile = STORAGE if storage_profile is None else Path(storage_profile)
     root = cli._storage_root(storage_profile)
     campaign_path = campaign_path or root / "operator/collection_campaign.json"
     campaign = validate_campaign(read_json(campaign_path))
     if online_policy is not None and (resume or campaign["seed_pool_size"] != campaign["target_games"]):
-        raise ValueError("ToM+3WD 新运行逐个尝试固定种子；seed_pool_size 须等于 target_games")
+        raise ValueError("在线策略逐个尝试固定种子；seed_pool_size 须等于 target_games")
+    if seed_namespace is not None and (online_policy is None or not seed_namespace.strip()):
+        raise ValueError("共享种子名称仅用于新的在线策略对照")
     identity = campaign["collection_id"]
     plan_path = cli._artifact_path(root, f"plans/{identity}.json")
     destination = cli._artifact_path(root, identity, "canonical")
@@ -281,6 +283,8 @@ def run_campaign(campaign_path=None, *, resume=False, split_protocol_path=None, 
     if online_policy is not None:
         policy_factory, method = online_policy
         provenance["speech_method_sha256"] = sha256_bytes(canonical_json_bytes(method))
+    if seed_namespace is not None:
+        provenance["seed_namespace"] = seed_namespace
     fields = plan_fields(campaign, head, provenance, split_protocol=split_protocol)
     if resume:
         for field, expected in fields.items():
@@ -296,7 +300,7 @@ def run_campaign(campaign_path=None, *, resume=False, split_protocol_path=None, 
         raise ValueError("source revision changed during preflight")
     if not resume:
         plan = construct_collection_plan(
-            ordered_seed_pool=derive_seed_pool(identity, campaign["seed_pool_size"]), **fields)
+            ordered_seed_pool=derive_seed_pool(seed_namespace or identity, campaign["seed_pool_size"]), **fields)
         plan = publish_plan(plan_path, validate_collection_plan(plan))
     print("USING EXISTING FROZEN COLLECTION PLAN" if resume else "COLLECTION PLAN FROZEN", flush=True)
     print("COLLECTION PREFLIGHT PASS", flush=True)

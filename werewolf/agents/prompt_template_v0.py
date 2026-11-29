@@ -1019,6 +1019,7 @@ def build_day_cognition_prompt(
     claim_catalog,
     pre_speech_belief,
     tom_context=None,
+    conditioned_cognition=None,
 ):
     """Select public discussion intent from one frozen PRE belief."""
 
@@ -1068,6 +1069,40 @@ claim or vote stance."""
             "These values are not ground-truth role probabilities.\n"
             + tom_context
         )
+    intent_instructions = f"""Set public_content_selection.mode to none, one or two. For one, first_index is
+one absolute index from this deterministic projection of the frozen canonical
+candidate snapshot. For two, first_index is the first absolute index and
+second_rank is the zero-based rank in the same list after removing first_index:
+{content_candidate_text}
+Choose exactly one public_vote_stance_index from this deterministic projection:
+{vote_stance_text}
+NO_STANCE means no publicly stated voting tendency in this speech.
+The public vote stance is speech intent, not the authoritative later Vote-phase ballot.
+no_commitment is not selectable. When public content is empty and NO_STANCE is
+selected, the program represents the empty discussion intent canonically.
+These indices describe only what the current speaker intends to communicate
+publicly. They are public claim/positioning primitives, not truth labels.
+Strategic deception and bluff remain allowed within this frozen candidate space."""
+    if conditioned_cognition is not None:
+        return f"""{context}
+
+{pre_speech_belief_block}
+
+PRIVATE COGNITION FOR THIS PRE
+speaker_hit 表示该观察者的成功原始嫌疑报告包含当前发言狼人。
+team_hit 表示该报告包含至少一名存活狼人，正向不指明具体席位。单狼时两者等价，只列 speaker_hit。
+POS 和 NEG 是可供考虑的模型预测方向，不是已知事实，也不要求采用。BND 表示待决，不提供确定方向，仍可依据合法公开事实表态。
+{json.dumps(conditioned_cognition, ensure_ascii=False, separators=(",", ":"))}
+
+DISCUSSION ACTION SEMANTICS
+{_render_discussion_action_glossary()}
+These are communication semantics only. They are never truth labels.
+
+DISCUSSION INTENT OUTPUT
+围绕当前议题生成一至两份公开动作计划，首选放在第一项。不要输出私人分析或公开正文。
+{intent_instructions}
+只返回包含 plans 的 JSON 对象，每项只包含 public_content_selection 和 public_vote_stance_index。"""
+
     return f"""{context}
 
 {pre_speech_belief_block}{tom_block}
@@ -1085,20 +1120,7 @@ zero-to-two limit. No new action type is introduced, and point_as_werewolf can
 never target the speaker.
 
 DISCUSSION INTENT OUTPUT
-Set public_content_selection.mode to none, one or two. For one, first_index is
-one absolute index from this deterministic projection of the frozen canonical
-candidate snapshot. For two, first_index is the first absolute index and
-second_rank is the zero-based rank in the same list after removing first_index:
-{content_candidate_text}
-Choose exactly one public_vote_stance_index from this deterministic projection:
-{vote_stance_text}
-NO_STANCE means no publicly stated voting tendency in this speech.
-The public vote stance is speech intent, not the authoritative later Vote-phase ballot.
-no_commitment is not selectable. When public content is empty and NO_STANCE is
-selected, the program represents the empty discussion intent canonically.
-These indices describe only what the current speaker intends to communicate
-publicly. They are public claim/positioning primitives, not truth labels.
-Strategic deception and bluff remain allowed within this frozen candidate space.
+{intent_instructions}
 Set evidence_selection.mode to none, one or two. For one, first_claim_id is from
 the visible public claim catalog. For two, first_claim_id is first and
 second_rank is the zero-based rank in the catalog after removing that claim:

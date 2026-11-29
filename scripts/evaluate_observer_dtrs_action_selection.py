@@ -1,4 +1,4 @@
-"""E5 五组离线配对、候选依据诊断及正式 ToM+3WD 在线执行。"""
+"""E5 离线评价、候选依据诊断及认知条件发言的在线执行。"""
 
 import argparse
 from collections import Counter, defaultdict
@@ -337,20 +337,24 @@ def summarize(rows, *, compare=False):
     return result
 
 
-def _decision_models(args, publication):
+def _social_speech_models(args, publication):
     model, source = replay.load_probability_model(args.probability_artifact, publication)
     rule = report_state_decision.load_shared_rule(args.risk_artifact,
                                                   probability_manifest_digest=source["probability_manifest_digest"])
-    active = cognitive_value.load_predictor(args.cognitive_artifact, args.probability_artifact)
-    archive = open_artifact_envelope(args.cognitive_artifact, expected_artifact_type=cognitive_value.ARTIFACT_TYPE,
-                                     expected_schema_version=cognitive_value.ARTIFACT_TYPE)
     torch.set_num_threads(1)
     predictor = speech_consequences.SpeechConsequencePredictor(args.capsule, expected_manifest_digest=args.capsule_digest,
                                                                expected_scope="PINNED_FINAL_INFERENCE_UNQUALIFIED", device="cpu")
-    return {"model": model, "rule": rule, "cognitive": active, "predictor": predictor}, {
-        "probability_source": source, "risk_manifest_digest": rule.rule_manifest_digest,
-        "cognitive_manifest_digest": archive.manifest_digest, "final_tom": predictor.identity,
+    return {"model": model, "rule": rule, "predictor": predictor}, {
+        "probability_source": source, "risk_manifest_digest": rule.rule_manifest_digest, "final_tom": predictor.identity,
     }
+
+
+def _decision_models(args, publication):
+    components, sources = _social_speech_models(args, publication)
+    active = cognitive_value.load_predictor(args.cognitive_artifact, args.probability_artifact)
+    archive = open_artifact_envelope(args.cognitive_artifact, expected_artifact_type=cognitive_value.ARTIFACT_TYPE,
+                                     expected_schema_version=cognitive_value.ARTIFACT_TYPE)
+    return {**components, "cognitive": active}, {**sources, "cognitive_manifest_digest": archive.manifest_digest}
 
 
 def _comparison(args, publication):
@@ -371,34 +375,53 @@ def _frozen_publication():
 
 
 def main(argv=None):
+    from werewolf.observer_dtrs.speech_runtime import (
+        CONDITIONED_SPEECH_ARMS, CONDITIONED_SPEECH_METHOD, CognitionConditionedSpeechPolicy,
+        ReportEventArm, ThreeWaySpeechPolicy,
+    )
+
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="mode", required=True)
     compare = commands.add_parser("compare", help="评价有原始声明的新候选")
     diagnose = commands.add_parser("diagnose", help="只做既有候选依据诊断")
     online = commands.add_parser("online", help="以正式 ToM+3WD 执行固定种子的 Classic7 运行")
+    conditioned = commands.add_parser("online-conditioned", help="运行原生计划和社会价值选择的固定认知条件")
+    conditioned.add_argument("--arm", choices=CONDITIONED_SPEECH_ARMS, required=True)
+    conditioned.add_argument("--seed-namespace", required=True, help="两臂使用同一名称派生相同的有序种子")
     for command in (compare, diagnose):
         command.add_argument("--candidate-jsonl", type=Path, required=True)
         command.add_argument("--runtime-config", type=Path, required=True)
     online.add_argument("--delta", type=action_selection.parse_delta, required=True)
-    for command in (compare, online):
+    for command in (compare, online, conditioned):
         command.add_argument("--capsule", type=Path, required=True)
         command.add_argument("--capsule-digest", required=True)
         command.add_argument("--probability-artifact", type=Path, default=probability_study.DESTINATION)
         command.add_argument("--risk-artifact", type=Path, default=risk_study.DESTINATION)
+    for command in (compare, online):
         command.add_argument("--cognitive-artifact", type=Path, default=cognitive_study.DESTINATION)
-    online.add_argument("--campaign", type=Path, required=True, help="使用现有 Classic7 campaign JSON")
-    online.add_argument("--storage-profile", type=Path, help="默认使用现有服务器科研数据目录")
+    for command in (online, conditioned):
+        command.add_argument("--campaign", type=Path, required=True, help="使用现有 Classic7 campaign JSON")
+        command.add_argument("--storage-profile", type=Path, help="默认使用现有服务器科研数据目录")
     args = parser.parse_args(argv)
 
     if args.mode == "online":
         from scripts import collect_games
-        from werewolf.observer_dtrs.speech_runtime import ReportEventArm, ThreeWaySpeechPolicy
 
         components, sources = _decision_models(args, _frozen_publication())
         method = {"method": ReportEventArm.THREE_WAY.value, "thresholds": components["rule"].thresholds.to_record(),
                   "delta_exact": str(args.delta), **sources}
         return collect_games.run_campaign(args.campaign, storage_profile=args.storage_profile,
                                           online_policy=(partial(ThreeWaySpeechPolicy, delta=args.delta, **components), method))
+
+    if args.mode == "online-conditioned":
+        from scripts import collect_games
+
+        components, sources = _social_speech_models(args, _frozen_publication())
+        method = {"method": CONDITIONED_SPEECH_METHOD, "arm": args.arm, "seed_namespace": args.seed_namespace,
+                  "thresholds": components["rule"].thresholds.to_record(), **sources}
+        factory = partial(CognitionConditionedSpeechPolicy, arm=args.arm, **components)
+        return collect_games.run_campaign(args.campaign, storage_profile=args.storage_profile,
+                                          online_policy=(factory, method), seed_namespace=args.seed_namespace)
 
     destination = DESTINATIONS[args.mode]
     if destination.exists() or destination.is_symlink():

@@ -431,9 +431,23 @@ class ReportEventGamePolicy:
 class SpeechDecisionUnavailable(RuntimeError):
     """当前狼人发言没有可执行的正式选择。"""
 
-    def __init__(self, status):
+    def __init__(self, status, *, method="ToM+3WD"):
         self.status = status
-        super().__init__(f"ToM+3WD 无法完成发言决策：{status}")
+        super().__init__(f"{method} 无法完成发言决策：{status}")
+
+
+def _commit_scored_speech(selected, *, pre, env, recorder, handoff, predictor, audit):
+    audit['stage'] = 'commit'
+    step = commit_public_speech(selected['text'], pre=pre, env=env, recorder=recorder, handoff=handoff,
+                                scored_candidate=selected)
+    annotation = env.speech_annotations[-1]
+    audit['commit'] = {'action_id': recorder.submitted_gameplay_actions[-1].action_id,
+                       'event_id': annotation.event_id, 'annotation_digest': annotation.annotation_digest}
+    audit['stage'] = 'post_speech_final_tom'
+    audit['post_speech'] = predictor.observe_after_speech(
+        freeze_public_event_history(env.public_events), env.speech_annotations, selected['social_prediction'],
+    )
+    return step
 
 
 class ThreeWaySpeechPolicy:
@@ -508,16 +522,8 @@ class ThreeWaySpeechPolicy:
                 raise SpeechDecisionUnavailable(selection['status'])
             selected = decision['candidates'][selection['selected_index']]
 
-            audit['stage'] = 'commit'
-            step = commit_public_speech(selected['text'], pre=pre, env=env, recorder=recorder, handoff=handoff,
-                                        scored_candidate=selected)
-            annotation = env.speech_annotations[-1]
-            audit['commit'] = {'action_id': recorder.submitted_gameplay_actions[-1].action_id,
-                               'event_id': annotation.event_id, 'annotation_digest': annotation.annotation_digest}
-            audit['stage'] = 'post_speech_final_tom'
-            audit['post_speech'] = self._predictor.observe_after_speech(
-                freeze_public_event_history(env.public_events), env.speech_annotations, selected['social_prediction'],
-            )
+            step = _commit_scored_speech(selected, pre=pre, env=env, recorder=recorder, handoff=handoff,
+                                         predictor=self._predictor, audit=audit)
         except Exception as error:
             audit.update(status='failed', error_type=type(error).__name__, error_message=str(error))
             self._record(audit)
@@ -528,3 +534,140 @@ class ThreeWaySpeechPolicy:
 
     def after_step(self, *, env, done, info):
         """公开轨迹由原生环境更新，后续狼人 PRE 会重新读取。"""
+
+
+CONDITIONED_SPEECH_METHOD = 'cognition_conditioned_social_speech'
+CONDITIONED_SPEECH_ARMS = ('3wd', '2wd')
+
+
+def _conditioned_cognition(decisions, arm):
+    single = len(decisions['alive_wolf_ids']) == 1
+    events = {'speaker_hit': 'ps'} if single else {'speaker_hit': 'ps', 'team_hit': 'pT'}
+    observers = {}
+    for seat, row in decisions['observers'].items():
+        directions = {}
+        for event, field in events.items():
+            if event in row['permitted_premises']:
+                directions[event] = 'POS' if row['permitted_premises'][event] else 'NEG'
+            elif arm == '2wd':
+                directions[event] = 'POS' if row[field] > .5 else 'NEG'
+            else:
+                directions[event] = 'BND'
+        observers[seat] = directions
+    return {key: decisions[key] for key in ('boundary_id', 'acting_wolf', 'alive_wolf_ids')} | {'observers': observers}
+
+
+class CognitionConditionedSpeechPolicy:
+    """整局固定认知条件，只在狼人发言处执行原生计划及社会价值选择。"""
+
+    def __init__(self, *, agents, predictor, model, rule, arm, record_evidence):
+        if arm not in CONDITIONED_SPEECH_ARMS:
+            raise ValueError('未知的条件发言实验臂')
+        self._arm = arm
+        self._agents = tuple(agents)
+        self._predictor = predictor
+        self._model = model
+        self._rule = rule
+        self._record = record_evidence
+
+    def handle_pre(self, *, env, recorder, call_audit, observation, handoff):
+        if env.phase not in ('speech', 'speech_pk') or observation.get('identity') != 'Werewolf':
+            return None
+
+        from werewolf.observer_dtrs.report_state_decision import decide_pre
+        from werewolf.observer_dtrs.report_state_probability import predict_pre
+        from werewolf.observer_dtrs.speech_candidates import SpeechCandidates, SpeechText
+        from werewolf.observer_dtrs.speech_consequences import risk_diagnostics, score_candidates
+
+        if call_audit is not recorder.call_audit or recorder._env is not env:
+            raise ValueError('条件发言要求当前 Canonical Recorder 与调用记录')
+        pre = recorder.public_pre_for_handoff(handoff)
+        audit = {'method': CONDITIONED_SPEECH_METHOD, 'arm': self._arm, 'game_id': pre.game_id,
+                 'attempt_id': recorder.claim.attempt_id, 'boundary_id': pre.boundary_id,
+                 'prefix_digest': pre.prefix_digest, 'step_index': pre.step_index, 'acting_wolf': pre.current_speaker,
+                 'day': pre.public_temporal_state.day, 'phase': pre.public_temporal_state.phase.value, 'stage': 'pre'}
+        try:
+            if freeze_public_event_history(env.public_events).digest != pre.public_event_digest:
+                raise ValueError('条件发言的 pending PRE 已变化')
+            team = _legal_team(pre, observation)
+            seat = observation['current_act_idx']
+            actor = self._agents[seat - 1]
+            audit['stage'] = 'current_final_tom'
+            prediction = self._predictor.predict(pre)
+            q = ProbabilityMatrix(prediction.game_id, prediction.boundary_id, prediction.prefix_digest,
+                                  prediction.probabilities)
+            audit['stage'] = 'cognition'
+            decisions = decide_pre(predict_pre(pre, team, q, self._model), self._rule)
+            cognition = _conditioned_cognition(decisions, self._arm)
+            audit.update(current_q=q.values, cognition=decisions, planner_cognition=cognition)
+
+            audit['stage'] = 'plan_generation'
+            with call_audit.context(purpose=BackendCallPurpose.RUNTIME, operation_id=f'{pre.boundary_id}-plans',
+                                    boundary_id=pre.boundary_id, observer_id=pre.current_speaker, isolate_dispatches=True):
+                plans, claims = actor.plan_conditioned_speech(observation, pre_speech_belief=handoff, cognition=cognition)
+            candidates = [
+                {'index': i, 'planned_v1': [[pre.current_speaker, act.action,
+                                          None if act.target is None else PLAYER_IDS[act.target - 1]] for act in plan]}
+                for i, plan in enumerate(plans)
+            ]
+            audit.update(cognition_first_index=0, candidates=candidates)
+            audit['stage'] = 'actor_realization'
+            for plan, candidate in zip(plans, candidates, strict=True):
+                index = candidate['index']
+                audit['actor_index'] = index
+                with call_audit.context(purpose=BackendCallPurpose.RUNTIME, operation_id=f'{pre.boundary_id}-actor-{index}',
+                                        boundary_id=pre.boundary_id, observer_id=pre.current_speaker,
+                                        isolate_dispatches=True):
+                    candidate['text'] = actor.realize_conditioned_speech(observation, discussion_acts=plan,
+                                                                         claim_catalog=claims)
+            del audit['actor_index']
+
+            def candidate_perception(index, speech):
+                return call_audit.candidate_perception_context(boundary_id=pre.boundary_id, speaker_id=seat,
+                                                               candidate_index=index, speech=speech)
+
+            audit['stage'] = 'social_value'
+            audit['selection'] = {'status': 'incomplete_pool', 'selected_index': None}
+            batch = SpeechCandidates(pre, '', tuple(SpeechText(candidate['text']) for candidate in candidates))
+            social = score_candidates(batch, team, q, self._model, perceiver=env.speech_perceiver,
+                                      predictor=self._predictor, perception_context=candidate_perception)
+            baseline = 1 - social['current_exposure']['mean_team_probability']
+            audit['current_V_T'] = baseline
+            for candidate, scored in zip(candidates, social['candidates'], strict=True):
+                parsed, forecast = scored['parse'], scored['prediction']
+                candidate.update(text_sha256=scored['text_sha256'], v1_parse=parsed, v1_status=scored['v1_status'],
+                                 prediction_status=scored['prediction_status'], social_prediction=forecast,
+                                 plan_matches_v1=(candidate['planned_v1'] == parsed['normalized_actions']
+                                                  if parsed['parse_status'] == 'ok' else None))
+                if forecast is not None:
+                    forecast.update(V_T=forecast['V_soc'], G_T=forecast['V_soc'] - baseline,
+                                    **risk_diagnostics(forecast['exposure']['observers']))
+
+            if any(candidate['social_prediction'] is None for candidate in candidates):
+                if any(candidate['v1_status'] == 'parser_error' for candidate in candidates):
+                    audit['stage'] = 'parser'
+                    raise SpeechDecisionUnavailable('parser_failed', method=self._arm)
+                raise SpeechDecisionUnavailable('incomplete_pool', method=self._arm)
+
+            audit['stage'] = 'selection'
+            values = [candidate['social_prediction']['V_T'] for candidate in candidates]
+            best = max(values)
+            best_indices = [index for index, value in enumerate(values) if value == best]
+            selected_index = best_indices[0]
+            compared = len(values) == 2
+            audit['selection'] = {'status': 'selected', 'selected_index': selected_index, 'best_indices': best_indices,
+                                  'comparison_supported': compared, 'changed_from_first': selected_index != 0 if compared else None,
+                                  'first_V_T': values[0], 'selected_V_T': best,
+                                  'top_gap': best - min(values) if compared else None}
+            step = _commit_scored_speech(candidates[selected_index], pre=pre, env=env, recorder=recorder,
+                                         handoff=handoff, predictor=self._predictor, audit=audit)
+        except Exception as error:
+            audit.update(status='failed', error_type=type(error).__name__, error_message=str(error))
+            self._record(audit)
+            raise
+        audit.update(status='committed', stage='complete')
+        self._record(audit)
+        return step
+
+    def after_step(self, *, env, done, info):
+        """下一狼人发言从更新后的真实 PRE 重新推理。"""

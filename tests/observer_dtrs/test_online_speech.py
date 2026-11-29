@@ -27,7 +27,9 @@ from werewolf.canonical_collection.production_runtime import _RecordedRuntime, c
 from werewolf.envs.werewolf_text_env_v0 import WerewolfTextEnvV0
 from werewolf.observer_dtrs.report_state_decision import FrozenSharedRule, Thresholds
 from werewolf.observer_dtrs.speech_consequences import build_consequence_plan
-from werewolf.observer_dtrs.speech_runtime import SpeechDecisionUnavailable, ThreeWaySpeechPolicy
+from werewolf.observer_dtrs.speech_runtime import (
+    CONDITIONED_SPEECH_METHOD, CognitionConditionedSpeechPolicy, SpeechDecisionUnavailable, ThreeWaySpeechPolicy,
+)
 from werewolf.speech.commit_workflow import commit_public_speech
 
 
@@ -116,11 +118,7 @@ def build_policy(predictor, model, audit, agents, *, delta, undetermined=False, 
     return policy, wrapped, records
 
 
-def test_native_full_game_reuses_only_real_selection_and_updates_all_wolf_pres(tmp_path, model, predictor):
-    plan, claim, setup, agents, audit, recorder, _ = _runtime(plan=_plan(ordered_seed_pool=(1,)))
-    env = WerewolfTextEnvV0(random_seed=claim.seed, log_save_path=None, speech_perceiver=setup.speech_perceiver)
-    policy, wrapped, rows = build_policy(predictor, model, audit, agents, delta='1/4')
-    env.speech_perceiver.backend = wrapped
+def _track_native_actions(agents):
     native_calls = []
     for agent in agents:
         def native_speech(observation, *, pre_speech_belief, original=agent.act_with_pre_speech_belief):
@@ -146,6 +144,15 @@ def test_native_full_game_reuses_only_real_selection_and_updates_all_wolf_pres(t
 
         agent.act_with_pre_speech_belief = native_speech
         agent.act = native_action
+    return native_calls
+
+
+def test_native_full_game_reuses_only_real_selection_and_updates_all_wolf_pres(tmp_path, model, predictor):
+    plan, claim, setup, agents, audit, recorder, _ = _runtime(plan=_plan(ordered_seed_pool=(1,)))
+    env = WerewolfTextEnvV0(random_seed=claim.seed, log_save_path=None, speech_perceiver=setup.speech_perceiver)
+    policy, wrapped, rows = build_policy(predictor, model, audit, agents, delta='1/4')
+    env.speech_perceiver.backend = wrapped
+    native_calls = _track_native_actions(agents)
 
     replay = classic7_full_game_replay_executor(new_config())
     product = _RecordedRuntime(env, agents, list(ROLES), recorder, audit, replay, online_pilot=policy).run()
@@ -347,3 +354,236 @@ def test_fixed_campaign_keeps_all_attempts_and_failure_evidence(tmp_path, monkey
     for claim in state.claims:
         record = dest / 'restricted' / 'speech-evidence' / claim.attempt_id / '000008.json'
         assert json.loads(record.read_bytes())['status'] == 'no_certified_feasible_candidate'
+
+
+class ConditionedBackend:
+    supports_json_schema = True
+    first_text = '请结合前面的公开发言，逐一核对大家的说法。'
+    second_text = '仍有些细节需要大家在后面说清。'
+
+    def __init__(self, *, count=2, tie=False, failure=None):
+        self.count = count
+        self.tie = tie
+        self.failure = failure
+        self.plans = []
+        self.realizations = []
+        self.parses = []
+
+    def chat_with_metadata(self, *, messages, response_format=None, **kwargs):
+        prompt = messages[-1]['content']
+        if response_format is None:
+            assert 'PRIVATE COGNITION FOR THIS PRE' not in prompt and 'PRE-SPEECH PRIVATE BELIEF' not in prompt
+            assert 'speaker_hit' not in prompt and 'team_hit' not in prompt
+            self.realizations.append(prompt)
+            if '不作明确表态' in prompt.split('写作约束：', 1)[0].split('本轮必须完整表达、且只能表达以下冻结意图：', 1)[1]:
+                text = 'player8 的意见。' if self.failure == 'actor' else self.second_text
+            else:
+                text = self.first_text
+            return f'  {text}  ', {'finish_reason': 'stop'}
+
+        schema = response_format['json_schema']
+        assert schema['name'] == 'conditioned_discussion_plans'
+        cognition = json.loads(prompt.split('\n\nDISCUSSION ACTION SEMANTICS', 1)[0].splitlines()[-1])
+        assert set(cognition) == {'boundary_id', 'acting_wolf', 'alive_wolf_ids', 'observers'}
+        self.plans.append(cognition)
+        item_schema = schema['schema']['properties']['plans']['items']['properties']
+        content, stance = item_schema['public_content_selection'], item_schema['public_vote_stance_index']
+        first = content['oneOf'][2]['properties']['first_index']['enum'][0]
+        assert len(stance['enum']) > 2 or '平票' in prompt or '_speech_pk' in prompt
+        rows = [{'public_content_selection': {'mode': 'two', 'first_index': first, 'second_rank': 0},
+                 'public_vote_stance_index': stance['enum'][1]},
+                {'public_content_selection': {'mode': 'none'}, 'public_vote_stance_index': 0}]
+        return json.dumps({'plans': [] if self.failure == 'planner' else rows[:self.count]}), {'finish_reason': 'stop'}
+
+    def chat(self, *, messages, **kwargs):
+        prompt = messages[-1]['content']
+        self.parses.append(prompt)
+        if self.second_text in prompt and self.failure == 'parser':
+            return '格式错误'
+        if self.first_text in prompt and not self.tie:
+            speaker = re.search(r'当前发言者：(player[1-7])', prompt).group(1)
+            return f'{speaker} | point_as_non_werewolf | {speaker}'
+        return 'NONE'
+
+
+def _conditioned_policy(predictor, model, audit, agents, *, arm, **scenario):
+    backend = ConditionedBackend(**scenario)
+    wrapped = AuditedBackend(backend, audit)
+    adapter = GPTAgent(backend=wrapped, model_name=audit.plan.model_identity)
+
+    def plan(*args, **kwargs):
+        return adapter.plan_conditioned_speech(*args, **kwargs)
+
+    def realize(*args, **kwargs):
+        return adapter.realize_conditioned_speech(*args, **kwargs)
+
+    for agent in agents[:2]:
+        agent.plan_conditioned_speech = plan
+        agent.realize_conditioned_speech = realize
+
+    def predict(pre):
+        wolf = P.index(pre.current_speaker)
+        mass = .25 if pre.public_temporal_state.day == 1 else .9
+        matrix = [[0. if i == j else mass if j == wolf else (1 - mass) / 5 for j in range(7)]
+                  if i != wolf else list(frozen_q(pre).values[i]) for i in range(7)]
+        return SimpleNamespace(game_id=pre.game_id, boundary_id=pre.boundary_id, prefix_digest=pre.prefix_digest,
+                               probabilities=matrix)
+
+    predictor.predict = Mock(side_effect=predict)
+    rows = []
+    policy = CognitionConditionedSpeechPolicy(agents=agents, predictor=predictor, model=model, rule=RULE,
+                                              arm=arm, record_evidence=rows.append)
+    return policy, wrapped, rows
+
+
+@pytest.mark.parametrize('arm', ('3wd', '2wd'))
+def test_conditioned_policy_runs_full_game_with_real_commit(tmp_path, model, predictor, arm):
+    plan, claim, setup, agents, audit, recorder, _ = _runtime(plan=_plan(ordered_seed_pool=(1,)))
+    env = WerewolfTextEnvV0(random_seed=claim.seed, log_save_path=None, speech_perceiver=setup.speech_perceiver)
+    policy, wrapped, rows = _conditioned_policy(predictor, model, audit, agents, arm=arm)
+    env.speech_perceiver.backend = wrapped
+    native_calls = _track_native_actions(agents)
+
+    replay = classic7_full_game_replay_executor(new_config())
+    product = _RecordedRuntime(env, agents, list(ROLES), recorder, audit, replay, online_pilot=policy).run()
+    bundle = publish_canonical_game_bundle(tmp_path / recorder.game_id, plan=plan, claim=claim,
+                                          evidence=product.evidence, replay_executor=replay)
+    assert bundle.manifest['canonical_eligibility']
+    assert [call.args[0].boundary_id for call in predictor.predict.call_args_list] == [row['boundary_id'] for row in rows]
+    assert len(rows) == len(wrapped._backend.plans) == 7
+    assert native_calls.count('non_wolf_speech') == len(recorder.prefixes) - len(rows)
+    assert any('skill_wolf' in call for call in native_calls) and any('vote_pk' in call for call in native_calls)
+    assert len(wrapped._backend.realizations) == 2 * len(rows)
+    posts, seen_wolf_counts = set(), set()
+    public = {event['event_id']: event for event in env.public_events}
+    annotations = {annotation.event_id: annotation for annotation in env.speech_annotations}
+    for row, cognition in zip(rows, wrapped._backend.plans, strict=True):
+        assert row['arm'] == arm and row['status'] == 'committed' and cognition == json.loads(json.dumps(row['planner_cognition']))
+        assert set(cognition['observers']) == set(row['cognition']['observers'])
+        seen_wolf_counts.add(len(cognition['alive_wolf_ids']))
+        for seat, directions in cognition['observers'].items():
+            decision = row['cognition']['observers'][seat]
+            assert set(directions) == ({'speaker_hit'} if len(cognition['alive_wolf_ids']) == 1 else {'speaker_hit', 'team_hit'})
+            for event, direction in directions.items():
+                expected = decision['ds' if event == 'speaker_hit' else 'dT']
+                if arm == '2wd' and expected == 'BND':
+                    expected = 'POS' if decision['ps' if event == 'speaker_hit' else 'pT'] > .5 else 'NEG'
+                assert direction == expected
+
+        first, second = row['candidates']
+        assert len(first['planned_v1']) == 3 and first['planned_v1'][-1][1] == 'vote_intent'
+        assert second['planned_v1'] == [[row['acting_wolf'], 'no_commitment', None]]
+        assert first['plan_matches_v1'] is second['plan_matches_v1'] is False
+        assert second['v1_status'] == 'no_action' and second['v1_parse']['normalized_actions'] == []
+        assert row['selection']['changed_from_first'] and row['selection']['selected_index'] == 1
+        assert row['selection']['first_V_T'] < row['selection']['selected_V_T']
+        assert row['selection']['top_gap'] > 0
+        assert second['social_prediction']['G_T'] == second['social_prediction']['V_T'] - row['current_V_T']
+        event_id = row['commit']['event_id']
+        assert public[event_id]['raw_text'] == second['text'] == ConditionedBackend.second_text
+        assert not annotations[event_id].actions and row['post_speech']['reused_selected_prediction']
+        assert sum(event.get('raw_text') == first['text'] for event in public.values()) == 0
+        assert sum(event.get('raw_text') == second['text'] for event in public.values()) == len(rows)
+        posts.add((row['phase'], public[row['post_speech']['boundary_event_id']]['event_type']))
+        calls = [call for call in audit.records if call.boundary_id == row['boundary_id']]
+        assert sum(call.purpose is BackendCallPurpose.SPEECH_PERCEPTION for call in calls) == 1
+        assert sum(call.purpose is BackendCallPurpose.RUNTIME and '-candidate-' in call.operation_id for call in calls) == 1
+        assert sum(call.purpose is BackendCallPurpose.RUNTIME and '-actor-' in call.operation_id for call in calls) == 2
+    assert seen_wolf_counts == {1, 2}
+    assert posts == {('discussion', 'turn_start'), ('discussion', 'phase_change'),
+                     ('pk_discussion', 'turn_start'), ('pk_discussion', 'phase_change')}
+
+
+@pytest.mark.parametrize(('count', 'tie', 'best_indices'), [(1, False, [0]), (2, True, [0, 1])])
+def test_single_and_tied_conditioned_plans_keep_first_and_cache(model, predictor, count, tie, best_indices):
+    env, recorder, _ = pending_runtime(native=True)
+    policy, wrapped, rows = _conditioned_policy(predictor, model, recorder.call_audit,
+        [SimpleNamespace() for _ in range(7)], arm='3wd', count=count, tie=tie)
+    env.speech_perceiver.backend = wrapped
+    handoff = recorder._pending.handoff
+    policy.handle_pre(env=env, recorder=recorder, call_audit=recorder.call_audit,
+                      observation=env.get_observation(), handoff=handoff)
+    selection = rows[0]['selection']
+    assert selection['best_indices'] == best_indices and selection['selected_index'] == 0
+    assert selection['comparison_supported'] is tie
+    assert selection['top_gap'] == (0 if tie else None)
+    assert selection['changed_from_first'] is (False if tie else None)
+    assert predictor._model.calls == 1 and len(wrapped._backend.parses) == count
+    assert len(recorder.submitted_gameplay_actions) == 1
+    with pytest.raises(ValueError, match='unconsumed'):
+        recorder.public_pre_for_handoff(handoff)
+
+
+@pytest.mark.parametrize(('failure', 'stage', 'message'), [
+    ('planner', 'plan_generation', 'day_cognition'), ('actor', 'actor_realization', 'speech_realization'),
+    ('parser', 'parser', 'parser_failed'), ('score', 'social_value', 'incomplete_pool'),
+])
+def test_conditioned_failure_keeps_pending_and_does_not_select_partial_pool(model, predictor, failure, stage, message):
+    from werewolf.agents.llm_agent import GameplayGenerationExhausted
+    from werewolf.observer_dtrs.speech_consequences import ConsequenceCapacityError, ConsequencePlanBuilder
+    from unittest.mock import patch
+
+    env, recorder, _ = pending_runtime(native=True)
+    policy, wrapped, rows = _conditioned_policy(predictor, model, recorder.call_audit,
+        [SimpleNamespace() for _ in range(7)], arm='2wd', failure=failure)
+    env.speech_perceiver.backend = wrapped
+    before = snapshot(env, recorder)
+    build = ConsequencePlanBuilder.from_speech
+
+    def constrained(builder, text, actions):
+        if failure == 'score' and text == ConditionedBackend.second_text:
+            raise ConsequenceCapacityError('合成容量不足')
+        return build(builder, text, actions)
+
+    error_type = GameplayGenerationExhausted if failure in ('planner', 'actor') else SpeechDecisionUnavailable
+    with patch.object(ConsequencePlanBuilder, 'from_speech', constrained), pytest.raises(error_type, match=message):
+        policy.handle_pre(env=env, recorder=recorder, call_audit=recorder.call_audit,
+                          observation=env.get_observation(), handoff=recorder._pending.handoff)
+    assert snapshot(env, recorder) == before
+    assert rows[0]['stage'] == stage and rows[0]['status'] == 'failed' and 'commit' not in rows[0]
+    if failure in ('parser', 'score'):
+        assert rows[0]['candidates'][0]['social_prediction'] is not None
+        assert rows[0]['selection'] == {'status': 'incomplete_pool', 'selected_index': None}
+    if failure == 'actor':
+        assert rows[0]['actor_index'] == 1 and not wrapped._backend.parses
+
+
+def test_conditioned_cli_binds_two_arms_to_same_five_seeds(tmp_path, monkeypatch):
+    from werewolf import backends
+    from werewolf.interventions import gameplay_server
+
+    storage = tmp_path / 'storage.json'
+    storage.write_text(json.dumps({'artifact_root': str(tmp_path)}))
+    provenance = dict.fromkeys(('served_model_name', 'serve_config_sha256', 'model_manifest_sha256', 'hf_revision'), 'mock')
+    provenance['runtime_config_sha256'] = sha256_bytes(canonical_json_bytes(collect_games.cli._runtime(collect_games.RUNTIME)))
+    monkeypatch.setattr(collect_games, 'inspect_inputs', lambda: (provenance.copy(), 'mock'))
+    monkeypatch.setattr(collect_games, 'clean_head', lambda: '2' * 40)
+    monkeypatch.setattr(collect_games, 'live_preflight', Mock())
+    monkeypatch.setattr(backends, 'load_named_backends', lambda *a, **k: {})
+    monkeypatch.setattr(study, '_frozen_publication', lambda: object())
+    monkeypatch.setattr(study, '_social_speech_models', lambda *a: ({'rule': RULE}, {'final_tom': 'mock'}))
+    monkeypatch.setattr(study, '_decision_models', Mock(side_effect=AssertionError('不得加载 C1')))
+    runs = []
+
+    def execute(**kwargs):
+        runs.append(kwargs)
+        return SimpleNamespace(ledger_state=SimpleNamespace(claims=(), terminals=(), target_reached=True),
+                               collection_directory=kwargs['destination'])
+
+    monkeypatch.setattr(gameplay_server, 'execute_three_way_games', execute)
+    for arm in ('3wd', '2wd'):
+        campaign = tmp_path / f'{arm}.json'
+        campaign.write_text(json.dumps({'collection_id': f'conditioned-{arm}', 'target_games': 5,
+                                        'seed_pool_size': 5, 'call_limit': 1000}))
+        assert study.main(['online-conditioned', '--arm', arm, '--seed-namespace', 'conditioned-pair',
+                           '--campaign', str(campaign), '--storage-profile', str(storage),
+                           '--capsule', 'mock', '--capsule-digest', 'mock']) == 0
+    assert runs[0]['plan'].ordered_seed_pool == runs[1]['plan'].ordered_seed_pool == collect_games.derive_seed_pool('conditioned-pair', 5)
+    assert runs[0]['destination'] != runs[1]['destination']
+    for arm, run in zip(('3wd', '2wd'), runs, strict=True):
+        assert run['policy_factory'].func is CognitionConditionedSpeechPolicy
+        assert run['policy_factory'].keywords['arm'] == run['method']['arm'] == arm
+        assert run['method']['method'] == CONDITIONED_SPEECH_METHOD and 'delta_exact' not in run['method']
+        environment = dict(run['plan'].environment_provenance)
+        assert environment['seed_namespace'] == run['method']['seed_namespace'] == 'conditioned-pair'
+        assert environment['speech_method_sha256'] == sha256_bytes(canonical_json_bytes(run['method']))
