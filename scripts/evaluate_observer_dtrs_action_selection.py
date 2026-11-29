@@ -396,18 +396,22 @@ def main(argv=None):
     matrix_diagnostic = commands.add_parser("diagnose-matrix", help="无 LLM 的固定 PRE 任务空间诊断")
     matrix_diagnostic.add_argument("--candidate-jsonl", type=Path, required=True)
     matrix_diagnostic.add_argument("--probability-artifact", type=Path, default=probability_study.DESTINATION)
-    for command in (online_matrix, matrix_diagnostic):
+    matrix_candidates = commands.add_parser("matrix-candidates", help="封存固定 PRE 的矩阵及等预算候选评价")
+    matrix_candidates.add_argument("--candidate-jsonl", type=Path, required=True)
+    matrix_candidates.add_argument("--mechanism-artifact", type=Path, default=replay.frozen.DATA / "dtrs/speech-matrix-mechanism")
+    matrix_candidates.add_argument("--runtime-config", type=Path, default=ROOT / "configs/runtime/local-qwen35-9b.yaml")
+    for command in (online_matrix, matrix_diagnostic, matrix_candidates):
         command.add_argument("--teammate-artifact", type=Path, default=replay.frozen.DATA / "dtrs/report-state-teammate")
         command.add_argument("--six-risk-artifact", type=Path, default=replay.frozen.DATA / "dtrs/report-state-six-risk")
     for command in (compare, diagnose):
         command.add_argument("--candidate-jsonl", type=Path, required=True)
         command.add_argument("--runtime-config", type=Path, required=True)
     online.add_argument("--delta", type=action_selection.parse_delta, required=True)
-    for command in (compare, online, conditioned, online_matrix):
+    for command in (compare, online, conditioned, online_matrix, matrix_candidates):
         command.add_argument("--capsule", type=Path, required=True)
         command.add_argument("--capsule-digest", required=True)
         command.add_argument("--probability-artifact", type=Path, default=probability_study.DESTINATION)
-        if command is not online_matrix:
+        if command in (compare, online, conditioned):
             command.add_argument("--risk-artifact", type=Path, default=risk_study.DESTINATION)
     for command in (compare, online):
         command.add_argument("--cognitive-artifact", type=Path, default=cognitive_study.DESTINATION)
@@ -415,6 +419,51 @@ def main(argv=None):
         command.add_argument("--campaign", type=Path, required=True, help="使用现有 Classic7 campaign JSON")
         command.add_argument("--storage-profile", type=Path, help="默认使用现有服务器科研数据目录")
     args = parser.parse_args(argv)
+
+    if args.mode == "matrix-candidates":
+        from scripts import observer_dtrs_matrix_candidates as fixed
+
+        destination = replay.frozen.DATA / "dtrs/speech-matrix-candidates"
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError(f"已有固定 PRE 矩阵候选产物：{destination}")
+        teammate, head = matrix.frozen_inputs(args.teammate_artifact, args.six_risk_artifact,
+                                               e1_digest=probability_study.E1_MANIFEST_DIGEST)
+        publication = _frozen_publication()
+        plan, _, _, candidate_digest = replay.read_candidate_study(args.candidate_jsonl)
+        cohort = fixed.load_cohort(args.mechanism_artifact, plan, candidate_digest, publication, teammate,
+                                   args.probability_artifact, probability_study.E1_MANIFEST_DIGEST)
+        components, source = _social_speech_models(args, publication, load_rule=False)
+        if source["probability_source"]["probability_manifest_digest"] != probability_study.E1_MANIFEST_DIGEST:
+            raise ValueError("固定 PRE 候选评分需要封存 E1 最终部署参数")
+        agent, agent_settings = generation.load_agent(args.runtime_config)
+        perceiver, parser_settings = replay.load_perceiver(args.runtime_config)
+        identity = {**plan["sources"], "candidate_jsonl_sha256": candidate_digest,
+                    "mechanism_manifest_digest": fixed.MECHANISM_DIGEST,
+                    "six_risk_manifest_digest": matrix.RISK_DIGEST, "teammate_manifest_digest": teammate.manifest_digest,
+                    "parent_scope": "sealed_fixed_development_outer_fold_predictions",
+                    "posterior_score_scope": fixed.POST_ESTIMAND,
+                    "free_arm_scope": "fixed_pre_count_and_visible_3wd_directions_matched",
+                    "noopt_scope": "within_matrix_3wd_complete_pool_preferred_candidate",
+                    "deployment_score": {"e1": source["probability_source"], "final_tom": source["final_tom"],
+                                         "e1_parameters_sha256": sha256_bytes(canonical_json_bytes(components["model"])),
+                                         "teammate_parameters_sha256": sha256_bytes(canonical_json_bytes(head)),
+                                         "teammate_lambda": head["lambda"]},
+                    "runtime": {key: agent_settings[key] for key in
+                                ("runtime_config_sha256", "profile", "model", "temperature", "max_tokens", "max_retries")},
+                    "parser": parser_settings}
+        rows = [fixed.evaluate_pre(item, model=components["model"], head=head, agent=agent,
+                                   perceiver=perceiver, predictor=components["predictor"]) for item in cohort]
+        results = {**identity, **fixed.summarize(rows)}
+        kind = "observer_dtrs_speech_matrix_candidates"
+        archive = publish_artifact(destination, manifest_fields={
+            "artifact_type": kind, "schema_version": kind, "artifact_identity": destination.name, **identity,
+            "source_sha256": {str(path.relative_to(ROOT)): sha256_bytes(path.read_bytes()) for path in (
+                Path(__file__).resolve(), Path(fixed.__file__).resolve(), Path(matrix.__file__).resolve(),
+                ROOT / "werewolf/agents/gpt_agent.py", ROOT / "werewolf/agents/llm_agent.py",
+                ROOT / "werewolf/agents/prompt_template_v0.py", ROOT / "werewolf/observer_dtrs/speech_runtime.py")},
+        }, files={"results.json": canonical_json_bytes(results), "records.jsonl": canonical_jsonl_bytes(rows)})
+        print(json.dumps({"path": str(destination), "manifest_digest": archive.manifest_digest, "pres": len(rows)}), flush=True)
+        return
 
     if args.mode in ("diagnose-matrix", "online-matrix"):
         teammate, head = matrix.frozen_inputs(args.teammate_artifact, args.six_risk_artifact,

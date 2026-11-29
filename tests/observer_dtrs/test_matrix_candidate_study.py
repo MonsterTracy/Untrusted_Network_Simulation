@@ -1,0 +1,181 @@
+"""固定 PRE 真实候选入口的合成封存联结与 Mock 请求回归。"""
+
+import json
+import re
+from types import SimpleNamespace
+
+import pytest
+
+from scripts import observer_dtrs_matrix_candidates as study
+from tests.observer_dtrs.test_matrix_planner import HEAD, P, TEAM, discussion, panel_for
+from tests.observer_dtrs.test_speech_consequences import model, parent_matrix, predictor
+from werewolf.agents.gpt_agent import GPTAgent
+from werewolf.artifact_io import canonical_json_bytes, canonical_jsonl_bytes, publish_artifact
+from werewolf.backends.openai_compatible import OpenAICompatibleBackend
+from werewolf.observer_dtrs import report_state_probability as probability
+from werewolf.speech.speech_perceiver import SpeechPerceiver
+
+
+def _item():
+    pre = discussion(((P[0], (("point_as_werewolf", P[2]), ("oppose", P[2]), ("vote_intent", P[2]),
+                              ("vote_intent", P[5]))),
+                      (P[1], (("point_as_werewolf", P[5]),))))
+    panel = panel_for(pre, joint=(.3, .28, .24, .18), overrides={P[1]: (.09, .46, .45, 0.)})
+    prepared = study.diagnostic.prepare(pre, TEAM)
+    mechanism = study.diagnostic.compare(pre, TEAM, panel, prepared=prepared)
+    entry = {"game_id": pre.game_id, "boundary_id": pre.boundary_id, "position": "discussion_middle",
+             "alive_wolves": 2, "fold": 1}
+    return entry, pre, TEAM, parent_matrix(pre), panel, prepared, mechanism, {"scope": "sealed_outer_fold_parent_predictions"}
+
+
+class Client:
+    def __init__(self, *, fail_free=False, fail_parser_at=None):
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.request))
+        self.prompts = {}
+        self.fail_free = fail_free
+        self.actor_count = 0
+        self.actor_attempts = 0
+        self.parser_attempts = 0
+        self.fail_parser_at = fail_parser_at
+
+    def with_options(self, *, max_retries):
+        assert max_retries == 0
+        return self
+
+    def request(self, **kwargs):
+        prompt = kwargs["messages"][0]["content"]
+        fmt = kwargs.get("response_format")
+        if fmt and fmt["json_schema"]["name"] in ("matrix_discussion_plans", "free_discussion_plans"):
+            assert "PRE-SPEECH PRIVATE BELIEF" not in prompt
+            assert "FIXED PRE PUBLIC HISTORY AND SPEAKER-LEGAL TEAM" in prompt
+            name = fmt["json_schema"]["name"]
+            self.prompts.setdefault(name, []).append(prompt)
+            props = fmt["json_schema"]["schema"]["properties"]
+            if name == "matrix_discussion_plans":
+                data = json.loads(prompt.split("\n\nDISCUSSION ACTION SEMANTICS")[0].splitlines()[-1])
+                plans = {}
+                for cell, tasks in data["tasks"].items():
+                    task = tasks[0]
+                    index = task["main_action_indices"][0]
+                    action = ({"mode": "none"} if cell.endswith("-V")
+                              else {"mode": "one", "first_index": index})
+                    plans[cell] = {"task_index": task["task_index"], "public_content_selection": action,
+                                   "public_vote_stance_index": index if cell.endswith("-V") else 0}
+            else:
+                count = props["plans"]["minItems"]
+                assert count == props["plans"]["maxItems"] > 2
+                assert all(field not in prompt for field in ("main_action_indices", "task_index", "Self-I", "Team-V"))
+                plans = [{"public_content_selection": {"mode": "none"}, "public_vote_stance_index": 0}
+                         for _ in range(count)]
+                if self.fail_free:
+                    plans.pop()
+            content = json.dumps({"plans": plans, "preferred_index": int(not self.fail_free)})
+        elif "已经冻结的公开表达意图" in prompt:
+            self.actor_attempts += 1
+            if self.actor_attempts == 1:
+                content = "player8 的意见。"  # 原生 Actor 校验失败，仅重试这一次兑现。
+            else:
+                self.actor_count += 1
+                content = f"这段公开发言还有分歧。候选{self.actor_count}。"
+        else:
+            self.parser_attempts += 1
+            if self.parser_attempts == self.fail_parser_at:
+                raise RuntimeError("synthetic provider failure")
+            speaker = re.search(r"当前发言者：(player[1-7])", prompt).group(1)
+            match = re.search(r"候选(\d+)", prompt)
+            # 文本可变，只有每第三个候选有非空 V1。
+            content = f"{speaker} | point_as_non_werewolf | {speaker}" if int(match.group(1)) % 3 == 0 else "NONE"
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content), finish_reason="stop")])
+
+
+@pytest.mark.parametrize("fail_free", [False, True])
+def test_fixed_pre_reuses_native_scoring_and_records_request_contract(model, predictor, fail_free):
+    item = _item()
+    before = item[1].to_record()
+    client = Client(fail_free=fail_free)
+    backend = OpenAICompatibleBackend(client=client, default_model="mock", supports_json_schema=True)
+    actor = GPTAgent(backend=backend, model_name="mock")
+    result = study.evaluate_pre(item, model=model, head=HEAD, agent=actor,
+                                perceiver=SpeechPerceiver(backend=backend, model_name="mock"), predictor=predictor)
+    assert item[1].to_record() == before
+    json.loads(canonical_json_bytes(result))
+    first, mate, free = (result["arms"][arm] for arm in study.ARMS)
+    assert free["requested_candidates"] == first["requested_candidates"] > 2
+    assert free["active_task_indices"] is None
+    assert first["requested_candidates"] == item[6]["arms"]["3wd"]["budget"]
+    assert mate["requested_candidates"] == item[6]["arms"]["map-2wd"]["budget"]
+    assert first["timing"]["retries"] == 1
+    assert first["timing"]["requests"] == 2 + 2 * first["requested_candidates"]
+    assert first["metrics"]["parser_none"] and first["metrics"]["same_input_collisions"]
+    assert result["noopt"]["selected_index"] == first["selection"]["preferred_index"]
+    assert result["noopt"]["additional_requests"] == 0
+    assert sum(pool["timing"]["forward_calls"] for pool in result["arms"].values()) == 2
+    assert result["parent_probability"]["scope"] == "sealed_outer_fold_parent_predictions"
+    if fail_free:
+        assert free["status"] == "failed" and free["selection"]["selected_index"] is None
+        assert free["timing"]["requests"] == 1
+        assert result["paired"]["free_minus_matrix_3wd"]["selected_model_input_differs"] is None
+    else:
+        assert free["metrics"]["distinct_ordered_plans"] == 1
+        assert free["metrics"]["identical_plan_copies"] == free["requested_candidates"] - 1
+        assert free["timing"]["logical_calls"]["cognition"] == 1
+    summary = study.summarize([result])
+    assert summary["pres"] == 1 and summary["strata"]["2_wolf"]["pres"] == 1
+
+
+def test_parser_provider_failure_keeps_previous_evidence_and_other_arms(model, predictor):
+    client = Client(fail_parser_at=2)
+    backend = OpenAICompatibleBackend(client=client, default_model="mock", supports_json_schema=True)
+    result = study.evaluate_pre(_item(), model=model, head=HEAD, agent=GPTAgent(backend=backend, model_name="mock"),
+                                perceiver=SpeechPerceiver(backend=backend, model_name="mock"), predictor=predictor)
+    pool = result["arms"]["3wd"]
+    assert pool["status"] == "failed" and pool["selection"]["selected_index"] is None
+    assert pool["stage"] == "parser" and pool["metrics"]["parser_failed"] == 1
+    assert pool["metrics"]["parser_ok"] == 1 and pool["candidates"][0]["v1_parse"]["parse_status"] == "ok"
+    assert pool["operations"][-1]["requests"][0]["status"] == "request_error"
+    assert result["noopt"]["selected_index"] is None
+    assert all(result["arms"][arm]["status"] == "ok" for arm in ("map-2wd", "free-3wd"))
+
+
+def test_cohort_must_reproduce_seal_before_generation(tmp_path, monkeypatch):
+    _, pre, team, q, panel, _, rebuilt, _ = _item()
+    entries = [dict(game_id=f"mock-game-{i:06d}", boundary_id=pre.boundary_id, fold=1, alive_wolves=2)
+               for i in range(30)]
+    expected = {"publication_digest": "dev", "candidate_jsonl_sha256": "input",
+                "e1_manifest_digest": "e1", "teammate_manifest_digest": "mate",
+                "six_risk_manifest_digest": study.matrix.RISK_DIGEST}
+
+    def publish(name, kind, files, **fields):
+        return publish_artifact(tmp_path / name, manifest_fields={
+            "artifact_type": kind, "schema_version": kind, "artifact_identity": name, **fields}, files=files)
+
+    archive = publish("mechanism", study.MECHANISM_TYPE,
+                      {"records.jsonl": canonical_jsonl_bytes({**entry, **rebuilt} for entry in entries)}, **expected)
+    base = {"selected_method": probability.MULTINOMIAL, "best_lambda": {probability.MULTINOMIAL: .01},
+            "selection_folds": [0, 2, 3]}
+    e1 = publish("e1", probability.ARTIFACT_TYPE, {"results.json": canonical_json_bytes({
+        "outer_selection": {str(i): base for i in range(4)}})})
+    mate = publish("mate", study.matrix.TEAMMATE_TYPE, {"results.json": canonical_json_bytes({
+        "outer_selection": {"1": {"selection_folds": [0, 2, 3], "best_lambda": {"tom_conditioned": .03}}},
+        "e1_oof_selections": {"1": {"method": probability.MULTINOMIAL, "lambda": .01}}})})
+    monkeypatch.setattr(study, "MECHANISM_DIGEST", archive.manifest_digest)
+    monkeypatch.setattr(study.replay, "load_candidate_inputs", lambda *_: {
+        study.candidates.pre_key(entry): (pre, team, q) for entry in entries})
+    monkeypatch.setattr(study.diagnostic, "archived_panels", lambda *_: {
+        study.candidates.pre_key(entry): panel for entry in entries})
+    monkeypatch.setattr(study.candidates, "bind_q", lambda _, value: value)
+    plan = {"sources": {"publication_digest": "dev"}, "selected": entries}
+    # 替换模拟身份字段，仅让测试集中于封存逐条联结与折别。
+    monkeypatch.setattr(study, "open_artifact_envelope",
+                        lambda path, **_: e1 if path.name == "e1" else archive)
+    mate_ref = SimpleNamespace(manifest_digest="mate")
+    read = study.read_artifact_file
+    monkeypatch.setattr(study, "read_artifact_file", lambda env, name: read(mate if env is mate_ref else env, name))
+    cohort = study.load_cohort(tmp_path / "mechanism", plan, "input", None, mate_ref, tmp_path / "e1", "e1")
+    assert len(cohort) == 30 and cohort[0][-1]["teammate"]["lambda"] == .03
+    assert cohort[0][-1]["e1"]["train_folds"] == [0, 2, 3]
+    with pytest.raises(ValueError, match="封存机制诊断来源"):
+        study.load_cohort(tmp_path / "mechanism", plan, "changed", None, mate_ref, tmp_path / "e1", "e1")
+    plan["selected"] = list(reversed(entries))
+    with pytest.raises(ValueError, match="无法重现封存机制 PRE"):
+        study.load_cohort(tmp_path / "mechanism", plan, "input", None, mate_ref, tmp_path / "e1", "e1")

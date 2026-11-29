@@ -1021,6 +1021,8 @@ def build_day_cognition_prompt(
     tom_context=None,
     conditioned_cognition=None,
     matrix_tasks=None,
+    fixed_public_context=None,
+    free_cognition=None,
 ):
     """Select public discussion intent from one frozen PRE belief."""
 
@@ -1030,14 +1032,20 @@ def build_day_cognition_prompt(
         raise ValueError("candidate_snapshot must be a non-empty tuple")
     if any(not isinstance(act, DiscussionAct) for act in candidate_snapshot):
         raise TypeError("candidate_snapshot must contain DiscussionAct values")
-    if not isinstance(pre_speech_belief, SpeakerPREBeliefHandoff):
+    if fixed_public_context is None and not isinstance(pre_speech_belief, SpeakerPREBeliefHandoff):
         raise TypeError(
             "day cognition requires immutable SpeakerPREBeliefHandoff"
         )
-    context = _build_gameplay_context(
-        observation,
-        claim_catalog=claim_catalog,
-    )
+    if fixed_public_context is None:
+        context = _build_gameplay_context(observation, claim_catalog=claim_catalog)
+    else:
+        if pre_speech_belief is not None or (matrix_tasks is None and free_cognition is None):
+            raise ValueError("固定 PRE 只允许公开历史、合法狼队信息和明确的预测输入")
+        context = STRICT_CLASSIC7_GAME_DESCRIPTION + "\n\n"
+        context += "FIXED PRE PUBLIC HISTORY AND SPEAKER-LEGAL TEAM\n"
+        context += json.dumps(fixed_public_context, ensure_ascii=False, separators=(",", ":"))
+        context += ("\n狼队信息及预测仅供内部规划。不要公开真实狼队身份、预测前提或不可见的私人报告。"
+                    "可以根据公开议题使用合法发言意图。")
     content_indices = project_discussion_content_indices(candidate_snapshot)
     content_candidate_text = "\n".join(
         f"{index}: {render_discussion_act(act)}"
@@ -1051,8 +1059,10 @@ def build_day_cognition_prompt(
         )
     )
     claim_ids = [claim.claim_id for claim in claim_catalog]
-    prompt_payload = pre_speech_belief.prompt_payload()
-    pre_speech_belief_block = f"""PRE-SPEECH PRIVATE BELIEF (IMMUTABLE INPUT)
+    pre_speech_belief_block = ""
+    if pre_speech_belief is not None:
+        prompt_payload = pre_speech_belief.prompt_payload()
+        pre_speech_belief_block = f"""PRE-SPEECH PRIVATE BELIEF (IMMUTABLE INPUT)
 {json.dumps(prompt_payload, ensure_ascii=False, separators=(",", ":"))}
 This is the exact readonly self-report captured at the current PRE boundary.
 Use it as the fixed private wolf-suspicion support for this cognition; do not
@@ -1084,6 +1094,20 @@ selected, the program represents the empty discussion intent canonically.
 These indices describe only what the current speaker intends to communicate
 publicly. They are public claim/positioning primitives, not truth labels.
 Strategic deception and bluff remain allowed within this frozen candidate space."""
+    if free_cognition is not None:
+        return f"""{context}
+
+FIXED PRE ALLOWED MODEL PREDICTIONS
+以下是可采用的观察者预测方向。speaker_hit 指命中发言者，teammate_hit 指命中存活队友，
+team_hit 指命中至少一只存活狼。正负方向均是预测。公开事实也可独立支持计划。
+{json.dumps(free_cognition, ensure_ascii=False, separators=(",", ":"))}
+
+DISCUSSION ACTION SEMANTICS
+{_render_discussion_action_glossary()}
+{intent_instructions}
+一次返回指定数量的原生计划，不必让正文或意图互不相同。preferred_index 从 0 开始，
+表示评分前实际首选。仅返回 plans 和 preferred_index。"""
+
     if matrix_tasks is not None:
         return f"""{context}
 

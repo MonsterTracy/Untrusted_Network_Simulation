@@ -571,6 +571,86 @@ def _conditioned_selection(values, preferred, *, optimize):
             'top_gap': ranked[0] - ranked[1] if compared else None}
 
 
+def matrix_plan_batch(actor, observation, handoff, snapshot, active, evidence, *, fixed_public_context=None):
+    """在线与固定 PRE 使用同一批矩阵计划和对应任务索引。"""
+    kwargs = {} if fixed_public_context is None else {"fixed_public_context": fixed_public_context}
+    indexed, preferred, claims = actor.plan_matrix_speech(
+        observation, pre_speech_belief=handoff, snapshot=snapshot, tasks=active, evidence=evidence, **kwargs)
+    return [(plan, {"cell": cell, "task_index": index})
+            for cell, (index, plan) in zip(active, indexed, strict=True)], preferred, claims
+
+
+def evaluate_conditioned_pool(pre, team, q, model, *, actor, observation, generate, request, perceiver,
+                              perception, predictor, audit, arm, matrix_head=None, optimize=True,
+                              cache=None, record_forward=None):
+    """规划、兑现和评分。提交由在线调用方独立执行。"""
+    from werewolf.observer_dtrs import matrix_planner, report_state_probability as probability
+    from werewolf.observer_dtrs.speech_candidates import SpeechCandidates, SpeechText
+    from werewolf.observer_dtrs.speech_consequences import risk_diagnostics, score_candidates
+
+    using_matrix_value = matrix_head is not None
+    audit['stage'] = 'plan_generation'
+    with request('cognition', None):
+        plans, preferred, claims = generate()
+    candidates = [
+        {'index': i, 'planned_v1': [[pre.current_speaker, act.action,
+                                    None if act.target is None else PLAYER_IDS[act.target - 1]] for act in plan], **source}
+        for i, (plan, source) in enumerate(plans)
+    ]
+    audit['cognition_preferred_index' if using_matrix_value else 'cognition_first_index'] = preferred
+    audit['candidates'] = candidates
+
+    audit['stage'] = 'actor_realization'
+    for (plan, _), candidate in zip(plans, candidates, strict=True):
+        index = candidate['index']
+        audit['actor_index'] = index
+        with request('actor', index):
+            candidate['text'] = actor.realize_conditioned_speech(observation, discussion_acts=plan,
+                                                                 claim_catalog=claims)
+    del audit['actor_index']
+
+    audit['stage'] = 'social_value'
+    audit['selection'] = {'status': 'incomplete_pool', 'selected_index': None}
+    batch = SpeechCandidates(pre, '', tuple(SpeechText(candidate['text']) for candidate in candidates))
+    social = score_candidates(batch, team, q, model, perceiver=perceiver, predictor=predictor,
+                              perception_context=perception, cache=cache, record_forward=record_forward)
+    current = social['current_exposure']
+    baseline = (fsum(row['q0'] for row in current['observers'].values()) / len(current['observers'])
+                if using_matrix_value else 1 - current['mean_team_probability'])
+    audit['current_V_T'] = baseline
+    contexts = contexts_for_pre(pre, team) if using_matrix_value else ()
+    for candidate, scored in zip(candidates, social['candidates'], strict=True):
+        parsed, forecast = scored['parse'], scored['prediction']
+        candidate.update(text_sha256=scored['text_sha256'], v1_parse=parsed, v1_status=scored['v1_status'],
+                         prediction_status=scored['prediction_status'], social_prediction=forecast,
+                         plan_matches_v1=(candidate['planned_v1'] == parsed['normalized_actions']
+                                          if parsed['parse_status'] == 'ok' else None))
+        if forecast is not None:
+            observers = forecast['exposure']['observers']
+            value = (fsum(row['q0'] for row in observers.values()) / len(observers)
+                     if using_matrix_value else forecast['V_soc'])
+            forecast.update(V_T=value, G_T=value - baseline, **risk_diagnostics(observers))
+            if using_matrix_value:
+                features = [(ctx, probability.observer_report_features(
+                    ctx, forecast['q'][PLAYER_IDS.index(ctx.observer_id)])) for ctx in contexts]
+                forecast.update(matrix_planner.post_diagnostics(features, observers, matrix_head))
+
+    if any(candidate['social_prediction'] is None for candidate in candidates):
+        if any(candidate['v1_status'] == 'parser_error' for candidate in candidates):
+            audit['stage'] = 'parser'
+            raise SpeechDecisionUnavailable('parser_failed', method=arm)
+        raise SpeechDecisionUnavailable('incomplete_pool', method=arm)
+    audit['stage'] = 'selection'
+    values = [candidate['social_prediction']['V_T'] for candidate in candidates]
+    selection = _conditioned_selection(values, preferred, optimize=optimize)
+    if using_matrix_value:
+        selection['preferred_index'] = preferred
+        selection['changed_from_preferred'] = selection.pop('changed_from_first')
+        selection['preferred_V_T'] = selection.pop('first_V_T')
+    audit['selection'] = selection
+    return selection['selected_index']
+
+
 class CognitionConditionedSpeechPolicy:
     """整局固定认知条件，只在狼人发言处执行原生计划及社会价值选择。"""
 
@@ -596,8 +676,6 @@ class CognitionConditionedSpeechPolicy:
         from werewolf.observer_dtrs.report_state_decision import decide_pre
         from werewolf.agents.prompt_template_v0 import freeze_discussion_candidates
         from werewolf.observer_dtrs import matrix_planner, report_state_probability as probability
-        from werewolf.observer_dtrs.speech_candidates import SpeechCandidates, SpeechText
-        from werewolf.observer_dtrs.speech_consequences import risk_diagnostics, score_candidates
 
         if call_audit is not recorder.call_audit or recorder._env is not env:
             raise ValueError('条件发言要求当前 Canonical Recorder 与调用记录')
@@ -620,7 +698,6 @@ class CognitionConditionedSpeechPolicy:
                                   prediction.probabilities)
             audit['stage'] = 'cognition'
             audit['current_q'] = q.values
-            preferred = 0
             if matrix_mode:
                 features = probability.pre_features(pre, team, q)
                 alive = features[0][0].alive_wolf_ids
@@ -638,81 +715,30 @@ class CognitionConditionedSpeechPolicy:
                 cognition = _conditioned_cognition(decisions, self._arm)
                 audit.update(cognition=decisions, planner_cognition=cognition)
 
-            audit['stage'] = 'plan_generation'
-            with call_audit.context(purpose=BackendCallPurpose.RUNTIME, operation_id=f'{pre.boundary_id}-plans',
-                                    boundary_id=pre.boundary_id, observer_id=pre.current_speaker, isolate_dispatches=True):
-                if matrix_mode:
-                    indexed, preferred, claims = actor.plan_matrix_speech(
-                        observation, pre_speech_belief=handoff, snapshot=snapshot, tasks=active, evidence=evidence)
-                    plans = tuple(plan for _, plan in indexed)
-                else:
-                    plans, claims = actor.plan_conditioned_speech(observation, pre_speech_belief=handoff, cognition=cognition)
-            candidates = [
-                {'index': i, 'planned_v1': [[pre.current_speaker, act.action,
-                                          None if act.target is None else PLAYER_IDS[act.target - 1]] for act in plan]}
-                for i, plan in enumerate(plans)
-            ]
             if matrix_mode:
-                for cell, (task_index, _), candidate in zip(active, indexed, candidates, strict=True):
-                    candidate.update(cell=cell, task_index=task_index)
-            audit['cognition_preferred_index' if matrix_mode else 'cognition_first_index'] = preferred
-            audit['candidates'] = candidates
-            audit['stage'] = 'actor_realization'
-            for plan, candidate in zip(plans, candidates, strict=True):
-                index = candidate['index']
-                audit['actor_index'] = index
-                with call_audit.context(purpose=BackendCallPurpose.RUNTIME, operation_id=f'{pre.boundary_id}-actor-{index}',
-                                        boundary_id=pre.boundary_id, observer_id=pre.current_speaker,
-                                        isolate_dispatches=True):
-                    candidate['text'] = actor.realize_conditioned_speech(observation, discussion_acts=plan,
-                                                                         claim_catalog=claims)
-            del audit['actor_index']
+                generate = lambda: matrix_plan_batch(actor, observation, handoff, snapshot, active, evidence)
+            else:
+                def generate():
+                    plans, claims = actor.plan_conditioned_speech(
+                        observation, pre_speech_belief=handoff, cognition=cognition)
+                    return [(plan, {}) for plan in plans], 0, claims
 
-            def candidate_perception(index, speech):
+            def request(kind, index):
+                suffix = 'plans' if kind == 'cognition' else f'actor-{index}'
+                return call_audit.context(purpose=BackendCallPurpose.RUNTIME, operation_id=f'{pre.boundary_id}-{suffix}',
+                                          boundary_id=pre.boundary_id, observer_id=pre.current_speaker,
+                                          isolate_dispatches=True)
+
+            def perception(index, speech):
                 return call_audit.candidate_perception_context(boundary_id=pre.boundary_id, speaker_id=seat,
                                                                candidate_index=index, speech=speech)
 
-            audit['stage'] = 'social_value'
-            audit['selection'] = {'status': 'incomplete_pool', 'selected_index': None}
-            batch = SpeechCandidates(pre, '', tuple(SpeechText(candidate['text']) for candidate in candidates))
-            social = score_candidates(batch, team, q, self._model, perceiver=env.speech_perceiver,
-                                      predictor=self._predictor, perception_context=candidate_perception)
-            baseline = 1 - social['current_exposure']['mean_team_probability']
-            if matrix_mode:
-                baseline = fsum(row['q0'] for row in panel.values()) / len(panel)
-            audit['current_V_T'] = baseline
-            for candidate, scored in zip(candidates, social['candidates'], strict=True):
-                parsed, forecast = scored['parse'], scored['prediction']
-                candidate.update(text_sha256=scored['text_sha256'], v1_parse=parsed, v1_status=scored['v1_status'],
-                                 prediction_status=scored['prediction_status'], social_prediction=forecast,
-                                 plan_matches_v1=(candidate['planned_v1'] == parsed['normalized_actions']
-                                                  if parsed['parse_status'] == 'ok' else None))
-                if forecast is not None:
-                    observers = forecast['exposure']['observers']
-                    value = (fsum(row['q0'] for row in observers.values()) / len(observers)
-                             if matrix_mode else forecast['V_soc'])
-                    forecast.update(V_T=value, G_T=value - baseline, **risk_diagnostics(observers))
-                    if matrix_mode:
-                        post_features = [(ctx, probability.observer_report_features(
-                            ctx, forecast['q'][PLAYER_IDS.index(ctx.observer_id)])) for ctx, _ in features]
-                        forecast.update(matrix_planner.post_diagnostics(
-                            post_features, observers, self._matrix_head))
-
-            if any(candidate['social_prediction'] is None for candidate in candidates):
-                if any(candidate['v1_status'] == 'parser_error' for candidate in candidates):
-                    audit['stage'] = 'parser'
-                    raise SpeechDecisionUnavailable('parser_failed', method=self._arm)
-                raise SpeechDecisionUnavailable('incomplete_pool', method=self._arm)
-
-            audit['stage'] = 'selection'
-            values = [candidate['social_prediction']['V_T'] for candidate in candidates]
-            selection = _conditioned_selection(values, preferred, optimize=self._optimize)
-            if matrix_mode:
-                selection['preferred_index'] = preferred
-                selection['changed_from_preferred'] = selection.pop('changed_from_first')
-                selection['preferred_V_T'] = selection.pop('first_V_T')
-            audit['selection'] = selection
-            selected_index = selection['selected_index']
+            selected_index = evaluate_conditioned_pool(
+                pre, team, q, self._model, actor=actor, observation=observation, generate=generate, request=request,
+                perceiver=env.speech_perceiver, perception=perception, predictor=self._predictor, audit=audit,
+                arm=self._arm, matrix_head=self._matrix_head, optimize=self._optimize,
+            )
+            candidates = audit['candidates']
             step = _commit_scored_speech(candidates[selected_index], pre=pre, env=env, recorder=recorder,
                                          handoff=handoff, predictor=self._predictor, audit=audit)
         except Exception as error:

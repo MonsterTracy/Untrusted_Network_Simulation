@@ -561,6 +561,8 @@ class GPTAgent(LLMAgent):
         matrix_tasks=None,
         matrix_evidence=None,
         candidate_snapshot=None,
+        fixed_public_context=None,
+        free_cognition=None,
     ):
         player_id = observation.get("current_act_idx")
         phase = observation.get("phase")
@@ -581,6 +583,8 @@ class GPTAgent(LLMAgent):
             tom_context=tom_context,
             conditioned_cognition=conditioned_cognition,
             matrix_tasks=matrix_records,
+            fixed_public_context=fixed_public_context,
+            free_cognition=free_cognition,
         )
         content, metadata = self._chat_with_metadata(
             [{"role": "user", "content": prompt}],
@@ -601,6 +605,7 @@ class GPTAgent(LLMAgent):
                 claim_ids=claim_ids,
                 plan_batch=conditioned_cognition is not None,
                 matrix_tasks=matrix_tasks,
+                free_budget=None if free_cognition is None else free_cognition["candidate_count"],
             ),
             extra_body={"chat_template_kwargs": {"enable_thinking": False}},
         )
@@ -611,6 +616,11 @@ class GPTAgent(LLMAgent):
             )
         if matrix_tasks is not None:
             decoded = parse_matrix_discussion_plans(content, candidate_snapshot=candidate_snapshot, matrix_tasks=matrix_tasks)
+            return decoded, candidate_snapshot, claim_catalog
+        if free_cognition is not None:
+            decoded = parse_conditioned_discussion_plans(
+                content, candidate_snapshot=candidate_snapshot, free_budget=free_cognition["candidate_count"],
+            )
             return decoded, candidate_snapshot, claim_catalog
         if conditioned_cognition is not None:
             plans = parse_conditioned_discussion_plans(content, candidate_snapshot=candidate_snapshot)
@@ -634,17 +644,31 @@ class GPTAgent(LLMAgent):
         return tuple(compile_discussion_intent(snapshot, public_content_action_indices=indices,
                                               public_vote_stance_index=stance) for indices, stance in plans), claims
 
-    def plan_matrix_speech(self, observation, *, pre_speech_belief, snapshot, tasks, evidence):
+    def plan_matrix_speech(self, observation, *, pre_speech_belief, snapshot, tasks, evidence, fixed_public_context=None):
         """由同一批 Cognition 选择各格计划和评分前首选。"""
         temperature, max_tokens = self._request_limits()
         with model_request_details(kind="day_cognition", attempt=1):
             (decoded, preferred), _, claims = self._generate_day_cognition_once(
                 observation, pre_speech_belief=pre_speech_belief, temperature=temperature, max_tokens=max_tokens,
                 attempt=1, matrix_tasks=tasks, matrix_evidence=evidence, candidate_snapshot=snapshot,
+                fixed_public_context=fixed_public_context,
             )
         plans = tuple((index, compile_discussion_intent(snapshot, public_content_action_indices=indices,
                                                        public_vote_stance_index=stance))
                       for index, indices, stance in decoded)
+        return plans, preferred, claims
+
+    def plan_free_speech(self, observation, *, snapshot, fixed_public_context, cognition):
+        """固定 PRE 的等候选数自由规划，同样一次解码并保留事前首选。"""
+        temperature, max_tokens = self._request_limits()
+        with model_request_details(kind="day_cognition", attempt=1):
+            (decoded, preferred), _, claims = self._generate_day_cognition_once(
+                observation, pre_speech_belief=None, temperature=temperature, max_tokens=max_tokens,
+                attempt=1, candidate_snapshot=snapshot, fixed_public_context=fixed_public_context,
+                free_cognition=cognition,
+            )
+        plans = tuple(compile_discussion_intent(snapshot, public_content_action_indices=indices,
+                                                public_vote_stance_index=stance) for indices, stance in decoded)
         return plans, preferred, claims
 
     def realize_conditioned_speech(self, observation, *, discussion_acts, claim_catalog):

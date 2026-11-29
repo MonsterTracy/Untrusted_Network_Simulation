@@ -200,6 +200,7 @@ def day_cognition_response_format(
     claim_ids,
     plan_batch=False,
     matrix_tasks=None,
+    free_budget=None,
 ):
     if supports_json_schema is not True:
         raise BackendError(
@@ -253,6 +254,17 @@ def day_cognition_response_format(
                            "plans": {"type": "object", "additionalProperties": False,
                                      "required": list(cells), "properties": cells},
                            "preferred_index": {"type": "integer", "enum": list(range(len(cells)))},
+                       }},
+        }}
+    if free_budget is not None:
+        return {"type": "json_schema", "json_schema": {
+            "name": "free_discussion_plans", "strict": True,
+            "schema": {"type": "object", "additionalProperties": False, "required": ["plans", "preferred_index"],
+                       "properties": {
+                           "plans": {"type": "array", "minItems": free_budget, "maxItems": free_budget,
+                                     "items": {"type": "object", "additionalProperties": False,
+                                               "required": list(intent_properties), "properties": intent_properties}},
+                           "preferred_index": {"type": "integer", "enum": list(range(free_budget))},
                        }},
         }}
     if plan_batch:
@@ -504,15 +516,23 @@ def parse_day_cognition_response(
     )
 
 
-def parse_conditioned_discussion_plans(raw_response, *, candidate_snapshot):
+def parse_conditioned_discussion_plans(raw_response, *, candidate_snapshot, free_budget=None):
     """读取有序候选并沿用原生内容索引及投票立场解码。"""
     try:
         payload = json.loads(raw_response)
     except (TypeError, json.JSONDecodeError) as exc:
         raise BeliefValidationError("条件发言计划响应不是有效 JSON") from exc
-    if (not isinstance(payload, dict) or set(payload) != {"plans"}
-            or not isinstance(payload["plans"], list) or not 1 <= len(payload["plans"]) <= 2):
-        raise BeliefValidationError("条件发言计划须包含一至两份计划")
+    expected = {"plans"} if free_budget is None else {"plans", "preferred_index"}
+    if not isinstance(payload, dict) or set(payload) != expected or not isinstance(payload["plans"], list):
+        message = ("条件发言计划须包含一至两份计划" if free_budget is None else "自由计划响应字段无效")
+        raise BeliefValidationError(message)
+    count = len(payload["plans"])
+    if free_budget is None:
+        if not 1 <= count <= 2:
+            raise BeliefValidationError("条件发言计划须包含一至两份计划")
+    elif (count != free_budget or type(payload["preferred_index"]) is not int
+          or not 0 <= payload["preferred_index"] < count):
+        raise BeliefValidationError("自由计划数量或首选索引不符合固定 PRE 预算")
     plans = []
     for item in payload["plans"]:
         if not isinstance(item, dict) or set(item) != {"public_content_selection", "public_vote_stance_index"}:
@@ -522,6 +542,8 @@ def parse_conditioned_discussion_plans(raw_response, *, candidate_snapshot):
         if type(stance) is not int or not 0 <= stance < len(project_discussion_vote_stances(candidate_snapshot)):
             raise BeliefValidationError("条件发言计划投票立场索引无效")
         plans.append((indices, stance))
+    if free_budget is not None:
+        return tuple(plans), payload["preferred_index"]
     return tuple(plans)
 
 

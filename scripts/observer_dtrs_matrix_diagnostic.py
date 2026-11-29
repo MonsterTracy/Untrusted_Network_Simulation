@@ -49,18 +49,21 @@ def _action_records(actions):
     return [[act.action, act.target] for act in sorted(actions, key=lambda act: (act.action, act.target or 0))]
 
 
-def compare(pre, team, panel):
-    order, _, _, _ = candidates.speech_window(pre, team)
-    observer_contexts = contexts_for_pre(pre, team)
-    alive = observer_contexts[0].alive_wolf_ids
-    observers = tuple(ctx.observer_id for ctx in observer_contexts)
-    if set(panel) != set(observers):
-        return {"status": "unavailable", "reason": "incomplete_oof_observer_panel",
-                "observers": observers, "missing_observers": sorted(set(observers) - set(panel))}
+def prepare(pre, team):
+    """离线从权威边界恢复原生动作快照及完整合法观察者。"""
+    order, _, observers, _ = candidates.speech_window(pre, team)
+    alive = contexts_for_pre(pre, team)[0].alive_wolf_ids
     actor = PLAYER_IDS.index(pre.current_speaker) + 1
     targets = [i for i, seat in enumerate(PLAYER_IDS, 1) if seat in order and i != actor]
     snapshot = discussion_actions_for_speaker(actor, targets)
-    table = matrix.build_tasks(pre, alive, observers, snapshot)
+    return alive, observers, snapshot, matrix.build_tasks(pre, alive, observers, snapshot)
+
+
+def compare(pre, team, panel, *, prepared=None):
+    alive, observers, snapshot, table = prepare(pre, team) if prepared is None else prepared
+    if set(panel) != set(observers):
+        return {"status": "unavailable", "reason": "incomplete_oof_observer_panel",
+                "observers": observers, "missing_observers": sorted(set(observers) - set(panel))}
     public = tuple(i for i, t in enumerate(table) if t.required_premise is None)
     output, permissions, masks, task_ids, unions = {}, {}, {}, {}, {}
     for arm in matrix.ARMS:
