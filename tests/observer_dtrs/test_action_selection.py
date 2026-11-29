@@ -1,4 +1,4 @@
-"""显式依据、三臂共用评价和精确容忍量用合成 PRE 验证。"""
+"""显式依据、E5 共用评价和精确容忍量用合成 PRE 验证。"""
 
 from dataclasses import asdict, replace
 from fractions import Fraction
@@ -104,7 +104,7 @@ def test_single_wolf_disallows_other_only_hit_combination_and_archives_stay_unde
     verdict = verification(batch)
     assert verdict["origin"] == "retrospective" and verdict["candidates"][0]["status"] == "no_predictive_premise"
     with pytest.raises(ValueError, match="原始依据声明"):
-        select.compare_actions(batch, {}, RULE, verdict, {}, {}, delta=0)
+        select.compare_actions(batch, {}, RULE, verdict, {}, {}, cognitive_c0={})
 
 
 def test_one_blind_audit_records_omissions_and_uncertainty_in_original_order():
@@ -182,6 +182,13 @@ def test_exact_breakpoints_tie_rules_and_failures_within_band():
     with pytest.raises(ValueError, match="delta"):
         select.select_with_sensitivity(scores, range(4), "-.1")
 
+    singleton = select.select_with_sensitivity(scores, [2], 0, information_key=None)
+    assert singleton["selected_index"] == 2
+    unresolved = [{"V_soc": .9, "V_info": None}, {"V_soc": .8, "V_info": .5}]
+    selected = select.select_with_sensitivity(unresolved, [0, 1], 0)
+    assert selected["selected_index"] == 0 and selected["selected_V_info"] is None
+    assert select.select_with_sensitivity(unresolved, [0, 1], ".1")["status"] == "info_value_missing_in_band"
+
 
 def comparison_inputs(batch):
     pre = batch.pre
@@ -197,24 +204,35 @@ def comparison_inputs(batch):
     return panel, {**identity, "observer_ids": observer_ids, "candidates": social}, {**identity, "head_statuses": {}, "candidates": info}
 
 
-def test_three_arms_change_only_permissions_and_report_set_nesting():
+def constant_c0(info):
+    shared = info["candidates"][0]["observers"]
+    return {**info, "candidates": [{**candidate, "observers": shared} for candidate in info["candidates"]]}
+
+
+def compare_arms(batch, panel, verdict, social, info):
+    return select.compare_actions(batch, panel, RULE, verdict, social, info, cognitive_c0=constant_c0(info))
+
+
+def test_five_arms_share_inputs_and_report_set_nesting():
     pre = discussion_pre()
     batch = parse(pre, payload(pre))
     panel, social, info = comparison_inputs(batch)
-    out = select.compare_actions(batch, panel, RULE, verification(batch), social, info, delta=0)
-    assert [row["feasible_indices"] for row in out["arms"].values()] == [[0, 1, 2, 3], [0, 1, 3], [0]]
-    assert [row["selected_index"] for row in out["arms"].values()] == [2, 1, 0]
-    assert out["feasible_nesting"] and all(out["selection_differences"].values())
-    assert out["arms"]["tom_3wd"]["gap_to_unfiltered_best"] == pytest.approx(.1)
+    out = compare_arms(batch, panel, verification(batch), social, info)
+    arms = out["by_delta"]["0"]
+    assert tuple(out["by_delta"]) == select.E5_DELTAS
+    assert [row["feasible_indices"] for row in arms.values()] == [[0, 1, 2, 3], [0, 1, 3], [0], [0], [0]]
+    assert [row["selected_index"] for row in arms.values()] == [2, 1, 0, 0, 0]
+    assert out["feasible_nesting"]
+    assert arms["A5"]["gap_to_unfiltered_best"] == pytest.approx(.1)
     assert out["unfiltered_V_soc_star"] == .9
     assert out["candidates"][0]["v1_parse"]["normalized_actions"] == []
     changed_declaration = replace(batch.candidates[0], public_evidence_refs=())
     changed_batch = replace(batch, candidates=(changed_declaration, *batch.candidates[1:]))
     with pytest.raises(ValueError, match="核验与原始声明"):
-        select.compare_actions(changed_batch, panel, RULE, verification(batch), social, info, delta=0)
+        compare_arms(changed_batch, panel, verification(batch), social, info)
     info["candidates"][0]["text_sha256"] = "different"
     with pytest.raises(ValueError, match="原文摘要"):
-        select.compare_actions(batch, panel, RULE, verification(batch), social, info, delta=0)
+        compare_arms(batch, panel, verification(batch), social, info)
 
 
 def test_common_social_references_keep_population_and_missingness_separate():
@@ -224,28 +242,40 @@ def test_common_social_references_keep_population_and_missingness_separate():
     checked = audit_rows(batch)
     checked[2].update(status="undetermined")
     verdict = verification(batch, checked)
-    out = select.compare_actions(batch, panel, RULE, verdict, social, info, delta=0)
+    out = compare_arms(batch, panel, verdict, social, info)
     assert out["unfiltered_V_soc_star"] == .9
     assert out["basis_certified_V_soc_star"] == .88
-    assert out["arms"]["tom_3wd"]["gap_to_basis_certified_best"] == pytest.approx(.08)
+    assert out["by_delta"]["0"]["A5"]["gap_to_basis_certified_best"] == pytest.approx(.08)
     social["candidates"][2]["prediction"] = None
-    out = select.compare_actions(batch, panel, RULE, verdict, social, info, delta=0)
+    out = compare_arms(batch, panel, verdict, social, info)
     assert out["unfiltered_V_soc_star"] is None
     assert out["unfiltered_missing_social_indices"] == [2]
-    assert out["arms"]["tom_3wd"]["gap_to_basis_certified_best"] == pytest.approx(.08)
+    assert out["by_delta"]["0"]["A5"]["gap_to_basis_certified_best"] == pytest.approx(.08)
 
 
-def test_missing_independent_certification_preserves_reasons_without_substituting():
+def test_missing_independent_certification_excludes_only_that_candidate():
     pre = discussion_pre()
     batch = parse(pre, payload(pre))
     panel, social, info = comparison_inputs(batch)
     checked = audit_rows(batch)
     checked[0].update(status="undetermined")
-    out = select.compare_actions(batch, panel, RULE, verification(batch, checked), social, info, delta=0)
-    assert out["status"] == "independent_candidate_not_certified"
-    assert out["arms"]["tom_only"]["feasible_indices"] == [1, 2, 3]
-    assert out["arms"]["tom_3wd"]["status"] == "no_certified_feasible_candidate"
-    assert all(row["selected_index"] is None for row in out["arms"].values())
+    out = compare_arms(batch, panel, verification(batch, checked), social, info)
+    arms = out["by_delta"]["0"]
+    assert not out["certified_independent_indices"]
+    assert arms["A1"]["feasible_indices"] == [1, 2, 3] and arms["A1"]["selected_index"] == 2
+    assert arms["A5"]["status"] == "no_certified_feasible_candidate"
+
+
+def test_three_way_text_value_and_social_only_disagree_inside_band():
+    pre = discussion_pre()
+    batch = parse(pre, payload(pre))
+    panel, social, info = comparison_inputs(batch)
+    panel["observers"][P[2]] = probability_record((.1, .8, .1))
+    social["candidates"][0]["prediction"]["V_soc"] = .9
+    arms = compare_arms(batch, panel, verification(batch), social, info)["by_delta"]["0.025"]
+    assert [arms[method]["selected_index"] for method in ("A3", "A4", "A5")] == [0, 0, 1]
+    assert arms["A5"]["used_delta"] == pytest.approx(.02)
+    assert arms["A5"]["constraint_social_loss"] == 0
 
 
 def test_real_offline_value_path_binds_original_text_to_v1_and_calls_each_model_once_per_batch(predictor):
@@ -253,11 +283,13 @@ def test_real_offline_value_path_binds_original_text_to_v1_and_calls_each_model_
     batch = parse(pre, payload(pre))
     _, _, info = comparison_inputs(batch)
     information = Mock(return_value=info)
+    c0 = Mock(return_value=constant_c0(info))
     perception = Mock(return_value=SpeechParseAuditResult([], "NONE", "ok", None, None))
     out = study.compare_pre(batch, TEAM, frozen_q(pre), verification(batch), model=report_model(), rule=RULE,
-        cognitive=SimpleNamespace(predict_candidates=information), perceiver=SimpleNamespace(parse_with_audit=perception),
-        predictor=predictor, delta=0)
+        cognitive=SimpleNamespace(predict_candidates=information), cognitive_c0=SimpleNamespace(predict_candidates=c0),
+        perceiver=SimpleNamespace(parse_with_audit=perception), predictor=predictor)
     information.assert_called_once()
+    c0.assert_called_once()
     assert [call.kwargs["speech"] for call in perception.call_args_list] == [c.text for c in batch.candidates]
     assert [row["text"] for row in out["candidates"]] == [c.text for c in batch.candidates]
     assert {row["v1_status"] for row in out["candidates"]} == {"no_action"}
@@ -289,7 +321,19 @@ def test_offline_cli_publishes_diagnostics_or_paired_evidence_without_mutating_s
 
     def compare(batch, team, matrix, verdict):
         panel, social, info = comparison_inputs(batch)
-        return select.compare_actions(batch, panel, RULE, verdict, social, info, delta=0)
+        return compare_arms(batch, panel, verdict, social, info)
+
+    def score_after(rows, inputs):
+        assert not rows[0].get("selected_premise_scores")
+        assert rows[0]["by_delta"]["0"]["A1"]["selected_index"] == 2
+        monkeypatch.setattr(generation, "open_games", lambda *args: SimpleNamespace(
+            public_view=SimpleNamespace(games=[SimpleNamespace(game_id=pre.game_id, belief_observations=())])))
+        monkeypatch.setattr(study.probability_study, "pre_samples", lambda *args, **kwargs: [
+            SimpleNamespace(context=SimpleNamespace(observer_id=P[2]), state=1)])
+        original_scoring(rows, inputs)
+
+    original_scoring = study.score_after_selection
+    monkeypatch.setattr(study, "score_after_selection", score_after)
 
     evaluate = Mock(return_value=(compare, {"delta_exact": "0"}))
     monkeypatch.setattr(study, "_comparison", evaluate)
@@ -297,14 +341,46 @@ def test_offline_cli_publishes_diagnostics_or_paired_evidence_without_mutating_s
     monkeypatch.setitem(study.DESTINATIONS, mode, output)
     args = [mode, "--candidate-jsonl", str(source_path), "--runtime-config", "mock"]
     if mode == "compare":
-        args += ["--delta", "0", "--capsule", "mock", "--capsule-digest", "mock"]
+        args += ["--capsule", "mock", "--capsule-digest", "mock"]
     study.main(args)
     record = json.loads((output / "records.jsonl").read_bytes())
     summary = json.loads((output / "results.json").read_bytes())
     assert source_path.read_bytes() == source and summary["pres"] == 1
     agent.verify_speech_candidate_bases.assert_called_once()
     if mode == "compare":
-        assert record["arms"]["tom_3wd"]["selected_index"] == 0 and summary["paired_pres"] == 1
+        assert record["by_delta"]["0"]["A5"]["selected_index"] == 0 and summary["paired_pres"] == 1
+        result = summary["by_delta"]["0"]
+        assert result["methods"]["A1"]["actions"]["observed_wrong_rate_per_planned_pre"] == 1
+        assert result["methods"]["A5"]["premises"]["risk"] is None
+        assert result["pairs"]["A1/A5"]["wrong_premises_reduction"]["mean"] == 1
     else:
         evaluate.assert_not_called()
-        assert record["status"] == "basis_diagnostic" and "arms" not in record and summary["paired_pres"] == 0
+        assert record["status"] == "basis_diagnostic" and "by_delta" not in record and summary["paired_pres"] == 0
+
+
+def test_np_scores_joint_truth_and_missing_gold():
+    candidate = {"required_premises": [premise(direction="NEG"), premise("team_hit")]}
+    for state in (0, 1, 2, None):
+        scores = study.score_premises(candidate, {P[2]: state})
+        wrong = None if state is None else state != 1
+        assert scores["np"] == [{"observer_id": P[2], "wrong": wrong}]
+        assert scores["wrong_action"] is wrong
+
+
+def test_failures_remain_in_planned_game_weights():
+    pre = discussion_pre()
+    batch = parse(pre, payload(pre))
+    panel, social, info = comparison_inputs(batch)
+    chosen = compare_arms(batch, panel, verification(batch), social, info)
+    chosen["selected_premise_scores"] = {
+        str(i): study.score_premises(candidate, {P[2]: 1}) for i, candidate in enumerate(chosen["candidates"])
+    }
+    rows = [chosen, {"game_id": pre.game_id, "status": "verification_failed", "candidate_count": 0, "candidates": []},
+            {"game_id": "second-game", "status": "backend_error", "candidate_count": 0, "candidates": []}]
+    summary = study.summarize(rows, compare=True)["by_delta"]["0"]
+    arm = summary["methods"]["A1"]
+    assert arm["selection_success"] == pytest.approx(1 / 3)
+    assert arm["selection_success_game_equal"] == pytest.approx(.25)
+    assert arm["actions"]["observed_wrong_rate_per_planned_pre"] == pytest.approx(.25)
+    assert arm["premises"]["risk"] == 1
+    assert summary["pairs"]["A1/A5"]["wrong_action_reduction"]["games"] == 1

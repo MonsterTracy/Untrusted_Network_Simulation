@@ -175,11 +175,12 @@ def observer_prediction(estimates, index):
 
 @dataclass(frozen=True)
 class CognitiveValuePredictor:
-    """已联结第一层来源的 C1 预测器，仅消费当前 PRE 和有序候选。"""
+    """已联结第一层来源的认知价值预测器。"""
 
     report_model: dict
     transforms: dict
     heads: dict
+    method: str = "C1"
 
     def predict_candidates(self, batch, known_wolf_ids, matrix):
         pre = batch.pre
@@ -188,9 +189,14 @@ class CognitiveValuePredictor:
         history, numeric = pre_inputs(pre, panel, matrix.values)
         pre_id = pre.game_id, pre.boundary_id
         inputs = {seat: (*values, *joint_values(current[seat])) for seat, values in numeric.items()}
-        rows = [InputRow(pre_id, history, candidate.text, values)
-                for candidate in batch.candidates for values in inputs.values()]
-        estimates = predict_heads(design_matrix(rows, self.transforms, "C1"), self.heads)
+        texts = ("",) if self.method == "C0" else tuple(candidate.text for candidate in batch.candidates)
+        rows = [InputRow(pre_id, history, text, values) for text in texts for values in inputs.values()]
+        estimates = predict_heads(design_matrix(rows, self.transforms, self.method), self.heads)
+        observers = [
+            {seat: observer_prediction(estimates, index * len(inputs) + offset)
+             for offset, seat in enumerate(inputs)}
+            for index in range(len(texts))
+        ]
         first = panel[0][0]
         return {
             "game_id": first.game_id, "boundary_id": first.boundary_id, "prefix_digest": first.prefix_digest,
@@ -198,14 +204,13 @@ class CognitiveValuePredictor:
             "head_statuses": {name: self.heads[name]["status"] for name in HEADS},
             "candidates": [
                 {"index": index, "text": candidate.text, "text_sha256": sha256_bytes(candidate.text.encode("utf-8")),
-                 "observers": {seat: observer_prediction(estimates, index * len(inputs) + offset)
-                               for offset, seat in enumerate(inputs)}}
+                 "observers": observers[0 if self.method == "C0" else index]}
                 for index, candidate in enumerate(batch.candidates)
             ],
         }
 
 
-def load_predictor(path, probability_path):
+def load_predictor(path, probability_path, *, method="C1"):
     archive = open_artifact_envelope(path, expected_artifact_type=ARTIFACT_TYPE, expected_schema_version=ARTIFACT_TYPE)
     source = open_artifact_envelope(probability_path, expected_artifact_type=probability.ARTIFACT_TYPE,
                                     expected_schema_version=probability.ARTIFACT_TYPE)
@@ -215,4 +220,4 @@ def load_predictor(path, probability_path):
     if canonical_json_bytes(saved["specification"]) != canonical_json_bytes(SPECIFICATION):
         raise ValueError("认知价值模型与固定特征规格不符")
     return CognitiveValuePredictor(probability.load_development_model(probability_path), saved["transforms"],
-                                   saved["models"]["C1"])
+                                   saved["models"][method], method)

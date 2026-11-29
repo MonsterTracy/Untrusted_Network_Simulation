@@ -231,6 +231,28 @@ def test_factual_teammate_hit_remains_e1_when_teammate_speaks_next(model, predic
     assert hit["updated"]["probabilities"]["ps"] < hit["updated"]["probabilities"]["pT"]
 
 
+def test_schedule_ablation_removes_only_current_actions_on_common_labels(model, predictor, monkeypatch):
+    pre, followup, game = fixture_game("pk_discussion")
+    plans = []
+    original = predictor.forecast
+
+    def forecast(plan):
+        plans.append(plan)
+        return original(plan)
+
+    monkeypatch.setattr(predictor, "forecast", forecast)
+    record = study.replay_speech(study.ReplayGame(game), pre, TEAM, followup_reports(pre, followup), parent_matrix(pre),
+                                 model, attempt_id="attempt", predictor=predictor, schedule_only=True).data
+    full, scheduled = plans
+    content = consequences._model_tokens
+    assert content(scheduled.token_plan) == [*content(full.token_plan)[:-2], content(full.token_plan)[-1]]
+    assert record["input_verified"] and record["followup_boundary_id"] == followup.boundary_id
+    paired = study.summarize_factual([record], replicates=5, schedule_only=True)
+    metric = paired["scores"]["overall"]["metrics"]["team_brier"]
+    assert metric["carry_minus_schedule"]["improvement"] + metric["schedule_minus_full"]["improvement"] == pytest.approx(
+        metric["improvement"])
+
+
 @pytest.mark.parametrize("phase", ("discussion", "pk_discussion"))
 def test_last_speech_predicts_and_keeps_missing_labels_explicit(phase, model, predictor):
     pre, _, game = fixture_game(phase, last=True)

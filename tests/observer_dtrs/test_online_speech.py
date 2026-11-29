@@ -219,12 +219,14 @@ def test_different_real_structure_infers_post_again_instead_of_reusing_hypothesi
     assert list(forecast.matrix.values[0]) != observed['q'][0]
 
 
-@pytest.mark.parametrize(('waiting', 'missing', 'status'), [(True, False, 'no_certified_feasible_candidate'),
-                                                           (False, True, 'info_value_missing_in_band')])
-def test_uncertain_or_missing_selection_preserves_pending_without_legacy_action(model, predictor, waiting, missing, status):
+@pytest.mark.parametrize(('waiting', 'missing', 'delta', 'status'), [
+    (True, False, 0, 'no_certified_feasible_candidate'),
+    (False, True, 1, 'info_value_missing_in_band'),
+])
+def test_uncertain_or_missing_selection_preserves_pending_without_legacy_action(model, predictor, waiting, missing, delta, status):
     env, recorder, _ = pending_runtime(native=True)
     policy, wrapped, rows = build_policy(predictor, model, recorder.call_audit, [SimpleNamespace() for _ in range(7)],
-                                         delta=0, undetermined=waiting, missing=missing)
+                                         delta=delta, undetermined=waiting, missing=missing)
     env.speech_perceiver.backend = wrapped
     before = snapshot(env, recorder)
     with pytest.raises(SpeechDecisionUnavailable, match=status) as captured:
@@ -234,6 +236,18 @@ def test_uncertain_or_missing_selection_preserves_pending_without_legacy_action(
     assert snapshot(env, recorder) == before and 'commit' not in rows[0]
     assert all(call.purpose is not BackendCallPurpose.SPEECH_PERCEPTION for call in recorder.call_audit.records
                if call.boundary_id == rows[0]['boundary_id'])
+
+
+def test_single_candidate_in_band_commits_with_undefined_information(model, predictor):
+    env, recorder, _ = pending_runtime(native=True)
+    policy, wrapped, rows = build_policy(predictor, model, recorder.call_audit, [SimpleNamespace() for _ in range(7)],
+                                         delta=0, missing=True)
+    env.speech_perceiver.backend = wrapped
+    policy.handle_pre(env=env, recorder=recorder, call_audit=recorder.call_audit,
+                      observation=env.get_observation(), handoff=recorder._pending.handoff)
+    decision = rows[0]["decision"]["selection"]
+    assert len(decision["band_indices"]) == 1 and decision["selected_V_info"] is None
+    assert rows[0]["status"] == "committed" and len(recorder.submitted_gameplay_actions) == 1
 
 
 def test_wrong_current_q_stops_before_any_candidates_or_commit(model, predictor):
@@ -276,7 +290,7 @@ def test_online_cli_passes_exact_delta_to_single_official_method(monkeypatch):
     monkeypatch.setattr(study, '_frozen_publication', Mock(return_value=object()))
 
     def loaded(args, _publication):
-        return {'rule': RULE, 'delta': args.delta}, {'capsule': 'pinned', 'delta_exact': str(args.delta)}
+        return {'rule': RULE}, {'capsule': 'pinned'}
 
     monkeypatch.setattr(study, '_decision_models', loaded)
     args = ['online', '--campaign', 'campaign.json', '--capsule', 'capsule', '--capsule-digest', 'pinned']

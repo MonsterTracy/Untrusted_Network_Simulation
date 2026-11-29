@@ -44,6 +44,7 @@ from werewolf.tom.scoring import row_kl  # noqa: E402
 ARTIFACT_TYPE = "observer_dtrs_speech_consequences"
 DESTINATIONS = {name: frozen.DATA / "dtrs" / directory for name, directory in (
     ("factual", "speech-consequence-replay"), ("candidates", "speech-consequence-candidates"),
+    ("schedule-only", "speech-consequence-schedule-only"),
 )}
 BOOTSTRAP_REPLICATES = probability_study.BOOTSTRAP_REPLICATES
 
@@ -267,7 +268,7 @@ class ReplayRecord:
         return self.game_id, self.data["boundary_id"]
 
 
-def replay_speech(game, pre, team, reports, current_q, model, *, attempt_id, predictor):
+def replay_speech(game, pre, team, reports, current_q, model, *, attempt_id, predictor, schedule_only=False):
     contexts, current = consequences.current_exposure(pre, team, current_q, model)
     speech, annotation = game.realized_speech(pre)
     order = consequences.derive_public_phase_speaker_order(pre)
@@ -303,6 +304,16 @@ def replay_speech(game, pre, team, reports, current_q, model, *, attempt_id, pre
     record["next_speaker_faction"] = "wolf" if followup.current_speaker in team else "non_wolf"
     linked = {link.observer_id: link.observation_id for link in followup.belief_observation_links}
     before_log = torch.as_tensor(current_q.values, dtype=torch.float64).log()
+    modes = [("carry", current, before_log), ("updated", updated, forecast.log_q)]
+    if schedule_only:
+        # 保留发言事件及紧邻调度标记，仅移除本条发言的 V1 动作。
+        exposure, scheduled, schedule_plan = updated, forecast, plan
+        if annotation.actions:
+            schedule_plan = consequences.build_consequence_plan(pre, speech.raw_text, ())
+            scheduled = predictor.forecast(schedule_plan)
+            exposure = consequences.consequence_exposure(contexts, schedule_plan, scheduled.matrix, model)
+        record["schedule_model_input_digest"] = schedule_plan.model_input_digest
+        modes.append(("schedule_only", exposure, scheduled.log_q))
     for ctx in contexts:
         seat = ctx.observer_id
         report_id = linked.get(seat)
@@ -317,7 +328,7 @@ def replay_speech(game, pre, team, reports, current_q, model, *, attempt_id, pre
         target, _ = belief_target(col, raw, status)
         target = target.to(torch.float64)
         row.update(state=state, ys=ys, yT=yT, successful_empty=not raw)
-        for name, exposure, log_q in (("carry", current, before_log), ("updated", updated, forecast.log_q)):
+        for name, exposure, log_q in modes:
             p = exposure.observers[seat]
             row[name] = {"scores": {"team_brier": (p["pT"] - yT) ** 2,
                                     "speaker_brier": (p["ps"] - ys) ** 2,
@@ -327,7 +338,7 @@ def replay_speech(game, pre, team, reports, current_q, model, *, attempt_id, pre
     return ReplayRecord(record)
 
 
-def evaluate_factual(model, predictor):
+def evaluate_factual(model, predictor, *, schedule_only=False):
     current_game = None
 
     def visit_game(fold, game, team, *, publication_digest, attempt_id):
@@ -336,7 +347,8 @@ def evaluate_factual(model, predictor):
 
     def build_samples(pre, team, reports, q_record, *, attempt_id):
         q = development.bind_q(pre, q_record)
-        return (replay_speech(current_game, pre, team, reports, q, model, attempt_id=attempt_id, predictor=predictor),)
+        return (replay_speech(current_game, pre, team, reports, q, model, attempt_id=attempt_id, predictor=predictor,
+                              schedule_only=schedule_only),)
 
     parts, lineage = development.load_development((development.EVALUATION_FOLD,),
                                                   build_samples=build_samples, visit_game=visit_game)
@@ -360,7 +372,7 @@ def _support(records):
             "alignment_exclusions": dict(Counter(reason for r in records for reason in r.get("model_input_differences", ())))}
 
 
-def summarize_factual(records, *, replicates=BOOTSTRAP_REPLICATES):
+def summarize_factual(records, *, replicates=BOOTSTRAP_REPLICATES, schedule_only=False):
     report = {"population": {"overall": _support(records), "by_phase_position_wolves": {
         f"{phase}/{position}/{wolves}": _support([r for r in records if (r["phase"], r["position"], len(r["alive_wolf_ids"]))
                                                     == (phase, position, wolves)])
@@ -392,11 +404,20 @@ def summarize_factual(records, *, replicates=BOOTSTRAP_REPLICATES):
             continue
         entry["metrics"] = {}
         for metric in ("team_brier", "speaker_brier", "joint_brier", "q_kl"):
-            before, after = (np.bincount(by_game[mask], weights=[row[mode]["scores"][metric] for _, row in selected],
-                                         minlength=len(games)) for mode in ("carry", "updated"))
+            modes = ("carry", "updated", "schedule_only") if schedule_only else ("carry", "updated")
+            by_mode = {mode: np.bincount(by_game[mask], weights=[row[mode]["scores"][metric] for _, row in selected],
+                                         minlength=len(games)) for mode in modes}
+            before, after = by_mode["carry"], by_mode["updated"]
             entry["metrics"][metric] = {"carry": float(weights @ before / mass), "updated": float(weights @ after / mass),
                                        "improvement": float(weights @ (before - after) / mass),
                                        "paired_bootstrap": scoring.interval(scoring.bootstrap_ratio(before - after, counts, weights, draws))}
+            if schedule_only:
+                scheduled = by_mode["schedule_only"]
+                entry["metrics"][metric]["schedule_only"] = float(weights @ scheduled / mass)
+                for contrast, diff in (("carry_minus_schedule", before - scheduled), ("schedule_minus_full", scheduled - after)):
+                    entry["metrics"][metric][contrast] = {
+                        "improvement": float(weights @ diff / mass),
+                        "paired_bootstrap": scoring.interval(scoring.bootstrap_ratio(diff, counts, weights, draws))}
 
         w = weights[by_game[mask]] / mass
         entry["calibration"] = {}
@@ -424,12 +445,32 @@ def load_probability_model(path, publication):
                    "method": model["method"], "lambda": model["lambda"]}
 
 
+def verify_factual_population(rows, lineage):
+    archive = open_artifact_envelope(DESTINATIONS["factual"], expected_artifact_type=ARTIFACT_TYPE,
+                                     expected_schema_version=ARTIFACT_TYPE)
+    if (archive.manifest["mode"] != "factual" or archive.manifest["probability_source"] != lineage["probability_source"]
+            or archive.manifest["final_tom"]["capsule_digest"] != lineage["final_tom"]["capsule_digest"]):
+        raise ValueError("Schedule-only 与已封存 E3 的概率模型或 Capsule 不匹配")
+
+    def key(row):
+        identity = tuple(row[field] for field in (*development.PRE_IDENTITY, "attempt_id", "status", "report_boundary"))
+        reports = tuple((r["observer_id"], r["observation_id"], r["status"], r.get("state"), r.get("successful_empty"))
+                        for r in row["reports"])
+        return identity, row.get("public_boundary_event_id"), row.get("followup_boundary_id"), reports
+
+    original = [key(json.loads(line)) for line in read_artifact_file(archive, "records.jsonl").splitlines()]
+    if original != [key(row) for row in rows]:
+        raise ValueError("Schedule-only 与已封存 E3 的公开边界或评分人口不匹配")
+    return archive.manifest_digest
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="mode", required=True)
     factual = commands.add_parser("factual", help="回放冻结 Development Fold 4 的真实发言")
+    schedule = commands.add_parser("schedule-only", help="对已封存的 E3 人口比较调度及完整发言")
     candidates = commands.add_parser("candidates", help="读取已经生成的固定样本候选")
-    for command in (factual, candidates):
+    for command in (factual, candidates, schedule):
         command.add_argument("--capsule", type=Path, required=True)
         command.add_argument("--capsule-digest", required=True)
         command.add_argument("--probability-artifact", type=Path, default=probability_study.DESTINATION)
@@ -452,15 +493,20 @@ def main(argv=None):
                                                          expected_scope="PINNED_FINAL_INFERENCE_UNQUALIFIED", device="cpu")
 
     lineage = {"probability_source": probability_source, "final_tom": predictor.identity}
-    if args.mode == "factual":
-        rows, development_source = evaluate_factual(model, predictor)
+    if args.mode in ("factual", "schedule-only"):
+        scheduled = args.mode == "schedule-only"
+        rows, development_source = evaluate_factual(model, predictor, schedule_only=scheduled)
+        if scheduled:
+            lineage["factual_manifest_digest"] = verify_factual_population(rows, lineage)
         # PINNED Capsule 的 Final-ToM 训练合同对应早期 1500 局 Development。
-        results = {"scope": "development_fold4_factual_replay", "source": development_source,
+        results = {"scope": "development_fold4_schedule_only" if scheduled else "development_fold4_factual_replay",
+                   "source": development_source,
                    "final_tom_training_population": {"partition": "all_development", "games": 1500,
                                                      "observer_population": "non_wolf_alive",
                                                      "publication_digest": predictor.identity["origin"]["publication_digest"]},
                    "primary_metric": "team_brier", "bootstrap": {"unit": "game", "version": BOOTSTRAP_VERSION,
-                        "replicates": BOOTSTRAP_REPLICATES, "seed": frozen.BOOTSTRAP_SEED}, **summarize_factual(rows)}
+                        "replicates": BOOTSTRAP_REPLICATES, "seed": frozen.BOOTSTRAP_SEED},
+                   **summarize_factual(rows, schedule_only=scheduled)}
     else:
         inputs = load_candidate_inputs(plan, publication)
         perceiver, parser_source = load_perceiver(args.runtime_config)
