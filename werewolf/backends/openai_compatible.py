@@ -3,6 +3,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from ipaddress import ip_address
+import json
+import re
 from time import perf_counter
 from urllib.parse import urlparse
 
@@ -91,6 +93,34 @@ def _is_loopback_base_url(base_url) -> bool:
         return ip_address(normalized).is_loopback
     except ValueError:
         return False
+
+
+def _cognition_bad_request(exc, client, response_format, messages):
+    """只保留有限的拒绝诊断，不保存请求正文、完整响应或请求头。"""
+    body = exc.body if isinstance(exc.body, dict) else {}
+    detail = body.get("error", body)
+    message = detail.get("message") if isinstance(detail, dict) else None
+    result = {"http_status": exc.status_code}
+    prompts = [m["content"] for m in messages if isinstance(m.get("content"), str)]
+    if isinstance(message, str):
+        for prompt in prompts:
+            if prompt and prompt in message:
+                message = message.replace(prompt, "[REDACTED-PROMPT]")
+        key = getattr(client, "api_key", None)
+        if isinstance(key, str) and key:
+            message = message.replace(key, "[REDACTED]")
+        message = re.sub(r"https?://[^\s\"'<>]+", "[REDACTED-URL]", message)
+        message = re.sub(r"(?i)\bbearer\s+[^\s,;\]\"']+", "Bearer [REDACTED]", message)
+        message = re.sub(r"(?i)([\w-]*(?:api[_-]?key|access[_-]?token|authorization|password)[\w-]*[\"']?\s*[:=]\s*)"
+                         r"([\"'][^\"']*[\"']|[^\s,;}]+)", r"\1[REDACTED]", message)
+        message = re.sub(r"\bsk-[A-Za-z0-9_-]+", "[REDACTED]", message)
+        result["message"] = " ".join(message.split())[:512]
+    schema = response_format.get("json_schema") if isinstance(response_format, dict) else None
+    if isinstance(schema, dict):
+        encoded = json.dumps(schema, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        result.update(schema_name=schema.get("name"), schema_bytes=len(encoded), schema_sha256=sha256(encoded).hexdigest())
+    result["prompt_characters"] = sum(map(len, prompts))
+    return result
 
 
 class OpenAICompatibleBackend(LLMBackend):
@@ -250,6 +280,9 @@ class OpenAICompatibleBackend(LLMBackend):
                 if isinstance(exc, openai.APIStatusError):
                     record["response_received"] = True
                 record["error_type"] = type(exc).__name__
+                if isinstance(exc, openai.BadRequestError) and (
+                        scope.kind == "day_cognition" or str(scope.method).endswith(":cognition")):
+                    record["provider_error"] = _cognition_bad_request(exc, client, response_format, messages)
                 if record["elapsed_seconds"] == "UNKNOWN":
                     record["elapsed_seconds"] = perf_counter() - started
             if isinstance(exc, (BackendError, KeyboardInterrupt)):

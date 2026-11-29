@@ -398,6 +398,12 @@ def main(argv=None):
     matrix_diagnostic.add_argument("--probability-artifact", type=Path, default=probability_study.DESTINATION)
     matrix_candidates = commands.add_parser("matrix-candidates", help="封存固定 PRE 的矩阵及等预算候选评价")
     matrix_candidates.add_argument("--candidate-jsonl", type=Path, required=True)
+    matrix_candidates.add_argument("--check-cognition", action="store_true", help="只复测原实验的预定 Cognition 小样本")
+    matrix_candidates.add_argument("--prior-candidates-artifact", type=Path,
+                                   default=replay.frozen.DATA / "dtrs/speech-matrix-candidates")
+    matrix_candidates.add_argument("--capsule", type=Path)
+    matrix_candidates.add_argument("--capsule-digest")
+    matrix_candidates.add_argument("--probability-artifact", type=Path, default=probability_study.DESTINATION)
     matrix_candidates.add_argument("--mechanism-artifact", type=Path, default=replay.frozen.DATA / "dtrs/speech-matrix-mechanism")
     matrix_candidates.add_argument("--runtime-config", type=Path, default=ROOT / "configs/runtime/local-qwen35-9b.yaml")
     for command in (online_matrix, matrix_diagnostic, matrix_candidates):
@@ -407,7 +413,7 @@ def main(argv=None):
         command.add_argument("--candidate-jsonl", type=Path, required=True)
         command.add_argument("--runtime-config", type=Path, required=True)
     online.add_argument("--delta", type=action_selection.parse_delta, required=True)
-    for command in (compare, online, conditioned, online_matrix, matrix_candidates):
+    for command in (compare, online, conditioned, online_matrix):
         command.add_argument("--capsule", type=Path, required=True)
         command.add_argument("--capsule-digest", required=True)
         command.add_argument("--probability-artifact", type=Path, default=probability_study.DESTINATION)
@@ -423,15 +429,40 @@ def main(argv=None):
     if args.mode == "matrix-candidates":
         from scripts import observer_dtrs_matrix_candidates as fixed
 
-        destination = replay.frozen.DATA / "dtrs/speech-matrix-candidates"
+        directory = fixed.COGNITION_CHECK_DIRECTORY if args.check_cognition else fixed.CANDIDATE_DIRECTORY
+        destination = replay.frozen.DATA / "dtrs" / directory
         if destination.exists() or destination.is_symlink():
             raise FileExistsError(f"已有固定 PRE 矩阵候选产物：{destination}")
+        if not args.check_cognition and (args.capsule is None or args.capsule_digest is None):
+            parser.error("完整矩阵候选实验需要 --capsule 及 --capsule-digest")
         teammate, head = matrix.frozen_inputs(args.teammate_artifact, args.six_risk_artifact,
                                                e1_digest=probability_study.E1_MANIFEST_DIGEST)
         publication = _frozen_publication()
         plan, _, _, candidate_digest = replay.read_candidate_study(args.candidate_jsonl)
         cohort = fixed.load_cohort(args.mechanism_artifact, plan, candidate_digest, publication, teammate,
                                    args.probability_artifact, probability_study.E1_MANIFEST_DIGEST)
+        if args.check_cognition:
+            cases = fixed.select_cognition_cases(args.prior_candidates_artifact, cohort)
+            print(json.dumps({"scope": "cognition_check_plan", "cases": [
+                {"game_id": cohort[index][0]["game_id"], "boundary_id": cohort[index][0]["boundary_id"],
+                 "arm": arm, "budget": size, "prior_status": group} for index, arm, size, group in cases
+            ]}, ensure_ascii=False), flush=True)
+            agent, settings = generation.load_agent(args.runtime_config)
+            rows = [{**fixed.evaluate_cognition_case(cohort[index], arm, agent=agent), "prior_status": group}
+                    for index, arm, _, group in cases]
+            summary = {"scope": "cognition_interface_feasibility", "cases": len(rows),
+                       "mechanism_manifest_digest": fixed.MECHANISM_DIGEST,
+                       "prior_candidates_manifest_digest": fixed.PRIOR_CANDIDATES_DIGEST,
+                       "runtime_config_sha256": settings["runtime_config_sha256"],
+                       "budgets": sorted({size for _, _, size, _ in cases}),
+                       "all_accepted_and_valid": bool(rows) and all(row["status"] == "ok" for row in rows)}
+            kind = "observer_dtrs_speech_matrix_cognition_feasibility"
+            archive = publish_artifact(destination, manifest_fields={
+                "artifact_type": kind, "schema_version": kind, "artifact_identity": destination.name, **summary,
+            }, files={"results.json": canonical_json_bytes(summary), "records.jsonl": canonical_jsonl_bytes(rows)})
+            print(json.dumps({"path": str(destination), "manifest_digest": archive.manifest_digest, **summary}), flush=True)
+            return
+
         components, source = _social_speech_models(args, publication, load_rule=False)
         if source["probability_source"]["probability_manifest_digest"] != probability_study.E1_MANIFEST_DIGEST:
             raise ValueError("固定 PRE 候选评分需要封存 E1 最终部署参数")
@@ -439,6 +470,7 @@ def main(argv=None):
         perceiver, parser_settings = replay.load_perceiver(args.runtime_config)
         identity = {**plan["sources"], "candidate_jsonl_sha256": candidate_digest,
                     "mechanism_manifest_digest": fixed.MECHANISM_DIGEST,
+                    "cognition_selection": "joint_task_main_action_index",
                     "six_risk_manifest_digest": matrix.RISK_DIGEST, "teammate_manifest_digest": teammate.manifest_digest,
                     "parent_scope": "sealed_fixed_development_outer_fold_predictions",
                     "posterior_score_scope": fixed.POST_ESTIMAND,

@@ -11,6 +11,7 @@ from werewolf.agents.llm_agent import (
     RoleReportValidationError,
     belief_response_format,
     day_cognition_response_format,
+    matrix_joint_options,
     night_action_response_format,
     parse_belief_response,
     parse_conditioned_discussion_plans,
@@ -574,7 +575,12 @@ class GPTAgent(LLMAgent):
         if matrix_tasks is not None:
             from werewolf.observer_dtrs.matrix_planner import task_records
 
-            matrix_records = {"tasks": task_records(matrix_tasks), "public_evidence": matrix_evidence}
+            records = task_records(matrix_tasks)
+            for group in records.values():
+                for task in group:
+                    del task["main_action_indices"]  # 联合选项已经携带同一主动作信息。
+            matrix_records = {"tasks": records, "public_evidence": matrix_evidence,
+                              "joint_options_by_cell": matrix_joint_options(matrix_tasks)}
         prompt = build_day_cognition_prompt(
             observation,
             candidate_snapshot=candidate_snapshot,

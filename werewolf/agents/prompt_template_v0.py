@@ -1114,20 +1114,27 @@ DISCUSSION ACTION SEMANTICS
 {pre_speech_belief_block}
 
 MATRIX TASK OPTIONS
-每个激活格选择一个任务索引，整批只返回一次。public_basis 的引用可以在 public_evidence 中查到公开动作、选票或议程。
-Self、Mate、Team 是私有规划范围，Team 不是公开动作目标。
-required_premise 的 POS/NEG 是获许可的预测方向，不表示观察者公开说过或私下实际报告过该命题。
-I/R 的首个内容动作必须属于所选任务的索引。V 的票向必须属于所选任务的索引，
-V 选择 0 时必须同时选择空内容。辅助动作沿用原生解码。
-每格恰好提供一份计划，可选择同类表达。preferred_index 按以下格子顺序从 0 开始，
-表示你在后果评分前实际最希望采用的计划。
+按 joint_options_by_cell 的格序返回 plans 数组，每格恰好一项。整批只返回一次。
+每格的 joint_index 是该格选项数组的零基位置。每个选项为 [task_index, 原生主动作索引]。
+public_basis 可在 public_evidence 中查到公开动作、选票或议程。Self、Mate、Team 是私有规划范围。
+required_premise 的 POS/NEG 是获许可的预测方向，不表示实际公开发言或真实私人报告。
+
+I/R 的主动作已经由选项确定，并居内容首位。first_aux_content_index 为可选的第二内容动作，
+或以 -1 表示无辅助。second_aux_content_index 必须为 -1。aux_vote_stance_index 可选下表票向，0 表示无票向。
+V 的主票向由选项确定，aux_vote_stance_index 必须为 0。两个内容辅助字段依次选择下表内容绝对索引，
+空辅助填 -1。从前向后填，内容索引不可重复。V 的主票向为 0 时两个内容辅助字段必须都为 -1，原生编译为空计划。
+
 {json.dumps(matrix_tasks, ensure_ascii=False, separators=(",", ":"))}
 
 DISCUSSION ACTION SEMANTICS
 {_render_discussion_action_glossary()}
-{intent_instructions}
-只返回 plans 和 preferred_index。plans 按格名存放 task_index、
-public_content_selection 和 public_vote_stance_index。不要输出公开正文或私人分析。"""
+内容绝对索引：
+{content_candidate_text}
+独立票向索引：
+{vote_stance_text}
+只返回 plans 和 preferred_index。每个计划含 joint_index、first_aux_content_index、
+second_aux_content_index 和 aux_vote_stance_index。preferred_index 是评分前首选的计划数组位置，从 0 开始。
+不要输出公开正文或私人分析。"""
 
     if conditioned_cognition is not None:
         return f"""{context}

@@ -53,14 +53,9 @@ class Client:
             props = fmt["json_schema"]["schema"]["properties"]
             if name == "matrix_discussion_plans":
                 data = json.loads(prompt.split("\n\nDISCUSSION ACTION SEMANTICS")[0].splitlines()[-1])
-                plans = {}
-                for cell, tasks in data["tasks"].items():
-                    task = tasks[0]
-                    index = task["main_action_indices"][0]
-                    action = ({"mode": "none"} if cell.endswith("-V")
-                              else {"mode": "one", "first_index": index})
-                    plans[cell] = {"task_index": task["task_index"], "public_content_selection": action,
-                                   "public_vote_stance_index": index if cell.endswith("-V") else 0}
+                plans = [{"joint_index": 0, "first_aux_content_index": -1,
+                          "second_aux_content_index": -1, "aux_vote_stance_index": 0}
+                         for _ in data["joint_options_by_cell"]]
             else:
                 count = props["plans"]["minItems"]
                 assert count == props["plans"]["maxItems"] > 2
@@ -179,3 +174,83 @@ def test_cohort_must_reproduce_seal_before_generation(tmp_path, monkeypatch):
     plan["selected"] = list(reversed(entries))
     with pytest.raises(ValueError, match="无法重现封存机制 PRE"):
         study.load_cohort(tmp_path / "mechanism", plan, "input", None, mate_ref, tmp_path / "e1", "e1")
+
+
+def test_matrix_transport_uses_one_simple_array_item_for_every_cell():
+    from werewolf.agents.llm_agent import day_cognition_response_format
+
+    _, _, _, _, panel, prepared, _, _ = _item()
+    alive, _, snapshot, table = prepared
+    active = study.matrix.active_tasks(table, study.matrix.permissions(panel, double=len(alive) == 2, arm="3wd"))
+    schema = day_cognition_response_format(supports_json_schema=True, candidate_snapshot=snapshot,
+                                           claim_ids=(), matrix_tasks=active)["json_schema"]["schema"]
+    plans = schema["properties"]["plans"]
+    assert plans["type"] == "array"
+    assert plans["minItems"] == plans["maxItems"] == len(active)
+    assert set(plans["items"]["properties"]) == {
+        "joint_index", "first_aux_content_index", "second_aux_content_index", "aux_vote_stance_index",
+    }
+    assert "oneOf" not in json.dumps(plans)
+
+
+def test_cognition_400_preserves_only_redacted_rejection_details():
+    import httpx
+    import openai
+
+    from werewolf.backends import BackendError
+    from werewolf.backends.openai_compatible import model_request_context
+
+    class Rejected(Client):
+        api_key = "synthetic-secret-credential"
+
+        def request(self, **kwargs):
+            response = httpx.Response(400, request=httpx.Request("POST", "https://example.test"))
+            raise openai.BadRequestError("wrapped error", response=response, body={"error": {
+                "message": "schema rejected at plans; Authorization: Bearer very-private-token; synthetic-secret-credential",
+                "code": 400, "private_metadata": "must-not-log",
+            }})
+
+    backend = OpenAICompatibleBackend(client=Rejected(), default_model="mock", supports_json_schema=True)
+    records = []
+    with model_request_context(records, gameplay_only=True, method="3wd:cognition"), pytest.raises(BackendError):
+        backend.chat(messages=[{"role": "user", "content": "never log the prompt"}])
+    detail = records[0]["provider_error"]
+    assert detail["http_status"] == 400 and "schema rejected at plans" in detail["message"]
+    assert "very-private-token" not in json.dumps(detail)
+    assert "synthetic-secret-credential" not in json.dumps(detail)
+    assert "must-not-log" not in json.dumps(detail)
+
+
+def test_cognition_only_probe_requests_one_batch_and_no_actor():
+    client = Client()
+    backend = OpenAICompatibleBackend(client=client, default_model="mock", supports_json_schema=True)
+    row = study.evaluate_cognition_case(_item(), "3wd", agent=GPTAgent(backend=backend, model_name="mock"))
+    assert row["status"] == "ok" and row["requested_candidates"] == row["legal_plans"] > 2
+    assert len(row["requests"]) == 1 and row["requests"][0]["status"] == "response_received"
+    assert client.actor_attempts == client.parser_attempts == 0
+
+
+def test_probe_selection_covers_previous_failures_success_and_candidate_counts(tmp_path, monkeypatch):
+    rows, cohort = [], []
+    kind = "observer_dtrs_speech_matrix_candidates"
+    for index, size in enumerate((1, 2, 3, 6, 7)):
+        entry = {"game_id": f"mock-{index}", "boundary_id": f"pre-{index}"}
+        record = {"status": "ok", "requested_candidates": size}
+        if size == 1:
+            record = {**record, "status": "failed", "stage": "plan_generation", "error": {"type": "BackendError"},
+                      "operations": [{"requests": [{"error_type": "BadRequestError"}]}]}
+        if size == 2:
+            record = {**record, "status": "failed", "stage": "plan_generation", "error": {
+                "type": "BeliefValidationError", "message": "矩阵主动作不符合已选任务：Self-V"}}
+        rows.append({**entry, "arms": {arm: record for arm in study.matrix.ARMS}})
+        cohort.append((entry, None, None, None, None, None,
+                       {"arms": {arm: {"budget": size} for arm in study.matrix.ARMS}}))
+    artifact = publish_artifact(tmp_path / "baseline", manifest_fields={
+        "artifact_type": kind, "schema_version": kind, "artifact_identity": "baseline",
+        "mechanism_manifest_digest": study.MECHANISM_DIGEST,
+    }, files={"records.jsonl": canonical_jsonl_bytes(rows)})
+    monkeypatch.setattr(study, "PRIOR_CANDIDATES_DIGEST", artifact.manifest_digest)
+    selected = study.select_cognition_cases(tmp_path / "baseline", cohort)
+    assert [size for _, _, size, _ in selected] == [1, 2, 3, 6, 7]
+    assert [failure for *_, failure in selected[:3]] == ["bad_request", "task_action_mismatch", "success"]
+    assert selected == study.select_cognition_cases(tmp_path / "baseline", cohort)

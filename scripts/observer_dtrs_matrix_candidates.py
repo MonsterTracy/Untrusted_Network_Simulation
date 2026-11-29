@@ -321,3 +321,76 @@ def summarize(rows):
     cases = {case: [r["boundary_id"] for r in rows if re.search(rf"-game-{case}(?:-|$)", r["game_id"])]
              for case in CASE_IDS}
     return {**_summary(rows), "strata": {key: _summary(group) for key, group in groups.items()}, "case_boundaries": cases}
+
+
+PRIOR_CANDIDATES_DIGEST = "a1b4e29bf54604200f9420ff7157f18b28b518a608ac4b2b0d067bf37f4ce63f"
+COGNITION_CHECK_DIRECTORY = "speech-matrix-cognition-feasibility"
+CANDIDATE_DIRECTORY = "speech-matrix-candidates-joint-options"
+
+
+def select_cognition_cases(path, cohort):
+    """从前次封存结果固定复测名单，每类状态和每种可获得预算各取首例。"""
+    archive = open_artifact_envelope(path, expected_artifact_type="observer_dtrs_speech_matrix_candidates",
+                                     expected_schema_version="observer_dtrs_speech_matrix_candidates")
+    if archive.manifest_digest != PRIOR_CANDIDATES_DIGEST or archive.manifest.get("mechanism_manifest_digest") != MECHANISM_DIGEST:
+        raise ValueError("复测需要原固定 PRE 失败实验的封存结果")
+    old = [json.loads(line) for line in read_artifact_file(archive, "records.jsonl").splitlines()]
+    pool = []
+    for index, (row, item) in enumerate(zip(old, cohort, strict=True)):
+        entry = item[0]
+        if any(row.get(field) != value for field, value in entry.items()):
+            raise ValueError("复测候选 PRE 与原实验不符")
+        for arm in matrix.ARMS:
+            previous = row["arms"][arm]
+            budget = item[6]["arms"][arm]["budget"]
+            if previous["requested_candidates"] != budget:
+                raise ValueError("复测预算与原实验不符")
+            if previous["status"] == "ok":
+                group = "success"
+            elif (previous["stage"] == "plan_generation" and previous["error"]["type"] == "BeliefValidationError"
+                  and previous["error"]["message"].startswith("矩阵主动作不符合已选任务")):
+                group = "task_action_mismatch"
+            elif previous["stage"] == "plan_generation" and any(
+                    call.get("error_type") == "BadRequestError" for op in previous["operations"] for call in op["requests"]):
+                group = "bad_request"
+            else:
+                continue
+            pool.append((index, arm, budget, group))
+
+    selected = []
+    for wanted in ("bad_request", "task_action_mismatch", "success"):
+        match = next((row for row in pool if row[3] == wanted), None)
+        if match is None:
+            raise ValueError(f"原封存结果缺少复测分层：{wanted}")
+        selected.append(match)
+    for budget in (1, 2, 3, 6, 7):
+        if any(row[2] == budget for row in selected):
+            continue
+        match = next((row for row in pool if row[2] == budget), None)
+        if match is not None:
+            selected.append(match)
+    return selected
+
+
+def evaluate_cognition_case(item, arm, *, agent):
+    """仅验证一次矩阵 Cognition 请求及合法计划解码。"""
+    entry, pre, team, _, panel, prepared, mechanism, _ = item
+    alive, observers, snapshot, table = prepared
+    public, _ = public_speech_context(pre, team, observers)
+    observation = _native_actor_observation(pre)
+    active = matrix.active_tasks(table, matrix.permissions(panel, double=len(alive) == 2, arm=arm))
+    requests = []
+    result = {**entry, "arm": arm, "requested_candidates": mechanism["arms"][arm]["budget"],
+              "activated": list(active), "requests": requests}
+    start = perf_counter()
+    try:
+        with model_request_context(requests, gameplay_only=True, phase=pre.public_temporal_state.phase.value,
+                                   step=pre.step_index, seat=observation["current_act_idx"], method=f"{arm}:cognition"):
+            plans, preferred, _ = matrix_plan_batch(agent, observation, None, snapshot, active,
+                                                    matrix.public_basis_records(pre, active), fixed_public_context=public)
+    except (BackendError, BeliefValidationError) as error:
+        result.update(status="failed", error=candidates.error_detail(error))
+    else:
+        result.update(status="ok", preferred_index=preferred, legal_plans=len(plans))
+    result["seconds"] = perf_counter() - start
+    return result

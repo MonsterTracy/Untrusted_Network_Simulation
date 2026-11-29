@@ -193,6 +193,13 @@ def _ranked_selection_schema(*, first_field, first_schema, candidate_count):
     return {"oneOf": variants}
 
 
+def matrix_joint_options(matrix_tasks):
+    """每格的选项顺序只取决于已激活任务及其主动作索引。"""
+    return {cell: tuple((index, main) for index, task in tasks.items()
+                        for main in task.main_action_indices)
+            for cell, tasks in matrix_tasks.items()}
+
+
 def day_cognition_response_format(
     *,
     supports_json_schema,
@@ -232,28 +239,18 @@ def day_cognition_response_format(
         "public_vote_stance_index": {"type": "integer", "enum": list(range(len(vote_stances)))},
     }
     if matrix_tasks is not None:
-        cells = {}
-        for cell, tasks in matrix_tasks.items():
-            main = sorted({index for task in tasks.values() for index in task.main_action_indices})
-            properties = {"task_index": {"type": "integer", "enum": list(tasks)}, **intent_properties}
-            if cell.endswith("-V"):
-                properties["public_vote_stance_index"] = {"type": "integer", "enum": main}
-            else:
-                content = _ranked_selection_schema(
-                    first_field="first_index", first_schema={"type": "integer", "enum": main},
-                    candidate_count=len(content_indices),
-                )
-                properties["public_content_selection"] = {"oneOf": content["oneOf"][1:]}
-            cells[cell] = {"type": "object", "additionalProperties": False,
-                           "required": list(properties), "properties": properties}
-
+        # 单个固定长度数组及统一标量对象，合法关系由原子选项在本地解码。
+        count = len(matrix_tasks)
+        fields = ("joint_index", "first_aux_content_index", "second_aux_content_index", "aux_vote_stance_index")
         return {"type": "json_schema", "json_schema": {
             "name": "matrix_discussion_plans", "strict": True,
             "schema": {"type": "object", "additionalProperties": False, "required": ["plans", "preferred_index"],
                        "properties": {
-                           "plans": {"type": "object", "additionalProperties": False,
-                                     "required": list(cells), "properties": cells},
-                           "preferred_index": {"type": "integer", "enum": list(range(len(cells)))},
+                           "plans": {"type": "array", "minItems": count, "maxItems": count,
+                                     "items": {"type": "object", "additionalProperties": False,
+                                               "required": list(fields),
+                                               "properties": {name: {"type": "integer"} for name in fields}}},
+                           "preferred_index": {"type": "integer", "enum": list(range(count))},
                        }},
         }}
     if free_budget is not None:
@@ -556,25 +553,34 @@ def parse_matrix_discussion_plans(raw, *, candidate_snapshot, matrix_tasks):
     if not isinstance(payload, dict) or set(payload) != {"plans", "preferred_index"}:
         raise BeliefValidationError("矩阵发言必须提供 plans 和 preferred_index")
     plans, preferred = payload["plans"], payload["preferred_index"]
-    if not isinstance(plans, dict) or set(plans) != set(matrix_tasks):
+    if not isinstance(plans, list) or len(plans) != len(matrix_tasks):
         raise BeliefValidationError("矩阵发言必须恰好覆盖所有激活格")
     if type(preferred) is not int or not 0 <= preferred < len(matrix_tasks):
         raise BeliefValidationError("矩阵发言首选索引无效")
-    stances = project_discussion_vote_stances(candidate_snapshot)
+    content = frozenset(project_discussion_content_indices(candidate_snapshot))
+    stance_count = len(project_discussion_vote_stances(candidate_snapshot))
     decoded = []
-    for cell, tasks in matrix_tasks.items():
-        item = plans[cell]
-        if not isinstance(item, dict) or set(item) != {
-                "task_index", "public_content_selection", "public_vote_stance_index"}:
+    fields = ("joint_index", "first_aux_content_index", "second_aux_content_index", "aux_vote_stance_index")
+    for (cell, options), item in zip(matrix_joint_options(matrix_tasks).items(), plans, strict=True):
+        if not isinstance(item, dict) or set(item) != set(fields) or any(type(item[k]) is not int for k in fields):
             raise BeliefValidationError(f"矩阵计划字段无效：{cell}")
-        task_index, stance = item["task_index"], item["public_vote_stance_index"]
-        if type(task_index) is not int or task_index not in tasks or type(stance) is not int or not 0 <= stance < len(stances):
-            raise BeliefValidationError(f"矩阵任务或投票立场索引无效：{cell}")
-        indices = decode_public_content_selection(item["public_content_selection"], candidate_snapshot=candidate_snapshot)
-        task = tasks[task_index]
-        main = stance if task.family == "V" else (indices[0] if indices else None)
-        if main not in task.main_action_indices or (task.family == "V" and stance == 0 and indices):
-            raise BeliefValidationError(f"矩阵主动作不符合已选任务：{cell}")
+        joint, first, second, vote = (item[k] for k in fields)
+        if not 0 <= joint < len(options):
+            raise BeliefValidationError(f"矩阵联合索引无效：{cell}")
+        task_index, main = options[joint]
+        if (first != -1 and first not in content) or (second != -1 and second not in content):
+            raise BeliefValidationError(f"矩阵辅助内容索引无效：{cell}")
+        if second != -1 and (first == -1 or first == second):
+            raise BeliefValidationError(f"矩阵辅助内容顺序或重复无效：{cell}")
+        auxiliary = tuple(index for index in (first, second) if index != -1)
+        if cell.endswith("-V"):
+            if vote != 0 or (main == 0 and auxiliary):
+                raise BeliefValidationError(f"矩阵投票计划辅助动作无效：{cell}")
+            indices, stance = auxiliary, main
+        else:
+            if second != -1 or main in auxiliary or not 0 <= vote < stance_count:
+                raise BeliefValidationError(f"矩阵内容计划辅助动作无效：{cell}")
+            indices, stance = (main, *auxiliary), vote
         decoded.append((task_index, indices, stance))
     return tuple(decoded), preferred
 

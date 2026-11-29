@@ -12,7 +12,7 @@ from tests.observer_dtrs.test_online_speech import (
     model, new_config, pending_runtime, predictor, publish_canonical_game_bundle, snapshot,
 )
 from tests.tom.test_counterfactual_consumer import P, PublicWitness
-from werewolf.agents.llm_agent import BeliefValidationError, parse_matrix_discussion_plans
+from werewolf.agents.llm_agent import BeliefValidationError, matrix_joint_options, parse_matrix_discussion_plans
 from werewolf.agents.prompt_template_v0 import (
     DiscussionAct, discussion_actions_for_speaker,
 )
@@ -197,26 +197,25 @@ def test_single_wolf_and_map_tie_and_independence():
                     {"i": row}, double=True, arm="map-2wd")
 
 
-def _reply(tasks):
-    plans = {}
-    for cell, options in tasks.items():
-        task = next((task for task in options if task["family"] == "V" and 0 in task["main_action_indices"]), options[0])
-        main = 0 if 0 in task["main_action_indices"] and task["family"] == "V" else task["main_action_indices"][0]
-        plans[cell] = {"task_index": task["task_index"],
-                       "public_content_selection": ({"mode": "none"} if task["family"] == "V"
-                                                    else {"mode": "two", "first_index": main, "second_rank": 0}),
-                       "public_vote_stance_index": main if task["family"] == "V" else 0}
+def _reply(joint_options):
+    plans = []
+    for cell, options in joint_options.items():
+        vote_cell = cell.endswith("-V")
+        position = next((i for i, (_, main) in enumerate(options) if vote_cell and main == 0), 0)
+        _, main = options[position]
+        plans.append({"joint_index": position, "first_aux_content_index": -1 if vote_cell else int(main == 0),
+                      "second_aux_content_index": -1, "aux_vote_stance_index": 0})
     return {"plans": plans, "preferred_index": int(len(plans) > 2)}
 
 
 def test_semantic_index_masks_and_preferred_contract():
     table, native = tasks_for(discussion())
     tasks = matrix.active_tasks(table, {})
-    reply = _reply(matrix.task_records(tasks))
+    reply = _reply(matrix_joint_options(tasks))
     decoded, _ = parse_matrix_discussion_plans(json.dumps(reply), candidate_snapshot=native, matrix_tasks=tasks)
     assert len(decoded[0][1]) == 2 and decoded[-1][1:] == ((), 0)
-    reply["plans"]["Team-V"]["public_content_selection"] = {"mode": "one", "first_index": 0}
-    with pytest.raises(BeliefValidationError, match="主动作"):
+    reply["plans"][-1]["first_aux_content_index"] = 0
+    with pytest.raises(BeliefValidationError, match="投票计划辅助动作"):
         parse_matrix_discussion_plans(json.dumps(reply), candidate_snapshot=native, matrix_tasks=tasks)
     assert _conditioned_selection([.3, .4, .31], 2, optimize=True)["selected_index"] == 1
     no_opt = _conditioned_selection([.3, .4, .31], 2, optimize=False)
@@ -235,17 +234,13 @@ class MatrixBackend(ConditionedBackend):
         refs = {tuple(row["reference"]) for row in payload["public_evidence"]}
         assert all(tuple(ref) in refs for options in tasks.values() for task in options for ref in task["public_basis"])
         plan_schema = schema["schema"]["properties"]["plans"]
-        assert list(tasks) == plan_schema["required"]
+        joint = payload["joint_options_by_cell"]
+        assert list(joint) == list(tasks) and plan_schema["minItems"] == plan_schema["maxItems"] == len(tasks)
+        assert all("main_action_indices" not in task for group in tasks.values() for task in group)
         for cell, options in tasks.items():
-            properties = plan_schema["properties"][cell]["properties"]
-            expected = sorted({index for option in options for index in option["main_action_indices"]})
-            if cell.endswith("-V"):
-                assert properties["public_vote_stance_index"]["enum"] == expected
-            else:
-                variants = properties["public_content_selection"]["oneOf"]
-                assert all(item["properties"]["first_index"]["enum"] == expected for item in variants)
+            assert {task["task_index"] for task in options} == {index for index, _ in joint[cell]}
         self.plans.append(tasks)
-        result = _reply(tasks)
+        result = _reply(joint)
         if self.failure == "planner":
             result["plans"] = {}
         return json.dumps(result), {"finish_reason": "stop"}
@@ -367,3 +362,54 @@ def test_offline_cli_binds_predictive_panels_and_preserves_unavailable_pre(tmp_p
     assert results["e1_manifest_digest"] == e1.manifest_digest
     assert len(rows[0]["observers"]) == 5 and rows[0]["all_bnd"]
     assert rows[1]["missing_observers"] == [P[1]] and P[1] in rows[1]["observers"]
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 6, 7])
+def test_joint_options_preserve_all_original_task_actions_and_native_auxiliary(count):
+    from werewolf.agents.prompt_template_v0 import compile_discussion_intent
+
+    native = discussion_actions_for_speaker(3, [1, 2, 4, 5, 6, 7])
+    active = {}
+    for cell in matrix.CELLS[:count]:
+        obj, family = cell.split("-")
+        if family == "V":
+            indices = (0, 2)
+        else:
+            predicates = matrix.IDENTITY if family == "I" else matrix.RELATION
+            indices = tuple(i for i, act in enumerate(native) if act.action in predicates)[:2]
+        active[cell] = {
+            1: matrix.MatrixTask(obj, family, (("public", "action", 0),), None, indices),
+            8: matrix.MatrixTask(obj, family, (("other", "action", 1),), ("player2", obj, "POS"), (indices[-1],)),
+        }
+    options = matrix_joint_options(active)
+    for slot, (cell, choices) in enumerate(options.items()):
+        assert choices == tuple((task_id, main) for task_id, task in active[cell].items()
+                                for main in task.main_action_indices)
+        for joint, (task_id, main) in enumerate(choices):
+            reply = _reply(options)
+            auxiliary = (3, 4) if cell.endswith("-V") and main else () if main == 0 else (3,)
+            vote = 0 if cell.endswith("-V") else 1
+            reply["plans"][slot] = {"joint_index": joint, "first_aux_content_index": auxiliary[0] if auxiliary else -1,
+                                     "second_aux_content_index": auxiliary[1] if len(auxiliary) == 2 else -1,
+                                     "aux_vote_stance_index": vote}
+            reply["preferred_index"] = count - 1
+            decoded, preferred = parse_matrix_discussion_plans(
+                json.dumps(reply), candidate_snapshot=native, matrix_tasks=active)
+            content, stance = (auxiliary, main) if cell.endswith("-V") else ((main, *auxiliary), vote)
+            assert decoded[slot] == (task_id, content, stance) and preferred == count - 1
+            compiled = compile_discussion_intent(native, public_content_action_indices=content, public_vote_stance_index=stance)
+            if cell.endswith("-V") and main == 0:
+                assert compiled == (DiscussionAct("no_commitment", None),)
+
+        reply["plans"][slot]["joint_index"] = len(choices)
+        with pytest.raises(BeliefValidationError, match="联合索引"):
+            parse_matrix_discussion_plans(json.dumps(reply), candidate_snapshot=native, matrix_tasks=active)
+
+
+def test_v1_preserves_authoritative_speaker_and_does_not_repair_subject():
+    from werewolf.speech.speech_perceiver import SpeechActionValidationError, SpeechPerceiver
+
+    with pytest.raises(SpeechActionValidationError, match="current speaker"):
+        SpeechPerceiver._normalize([["player7", "point_as_werewolf", "player4"]], speaker=4)
+    actual = [["player4", "point_as_werewolf", "player4"]]
+    assert SpeechPerceiver._normalize(actual, speaker=4) == actual
