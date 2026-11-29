@@ -33,7 +33,7 @@ class ConsequencePlan:
     game_id: str
     parent_boundary_id: str
     parent_prefix_digest: str
-    text_sha256: str
+    text_sha256: str | None
     token_plan: StructuredTokenPlan
     model_input_digest: str
 
@@ -58,42 +58,60 @@ def model_input_differences(left, right):
     return tuple(field for i, field in enumerate(MODEL_FIELDS) if any(x[i] != y[i] for x, y in zip(a, b, strict=True)))
 
 
-def build_consequence_plan(pre, text, actions):
-    """复用真实前缀，追加仅供预测的发言与原生确定性调度描述符。"""
-    parent = validate_final_pre(pre, CAPACITY)
-    speaker = pre.current_speaker
-    if not isinstance(text, str) or not text.strip():
-        raise ValueError("假设发言需要完整原文")
-    actions = tuple(actions)
-    if any(not isinstance(action, V1SpeechAction) or action.subject != speaker for action in actions):
-        raise ValueError("V1 候选动作必须属于当前发言人")
-    if parent.token_count + len(actions) + 2 > CAPACITY["max_seq_len"]:
-        raise ConsequenceCapacityError("完整发言后果超过冻结序列容量")
+class ConsequencePlanBuilder:
+    """对同一真实 PRE 复用已核验的前缀和调度，只构造假设发言后缀。"""
 
-    order = derive_public_phase_speaker_order(pre)
-    index = order.index(speaker) + 1
-    day, phase = pre.public_temporal_state.day, pre.public_temporal_state.phase.value
-    event_index, start = len(pre.public_event_history.events), parent.token_count
-    text_sha256 = sha256_bytes(text.encode())
-    scenario = sha256_bytes(canonical_json_bytes({
-        "parent_prefix_digest": pre.prefix_digest, "hypothetical_speech_sha256": text_sha256,
-        "actions": [action.to_record() for action in actions],
-    }))
-    speech_id = f"hypothetical:{scenario}:speech"
-    speech = StructuredTokenDescriptor(start, "public_speech", speaker, None, None, day, phase, speech_id, event_index, 0)
-    semantic = tuple(StructuredTokenDescriptor(start + i, "speech_action", action.subject, action.action, action.object,
-                                              day, phase, speech_id, event_index, i)
-                     for i, action in enumerate(actions, start=1))
-    next_speaker = order[index] if index < len(order) else None
-    marker = StructuredTokenDescriptor(start + 1 + len(actions), "turn_start" if next_speaker else "phase_change",
-                                       next_speaker, None, None, day, phase if next_speaker else VOTE_PHASE[phase],
-                                       f"hypothetical:{scenario}:schedule", event_index + 1, 0)
-    tokens = (*parent.tokens, speech, *semantic, marker)
-    plan = StructuredTokenPlan(parent.planner_version, scenario, tokens, len(tokens), "")
-    record = plan.to_record()
-    del record["plan_digest"]
-    plan = replace(plan, plan_digest=sha256_bytes(canonical_json_bytes(record)))
-    return ConsequencePlan(pre.game_id, pre.boundary_id, pre.prefix_digest, text_sha256, plan, _model_input_digest(plan))
+    def __init__(self, pre):
+        self._pre = pre
+        self._parent = validate_final_pre(pre, CAPACITY)
+        self.speaker_order = derive_public_phase_speaker_order(pre)
+
+    def from_speech(self, text, actions):
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("假设发言需要完整原文")
+        return self._build(actions, text_sha256=sha256_bytes(text.encode()))
+
+    def from_actions(self, actions):
+        """编码未执行的结构化计划，空序列表示假设发言没有可抽取动作。"""
+        return self._build(actions, text_sha256=None)
+
+    def _build(self, actions, *, text_sha256):
+        pre, parent = self._pre, self._parent
+        speaker = pre.current_speaker
+        actions = tuple(actions)
+        if any(not isinstance(action, V1SpeechAction) or action.subject != speaker for action in actions):
+            raise ValueError("V1 候选动作必须属于当前发言人")
+        if parent.token_count + len(actions) + 2 > CAPACITY["max_seq_len"]:
+            raise ConsequenceCapacityError("完整发言后果超过冻结序列容量")
+
+        order = self.speaker_order
+        index = order.index(speaker) + 1
+        day, phase = pre.public_temporal_state.day, pre.public_temporal_state.phase.value
+        event_index, start = len(pre.public_event_history.events), parent.token_count
+        scenario = sha256_bytes(canonical_json_bytes({
+            "parent_prefix_digest": pre.prefix_digest, "hypothetical_speech_sha256": text_sha256,
+            "actions": [action.to_record() for action in actions],
+        }))
+        speech_id = f"hypothetical:{scenario}:speech"
+        speech = StructuredTokenDescriptor(start, "public_speech", speaker, None, None, day, phase, speech_id, event_index, 0)
+        semantic = tuple(StructuredTokenDescriptor(start + i, "speech_action", action.subject, action.action, action.object,
+                                                  day, phase, speech_id, event_index, i)
+                         for i, action in enumerate(actions, start=1))
+        next_speaker = order[index] if index < len(order) else None
+        marker = StructuredTokenDescriptor(start + 1 + len(actions), "turn_start" if next_speaker else "phase_change",
+                                           next_speaker, None, None, day, phase if next_speaker else VOTE_PHASE[phase],
+                                           f"hypothetical:{scenario}:schedule", event_index + 1, 0)
+        tokens = (*parent.tokens, speech, *semantic, marker)
+        plan = StructuredTokenPlan(parent.planner_version, scenario, tokens, len(tokens), "")
+        record = plan.to_record()
+        del record["plan_digest"]
+        plan = replace(plan, plan_digest=sha256_bytes(canonical_json_bytes(record)))
+        return ConsequencePlan(pre.game_id, pre.boundary_id, pre.prefix_digest, text_sha256, plan, _model_input_digest(plan))
+
+
+def build_consequence_plan(pre, text, actions):
+    """保留现有正文路线的身份绑定。"""
+    return ConsequencePlanBuilder(pre).from_speech(text, actions)
 
 
 @dataclass(frozen=True)
@@ -105,8 +123,9 @@ class Forecast:
 class SpeechConsequencePredictor(CapsulePredictor):
     """在通过原 Capsule 来源校验的冻结图上运行独立假设计划。"""
 
-    def forecast(self, plan: ConsequencePlan):
-        values, nonself_log_q = predict_structured_observers(plan.token_plan, self._model, self._device)
+    def forecast(self, plan: ConsequencePlan, *, record_forward=None):
+        values, nonself_log_q = predict_structured_observers(plan.token_plan, self._model, self._device,
+                                                           record_forward=record_forward)
         digest = plan.token_plan.prefix_digest
         matrix = ProbabilityMatrix(plan.game_id, f"hypothetical:{digest}", digest, values)
         nonself = ~torch.eye(7, dtype=torch.bool)
@@ -169,6 +188,19 @@ def forecast_record(plan, forecast, updated, current):
             "q": forecast.matrix.values, "exposure": asdict(updated), **social_values(current, updated)}
 
 
+def score_consequence_plan(plan, contexts, current, model, forecast, cache):
+    """同一 PRE 内复用等效输入的预测数值，保留各计划的假设身份。"""
+    if plan.model_input_digest not in cache:
+        cache[plan.model_input_digest] = forecast(plan)
+    prediction = cache[plan.model_input_digest]
+    if prediction.matrix.prefix_digest != plan.token_plan.prefix_digest:
+        digest = plan.token_plan.prefix_digest
+        prediction = replace(prediction, matrix=ProbabilityMatrix(plan.game_id, f"hypothetical:{digest}", digest,
+                                                                prediction.matrix.values))
+    updated = consequence_exposure(contexts, plan, prediction.matrix, model)
+    return forecast_record(plan, prediction, updated, current)
+
+
 def score_candidates(batch, known_wolf_ids, matrix, model, *, perceiver, predictor, perception_context=None):
     """解析既有候选，重复输入共享同一预测，候选身份分别保留。"""
     pre = batch.pre
@@ -192,16 +224,8 @@ def score_candidates(batch, known_wolf_ids, matrix, model, *, perceiver, predict
         except ConsequenceCapacityError:
             record["prediction_status"] = "capacity_exceeded"
             continue
-        if plan.model_input_digest not in cache:
-            cache[plan.model_input_digest] = predictor.forecast(plan)
-        forecasts = cache[plan.model_input_digest]
-        # 重用的是数值，另一个原文仍属于其自己的假设边界。
-        if forecasts.matrix.prefix_digest != plan.token_plan.prefix_digest:
-            digest = plan.token_plan.prefix_digest
-            forecasts = replace(forecasts, matrix=ProbabilityMatrix(plan.game_id, f"hypothetical:{digest}", digest,
-                                                                     forecasts.matrix.values))
-        updated = consequence_exposure(contexts, plan, forecasts.matrix, model)
-        record.update(prediction_status="predicted", prediction=forecast_record(plan, forecasts, updated, current))
+        prediction = score_consequence_plan(plan, contexts, current, model, predictor.forecast, cache)
+        record.update(prediction_status="predicted", prediction=prediction)
 
     return {"game_id": pre.game_id, "boundary_id": pre.boundary_id, "prefix_digest": pre.prefix_digest,
             "step_index": pre.step_index, "acting_wolf": pre.current_speaker,

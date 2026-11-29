@@ -269,7 +269,11 @@ def freeze_discussion_candidates(observation):
         raise ValueError("discussion requires current_act_idx in [1, 7]")
     if identity not in STRICT_CLASSIC7_ROLE_COUNTS:
         raise ValueError("discussion requires a supported classic7 identity")
+    return discussion_actions_for_speaker(actor, derive_discussion_vote_targets(observation))
 
+
+def discussion_actions_for_speaker(actor, vote_targets):
+    """从已核验的发言席位和当轮票向目标构造原生单动作。"""
     candidates = []
     for action in _ALL_PLAYER_TARGET_ACTIONS:
         for target in range(1, 8):
@@ -283,7 +287,7 @@ def freeze_discussion_candidates(observation):
         for target in range(1, 8):
             if target != actor:
                 candidates.append(DiscussionAct(action, target))
-    for target in derive_discussion_vote_targets(observation):
+    for target in vote_targets:
         candidates.append(DiscussionAct("vote_intent", target))
     candidates.extend(
         (

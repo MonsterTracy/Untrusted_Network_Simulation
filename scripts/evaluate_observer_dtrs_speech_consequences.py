@@ -1,12 +1,15 @@
-"""评价冻结 Final-ToM 的发言后果。读取固定候选，或回放实际发言。"""
+"""评价冻结 Final-ToM 的发言后果、候选表示和结构化行动空间。"""
 
 import argparse
 from collections import Counter
 from dataclasses import asdict, dataclass
+from functools import partial
 from itertools import combinations
 import json
+from math import fsum
 from pathlib import Path
 import sys
+from time import perf_counter
 from types import SimpleNamespace
 
 import numpy as np
@@ -22,19 +25,24 @@ from scripts import analyze_observer_dtrs_speech_candidates as candidate_study  
 from scripts import analyze_observer_dtrs_team_event as development  # noqa: E402
 from scripts import fit_observer_dtrs_report_event as frozen  # noqa: E402
 from scripts import fit_observer_dtrs_report_state as probability_study  # noqa: E402
+from werewolf.agents import prompt_template_v0  # noqa: E402
 from werewolf.artifact_io import (  # noqa: E402
     canonical_json_bytes, canonical_jsonl_bytes, open_artifact_envelope, publish_artifact, read_artifact_file, sha256_bytes,
 )
 from werewolf.backends import load_named_backends, resolve_backend  # noqa: E402
 from werewolf.canonical_collection.game_bundle import _history_from_records  # noqa: E402
 from werewolf.canonical_collection.public_history import PLAYER_IDS  # noqa: E402
-from werewolf.canonical_collection.speech import V1_SPEECH_PARSER_VERSION, V1_SPEECH_PROMPT_VERSION  # noqa: E402
+from werewolf.canonical_collection.speech import (  # noqa: E402
+    V1_ACTIONS, V1_SPEECH_PARSER_VERSION, V1_SPEECH_PROMPT_VERSION, V1SpeechAction,
+)
 from werewolf.development_publication import open_role_sidecar  # noqa: E402
 from werewolf.observer_dtrs import report_state_probability as probability  # noqa: E402
 from werewolf.observer_dtrs import speech_consequences as consequences  # noqa: E402
 from werewolf.observer_dtrs.speech_candidates import SPEECH_FUNCTIONS, parse_speech_candidates  # noqa: E402
 from werewolf.runtime_config import normalize_runtime_config  # noqa: E402
+from werewolf.speech import realization  # noqa: E402
 from werewolf.speech.speech_perceiver import SpeechPerceiver  # noqa: E402
+from werewolf.strategy import speech_planning  # noqa: E402
 from werewolf.structured_history import plan_public_history, plan_structured_history  # noqa: E402
 from werewolf.tom.dataset import belief_target  # noqa: E402
 from werewolf.tom.protocol import BOOTSTRAP_VERSION, bootstrap_indices  # noqa: E402
@@ -45,8 +53,12 @@ ARTIFACT_TYPE = "observer_dtrs_speech_consequences"
 DESTINATIONS = {name: frozen.DATA / "dtrs" / directory for name, directory in (
     ("factual", "speech-consequence-replay"), ("candidates", "speech-consequence-candidates"),
     ("schedule-only", "speech-consequence-schedule-only"),
+    ("action-space", "speech-consequence-action-space"),
 )}
 BOOTSTRAP_REPLICATES = probability_study.BOOTSTRAP_REPLICATES
+ACTION_SPACE_PRE_COUNT = 30
+# 固定发言者后的语法上界。两个无目标谓词各占一项。
+V1_SINGLE_ACTION_SYNTAX_LIMIT = (len(V1_ACTIONS) - 2) * len(PLAYER_IDS) + 2
 
 
 def read_candidate_study(path):
@@ -69,6 +81,12 @@ def read_candidate_study(path):
 
 
 def load_candidate_inputs(plan, publication):
+    inputs, _ = load_candidate_population(plan, publication)
+    return inputs
+
+
+def load_candidate_population(plan, publication):
+    """按固定名单重建 PRE，并保留同一次已核验读取的公开游戏。"""
     manifest = publication.manifest
     actual_source = {"publication_digest": publication.manifest_digest, "split_digest": frozen.SPLIT_DIGEST,
                      "fold_manifest_digest": manifest["development_fold_manifest_digest"],
@@ -98,7 +116,7 @@ def load_candidate_inputs(plan, publication):
                 or candidate_study.opportunity(pre, team, fold=fold_of[pre.game_id], attempt_id=member["attempt_id"]) != row):
             raise ValueError(f"固定候选 PRE 与权威游戏或合法机会不符：{key}")
         selected[key] = pre, team, q_records.get(key)
-    return selected
+    return selected, games
 
 
 def load_perceiver(config_path):
@@ -203,7 +221,7 @@ class ReplayGame:
         self.annotations = {a.event_id: a for a in game.speech_annotations_v1}
         self.pres = {pre.public_event_history.events[-1].event_id: pre for pre in game.authoritative_pre_prefixes}
 
-    def realized_speech(self, pre):
+    def realized_speech(self, pre, *, require_success=True):
         prefix = pre.public_event_history.events
         events = self.history.events
         offset = len(prefix)
@@ -212,7 +230,7 @@ class ReplayGame:
             raise ValueError(f"真实发言与权威 PRE 不匹配：{pre.boundary_id}")
         speech = events[offset]
         annotation = self.annotations[speech.event_id]
-        if not annotation.is_successful:
+        if require_success and not annotation.is_successful:
             raise ValueError(f"Canonical 发言缺少成功 V1：{speech.event_id}")
         return speech, annotation
 
@@ -241,6 +259,184 @@ class ReplayGame:
                 return None, observed, ("missing_or_misbound_adjacent_pre",)
             actual = plan_structured_history(followup)
         return followup, observed, consequences.model_input_differences(plan.token_plan, actual)
+
+
+def _combination_categories(actions):
+    predicates = {a.action for a in actions}
+    self_claims = {a.action for a in actions if a.subject == a.object}
+    checks = {"check_as_non_werewolf", "check_as_werewolf"}
+    roles = {"point_as_villager", "point_as_seer", "point_as_witch"}
+    return [name for name, present in (
+        ("role_claim_and_check", not self_claims.isdisjoint(roles) and not predicates.isdisjoint(checks)),
+        ("self_defense_and_opposition", "point_as_non_werewolf" in self_claims
+         and any(a.action == "oppose" and a.subject != a.object for a in actions)),
+        ("support_and_vote_intent", {"support", "vote_intent"} <= predicates),
+        ("accusation_and_vote_intent", {"point_as_werewolf", "vote_intent"} <= predicates),
+    ) if present]
+
+
+def _observed_action_references(game, pre, builder, score, evaluate, native_actions):
+    """补充诊断只用该 PRE 实际发生的发言及其已有 V1。"""
+    speech, annotation = game.realized_speech(pre, require_success=False)
+    actions = annotation.actions
+    observed = {"event_id": speech.event_id, "text": speech.raw_text, "annotation_digest": annotation.annotation_digest,
+                "v1_status": annotation.status.value,
+                "actions": [a.to_record() for a in actions] if annotation.is_successful else None}
+    references = {"historical_speech": observed, "schedule_only": None, "observed_combination": None}
+    if not annotation.is_successful:
+        observed["reference_status"] = "parser_error"
+        return references
+
+    try:
+        plan = builder.from_speech(speech.raw_text, actions)
+    except consequences.ConsequenceCapacityError:
+        observed["reference_status"] = "capacity_exceeded"
+        return references
+    _, marker, differences = game.observed_boundary(pre, plan, speech, annotation)
+    observed.update(public_boundary_event_id=marker.event_id if marker is not None else None,
+                    model_input_differences=differences)
+    if differences:
+        observed["reference_status"] = "unmatched_public_boundary"
+        return references
+
+    observed["reference_status"] = "verified"
+    schedule = builder.from_speech(speech.raw_text, ())
+    references["schedule_only"] = {"actions": [], **score(schedule)}
+    if len(actions) > 1:
+        combination = {"actions": observed["actions"], "categories": _combination_categories(actions), **score(plan)}
+        components = [{**evaluate((action,)), "in_native_space": action in native_actions} for action in actions]
+        combination["components"] = components
+        component_values = [c["prediction"]["V_T"] for c in components if c["prediction"] is not None]
+        combination["V_T_minus_best_component"] = (
+            combination["prediction"]["V_T"] - max(component_values) if len(component_values) == len(actions) else None
+        )
+        references["observed_combination"] = combination
+    return references
+
+
+def _risk_diagnostics(observers):
+    mean_e1 = fsum(row["q1"] for row in observers.values()) / len(observers)
+    mean_e2 = fsum(row["q2"] for row in observers.values()) / len(observers)
+    return {"V_s": 1 - mean_e2, "mean_E1": mean_e1, "mean_E2": mean_e2}
+
+
+def _single_action_summary(candidates):
+    scored = [(i, row["prediction"]) for i, row in enumerate(candidates) if row["prediction"] is not None]
+    distribution = Counter(p["V_T"] for _, p in scored)
+    best, worst = max(distribution, default=None), min(distribution, default=None)
+    return {"candidate_count": len(candidates), "scored_count": len(scored), "complete": len(scored) == len(candidates),
+            "valid_model_inputs": len({p["model_input_digest"] for _, p in scored}),
+            "distinct_V_T": len(distribution), "V_T_counts": sorted(distribution.items()),
+            "V_T_min": worst, "V_T_max": best, "V_T_range": best - worst if scored else None,
+            "best_indices": [i for i, p in scored if p["V_T"] == best], "candidates": candidates}
+
+
+def evaluate_action_space_pre(pre, team, matrix, model, *, game, predictor):
+    """在同一合法 PRE 比较结构化单动作，另记空动作与实际历史参照。"""
+    started = perf_counter()
+    builder = consequences.ConsequencePlanBuilder(pre)
+    speaker = pre.current_speaker
+    # 普通阶段队列覆盖存活席位，PK 队列仅含本轮平票竞争者。
+    vote_targets = [seat for seat in PLAYER_IDS if seat != speaker and seat in builder.speaker_order]
+    native = tuple(V1SpeechAction(speaker, act.action, None if act.target is None else PLAYER_IDS[act.target - 1])
+                   for act in prompt_template_v0.discussion_actions_for_speaker(
+                       PLAYER_IDS.index(speaker) + 1, [PLAYER_IDS.index(seat) + 1 for seat in vote_targets]))
+    historical = []
+    for plan in speech_planning.generate_candidates(pre):
+        payload = plan.public_payload()
+        historical.append((payload, realization.expected_action(payload, speaker)))
+    historical_actions = {action for _, action in historical}
+    native_actions = set(native)
+
+    contexts, current = consequences.current_exposure(pre, team, matrix, model)
+    baseline = {**_risk_diagnostics(current.observers), "V_T": 1 - current.mean_team_probability}
+    forward_times, cache = [], {}
+    forecast = partial(predictor.forecast, record_forward=forward_times.append)
+
+    def score(plan):
+        prediction = consequences.score_consequence_plan(plan, contexts, current, model, forecast, cache)
+        prediction.update(_risk_diagnostics(prediction["exposure"]["observers"]))
+        prediction.update(V_T=prediction["V_soc"], G_T=prediction["V_soc"] - baseline["V_T"],
+                          G_s=prediction["V_s"] - baseline["V_s"])
+        return {"status": "predicted", "prediction": prediction}
+
+    def evaluate(actions):
+        serialized = [a.to_record() for a in actions]
+        try:
+            plan = builder.from_actions(actions)
+        except consequences.ConsequenceCapacityError:
+            return {"actions": serialized, "status": "capacity_exceeded", "prediction": None}
+        return {"actions": serialized, **score(plan)}
+
+    six = _single_action_summary([{"plan": payload, **evaluate((action,))} for payload, action in historical])
+    six_calls, six_seconds = len(forward_times), fsum(forward_times)
+    wide = _single_action_summary([evaluate((action,)) for action in native])
+    single_calls, single_seconds = len(forward_times), fsum(forward_times)
+    single_elapsed = perf_counter() - started
+    none = evaluate(())
+    references = _observed_action_references(game, pre, builder, score, evaluate, native_actions)
+
+    return {
+        "acting_wolf": speaker, "alive_wolf_ids": contexts[0].alive_wolf_ids, "observer_ids": tuple(current.observers),
+        "day": pre.public_temporal_state.day, "phase": pre.public_temporal_state.phase.value,
+        "alive_player_ids": pre.alive_observer_ids, "speaker_order": builder.speaker_order,
+        "vote_intent_targets": vote_targets, "public_history": pre.public_event_history.to_records(),
+        "current_exposure": asdict(current), "current_values": baseline,
+        "v1_single_action_syntax_upper_bound": V1_SINGLE_ACTION_SYNTAX_LIMIT,
+        "historical_six": six, "native_v1": wide,
+        "single_action_overlap": {"shared": len(historical_actions & native_actions),
+                                  "historical_six_only": len(historical_actions - native_actions),
+                                  "native_v1_only": len(native_actions - historical_actions)},
+        "native_minus_historical_best_V_T": (wide["V_T_max"] - six["V_T_max"]
+                                              if wide["complete"] and six["complete"] else None),
+        "hypothetical_none": {"v1_status": "hypothetical_no_action", **none}, **references,
+        "timing": {"historical_six_forward_calls": six_calls, "historical_six_forward_seconds": six_seconds,
+                   "single_action_forward_calls": single_calls, "single_action_forward_seconds": single_seconds,
+                   "single_action_elapsed_seconds": single_elapsed,
+                   "forward_calls": len(forward_times), "forward_seconds": fsum(forward_times),
+                   "elapsed_seconds": perf_counter() - started},
+    }
+
+
+def evaluate_action_space(plan, generated, publication, model, predictor):
+    inputs, games = load_candidate_population(plan, publication)
+    replay = {game_id: ReplayGame(game) for game_id, game in games.items()}
+    rows = []
+    for entry, archived in zip(plan["selected"], generated, strict=True):
+        pre, team, raw_q = inputs[candidate_study.pre_key(entry)]
+        matrix = candidate_study.bind_q(pre, raw_q)
+        result = evaluate_action_space_pre(pre, team, matrix, model, game=replay[pre.game_id], predictor=predictor)
+        rows.append({**entry, "e5_generation_status": archived["status"], **result})
+    return rows
+
+
+def summarize_action_space(rows):
+    def space_summary(name):
+        spaces = [r[name] for r in rows]
+        return {"candidates": sum(s["candidate_count"] for s in spaces),
+                "complete_pres": sum(s["complete"] for s in spaces),
+                "pres_with_distinct_values": sum(s["distinct_V_T"] > 1 for s in spaces)}
+
+    gaps = [row["native_minus_historical_best_V_T"] for row in rows if row["native_minus_historical_best_V_T"] is not None]
+    combinations = [r["observed_combination"] for r in rows if r["observed_combination"] is not None]
+    combination_gaps = [r["V_T_minus_best_component"] for r in combinations if r["V_T_minus_best_component"] is not None]
+    return {"pres": len(rows), "games": len({r["game_id"] for r in rows}),
+            "v1_single_action_syntax_upper_bound": V1_SINGLE_ACTION_SYNTAX_LIMIT,
+            "e5_generation_statuses": dict(Counter(r["e5_generation_status"] for r in rows)),
+            "historical_six": space_summary("historical_six"), "native_v1": space_summary("native_v1"),
+            "native_minus_historical_best_V_T": {"paired_pres": len(gaps), "positive_pres": sum(gap > 0 for gap in gaps),
+                                                 "mean": ratio(fsum(gaps), len(gaps))},
+            "observed_action_counts": dict(Counter(action[1] for r in rows
+                                                    for action in (r["historical_speech"]["actions"] or ()))),
+            "historical_reference_statuses": dict(Counter(r["historical_speech"]["reference_status"] for r in rows)),
+            "historical_combinations": {
+                "pres": len(combinations), "paired_pres": len(combination_gaps),
+                "different_from_best_component_pres": sum(gap != 0 for gap in combination_gaps),
+                "positive_pres": sum(gap > 0 for gap in combination_gaps),
+                "mean_V_T_minus_best_component": ratio(fsum(combination_gaps), len(combination_gaps)),
+                "categories": dict(Counter(category for r in combinations for category in r["categories"])),
+            },
+            "timing": {key: sum(r["timing"][key] for r in rows) for key in rows[0]["timing"]}}
 
 
 def _paired_report(pre, followup, seat, report, report_id, attempt_id):
@@ -471,19 +667,24 @@ def main(argv=None):
     factual = commands.add_parser("factual", help="回放冻结 Development Fold 4 的真实发言")
     schedule = commands.add_parser("schedule-only", help="对已封存的 E3 人口比较调度及完整发言")
     candidates = commands.add_parser("candidates", help="读取已经生成的固定样本候选")
-    for command in (factual, candidates, schedule):
+    action_space = commands.add_parser("action-space", help="在原 E5 固定 PRE 上诊断结构化行动空间")
+    for command in (factual, candidates, schedule, action_space):
         command.add_argument("--capsule", type=Path, required=True)
         command.add_argument("--capsule-digest", required=True)
         command.add_argument("--probability-artifact", type=Path, default=probability_study.DESTINATION)
     candidates.add_argument("--candidate-jsonl", type=Path, required=True)
     candidates.add_argument("--runtime-config", type=Path, required=True)
+    action_space.add_argument("--candidate-jsonl", type=Path, required=True)
     args = parser.parse_args(argv)
 
+    started = perf_counter()
     destination = DESTINATIONS[args.mode]
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"已有发言后果评价产物：{destination}")
-    if args.mode == "candidates":
+    if args.mode in ("candidates", "action-space"):
         plan, settings, generated, candidate_digest = read_candidate_study(args.candidate_jsonl)
+        if args.mode == "action-space" and len(generated) != ACTION_SPACE_PRE_COUNT:
+            raise ValueError(f"行动空间诊断需要原 E5 的全部 {ACTION_SPACE_PRE_COUNT} 个固定 PRE")
     publication = open_artifact_envelope(frozen.DEVELOPMENT, expected_artifact_type=frozen.PUBLICATION_TYPE,
                                          expected_schema_version=frozen.PUBLICATION_VERSION)
     if publication.manifest_digest != frozen.PUBLICATION_DIGEST or publication.manifest["split_manifest_digest"] != frozen.SPLIT_DIGEST:
@@ -494,6 +695,7 @@ def main(argv=None):
                                                          expected_scope="PINNED_FINAL_INFERENCE_UNQUALIFIED", device="cpu")
 
     lineage = {"probability_source": probability_source, "final_tom": predictor.identity}
+    sources = [Path(__file__).resolve(), Path(consequences.__file__).resolve(), Path(probability.__file__).resolve()]
     if args.mode in ("factual", "schedule-only"):
         scheduled = args.mode == "schedule-only"
         rows, development_source = evaluate_factual(model, predictor, schedule_only=scheduled)
@@ -508,6 +710,13 @@ def main(argv=None):
                    "primary_metric": "team_brier", "bootstrap": {"unit": "game", "version": BOOTSTRAP_VERSION,
                         "replicates": BOOTSTRAP_REPLICATES, "seed": frozen.BOOTSTRAP_SEED},
                    **summarize_factual(rows, schedule_only=scheduled)}
+    elif args.mode == "action-space":
+        rows = evaluate_action_space(plan, generated, publication, model, predictor)
+        lineage["candidate_jsonl_sha256"] = candidate_digest
+        results = {"scope": "fixed_e5_pre_hypothetical_structured_actions", "source": plan["sources"],
+                   "primary_metric": "V_T", **summarize_action_space(rows),
+                   "elapsed_before_publish_seconds": perf_counter() - started}
+        sources.extend(Path(module.__file__).resolve() for module in (prompt_template_v0, speech_planning, realization))
     else:
         inputs = load_candidate_inputs(plan, publication)
         perceiver, parser_source = load_perceiver(args.runtime_config)
@@ -518,10 +727,12 @@ def main(argv=None):
     result = publish_artifact(destination, manifest_fields={
         "artifact_type": ARTIFACT_TYPE, "schema_version": ARTIFACT_TYPE, "artifact_identity": destination.name,
         "mode": args.mode, **lineage,
-        "source_sha256": {str(path.relative_to(ROOT)): sha256_bytes(path.read_bytes()) for path in (
-            Path(__file__).resolve(), Path(consequences.__file__).resolve(), Path(probability.__file__).resolve())},
+        "source_sha256": {str(path.relative_to(ROOT)): sha256_bytes(path.read_bytes()) for path in sources},
     }, files={"results.json": canonical_json_bytes({**lineage, **results}), "records.jsonl": canonical_jsonl_bytes(rows)})
-    print(json.dumps({"path": str(destination), "manifest_digest": result.manifest_digest, "records": len(rows)}), flush=True)
+    output = {"path": str(destination), "manifest_digest": result.manifest_digest, "records": len(rows)}
+    if args.mode == "action-space":
+        output["elapsed_seconds"] = perf_counter() - started
+    print(json.dumps(output), flush=True)
 
 
 if __name__ == "__main__":
