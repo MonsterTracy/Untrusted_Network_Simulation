@@ -26,17 +26,24 @@ from werewolf.interventions.online.plan import probe_candidate_pool, router_assi
 from werewolf.interventions.online.records import validate_probe_lifecycle_record
 
 
-def execute_three_way_games(*, plan, destination, runtime_factory, policy_factory, method):
+def execute_three_way_games(*, plan, destination, runtime_factory, policy_factory, method,
+                            stop_file=None, resume=False):
     """在固定种子上执行唯一的 ToM+3WD 策略并保留所有尝试。"""
     from werewolf.canonical_collection.attempt_ledger import CollectionSeedPoolExhausted, validate_attempt_ledger
-    from werewolf.canonical_collection.collector import CollectionResult, collect
+    from werewolf.canonical_collection.collector import CollectionResult, _utc_now, collect
     from werewolf.canonical_collection.production_runtime import classic7_full_game_replay_executor
 
     dest = safe_path(destination)
     if (plan.target_canonical_success_count != len(plan.ordered_seed_pool)
             or dict(plan.environment_provenance).get('speech_method_sha256') != digest(method)):
         raise ValueError('正式 ToM+3WD 要求固定尝试人口及匹配的发言方法来源')
-    write_once(dest / 'speech-method.json', {'plan_digest': plan.plan_digest, **method})
+    method_path = dest / 'speech-method.json'
+    method_record = {'plan_digest': plan.plan_digest, **method}
+    if resume:
+        if safe_path(method_path).read_bytes() != canonical_json_bytes(method_record):
+            raise ValueError('在线续跑必须使用原 Plan 和原发言方法')
+    else:
+        write_once(method_path, method_record)
 
     def with_policy(*, plan, claim):
         runtime = runtime_factory(plan=plan, claim=claim)
@@ -49,10 +56,21 @@ def execute_three_way_games(*, plan, destination, runtime_factory, policy_factor
         runtime.replay_executor = classic7_full_game_replay_executor(runtime.recorder.runtime_configuration)
         return runtime
 
+    ledger = dest / 'attempt_ledger'
+
+    class StopBeforeClaim(Exception):
+        pass
+
+    def timestamp():
+        # Canonical 在认领前、结案前及恢复时取时间。有未关闭认领时必须让结案继续。
+        if stop_file is not None and stop_file.exists() and validate_attempt_ledger(ledger, plan).open_claim is None:
+            raise StopBeforeClaim
+        return _utc_now()
+
     try:
-        return collect(plan=plan, runtime_factory=with_policy, destination=dest)
-    except CollectionSeedPoolExhausted:
-        return CollectionResult(dest, validate_attempt_ledger(dest / 'attempt_ledger', plan))
+        return collect(plan=plan, runtime_factory=with_policy, destination=dest, timestamp_utc=timestamp)
+    except (CollectionSeedPoolExhausted, StopBeforeClaim):
+        return CollectionResult(dest, validate_attempt_ledger(ledger, plan))
 
 
 def execute_report_event_games(*, plan, reference_collection, assignment_seed,

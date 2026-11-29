@@ -393,6 +393,8 @@ def main(argv=None):
     online_matrix = commands.add_parser("online-matrix", help="运行稀疏矩阵发言策略")
     online_matrix.add_argument("--arm", choices=matrix.ARMS, required=True)
     online_matrix.add_argument("--seed-namespace", required=True)
+    online_matrix.add_argument("--stop-file", type=Path, help="文件出现后结案当前局，在下一个种子认领前退出")
+    online_matrix.add_argument("--resume", action="store_true", help="旧进程退出后，仅续跑原 Plan 尚未认领的种子")
     matrix_diagnostic = commands.add_parser("diagnose-matrix", help="无 LLM 的固定 PRE 任务空间诊断")
     matrix_diagnostic.add_argument("--candidate-jsonl", type=Path, required=True)
     matrix_diagnostic.add_argument("--probability-artifact", type=Path, default=probability_study.DESTINATION)
@@ -514,7 +516,8 @@ def main(argv=None):
                       **sources, **identity}
             factory = partial(CognitionConditionedSpeechPolicy, arm=args.arm, matrix_head=head, **components)
             return collect_games.run_campaign(args.campaign, storage_profile=args.storage_profile,
-                                              online_policy=(factory, method), seed_namespace=args.seed_namespace)
+                                              online_policy=(factory, method), seed_namespace=args.seed_namespace,
+                                              stop_file=args.stop_file, resume=args.resume)
 
         from scripts import observer_dtrs_matrix_diagnostic as diagnostic
 

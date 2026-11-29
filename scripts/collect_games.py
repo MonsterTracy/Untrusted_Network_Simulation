@@ -252,15 +252,17 @@ def publish_plan(path, plan):
 
 
 def run_campaign(campaign_path=None, *, resume=False, split_protocol_path=None, split_protocol_digest=None,
-                 storage_profile=None, online_policy=None, seed_namespace=None):
+                 storage_profile=None, online_policy=None, seed_namespace=None, stop_file=None):
     storage_profile = STORAGE if storage_profile is None else Path(storage_profile)
     root = cli._storage_root(storage_profile)
     campaign_path = campaign_path or root / "operator/collection_campaign.json"
     campaign = validate_campaign(read_json(campaign_path))
-    if online_policy is not None and (resume or campaign["seed_pool_size"] != campaign["target_games"]):
+    if online_policy is not None and campaign["seed_pool_size"] != campaign["target_games"]:
         raise ValueError("在线策略逐个尝试固定种子；seed_pool_size 须等于 target_games")
     if seed_namespace is not None and (online_policy is None or not seed_namespace.strip()):
         raise ValueError("共享种子名称仅用于新的在线策略对照")
+    if stop_file is not None:
+        stop_file = cli._artifact_path(root, stop_file)
     identity = campaign["collection_id"]
     plan_path = cli._artifact_path(root, f"plans/{identity}.json")
     destination = cli._artifact_path(root, identity, "canonical")
@@ -293,6 +295,8 @@ def run_campaign(campaign_path=None, *, resume=False, split_protocol_path=None, 
                 raise ValueError(f"frozen Plan mismatch: {field}")
         if len(plan.ordered_seed_pool) != campaign["seed_pool_size"]:
             raise ValueError("frozen seed pool size mismatch")
+        if online_policy is not None and plan.ordered_seed_pool != derive_seed_pool(seed_namespace or identity, campaign["seed_pool_size"]):
+            raise ValueError("在线续跑种子顺序与冻结 Plan 不符")
         if any(seed in CALIBRATION_SEEDS for seed in plan.ordered_seed_pool):
             raise ValueError("frozen Plan contains calibration seeds")
     live_preflight(base_url, provenance["served_model_name"])
@@ -327,12 +331,15 @@ def run_campaign(campaign_path=None, *, resume=False, split_protocol_path=None, 
             raise ValueError("ToM+3WD runtime config differs from the frozen Collection Plan")
         result = execute_three_way_games(plan=plan, destination=destination, policy_factory=policy_factory, method=method,
             runtime_factory=Classic7RuntimeFactory(runtime_config=config, backends=load_named_backends(config, max_retries=0),
-                                                   configured_call_limit=int(bound["configured_call_limit"])))
+                                                   configured_call_limit=int(bound["configured_call_limit"])),
+            stop_file=stop_file, resume=resume)
         state = result.ledger_state
+        stopped = stop_file is not None and len(state.claims) < len(plan.ordered_seed_pool) and not state.target_reached
         print(json.dumps({"path": str(result.collection_directory), "plan_digest": plan.plan_digest,
-                          "attempted": len(state.claims), "outcomes": dict(Counter(t.outcome.value for t in state.terminals))}),
+                          "attempted": len(state.claims), "outcomes": dict(Counter(t.outcome.value for t in state.terminals)),
+                          "stopped_before_next_claim": stopped}),
               flush=True)
-        return int(not state.target_reached)
+        return int(not state.target_reached and not stopped)
     args = ["--storage-profile", str(storage_profile), "collect", "--plan", str(plan_path),
             "--runtime-config", str(RUNTIME), "--call-limit", bound["configured_call_limit"],
             "--destination", plan.collection_id]

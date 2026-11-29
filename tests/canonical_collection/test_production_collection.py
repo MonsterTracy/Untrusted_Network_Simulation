@@ -107,6 +107,49 @@ def test_runtime_factory_is_never_called_before_durable_claim(tmp_path):
         )
 
 
+def test_online_stop_preserves_current_terminal_and_resume_uses_next_seed(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from werewolf.artifact_io import canonical_json_bytes, sha256_bytes
+    from werewolf.canonical_collection import production_runtime
+    from werewolf.interventions.gameplay_server import execute_three_way_games
+
+    method = {"method": "matrix_social_intervention", "arm": "3wd"}
+    plan = _plan(target_canonical_success_count=2, environment_provenance={
+        "speech_method_sha256": sha256_bytes(canonical_json_bytes(method))})
+    destination, stop = tmp_path / "collection", tmp_path / "stop"
+    calls = []
+    monkeypatch.setattr(production_runtime, "classic7_full_game_replay_executor", lambda _: None)
+
+    def factory(*, plan, claim):
+        calls.append(claim.seed)
+        _, _, evidence, replay = _fixture(plan, claim, game_id=f"game-{claim.ordinal:03d}")
+
+        def run():
+            stop.touch()
+            return CanonicalGameProduct(evidence, replay)
+
+        return SimpleNamespace(run=run, agents=(), recorder=SimpleNamespace(runtime_configuration={}))
+
+    def execute(*, resume=False):
+        return execute_three_way_games(plan=plan, destination=destination, runtime_factory=factory,
+                                       policy_factory=lambda **_: None, method=method, stop_file=stop,
+                                       resume=resume).ledger_state
+
+    stop.touch()
+    empty = execute()
+    assert not empty.claims and not empty.terminals and not calls
+    stop.unlink()
+    first = execute(resume=True)
+    assert calls == [101] and len(first.terminals) == 1 and first.open_claim is None
+    assert first.terminals[0].outcome is TerminalOutcome.CANONICAL_SUCCESS
+    stop.unlink()
+    final = execute(resume=True)
+    assert calls == [101, 202] and final.target_reached
+    assert (destination / "speech-method.json").read_bytes() == canonical_json_bytes({
+        "plan_digest": plan.plan_digest, **method})
+
+
 def test_normal_failure_publishes_bound_evidence_and_exactly_one_terminal(
     tmp_path,
 ):
