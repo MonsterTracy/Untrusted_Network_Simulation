@@ -78,7 +78,8 @@ def load_candidate_inputs(plan, publication):
     ids = tuple(dict.fromkeys(row["game_id"] for row in plan["selected"]))
     selected_games = set(ids)
     batch = candidate_study.open_games(ids)
-    if batch.public_view.game_ids != ids:
+    loaded_ids = batch.public_view.game_ids
+    if len(loaded_ids) != len(ids) or set(loaded_ids) != selected_games:
         raise ValueError("读取的人口与固定名单不符")
     teams = {(g.game_id, g.bundle_digest): tuple(s for s, role in g.role_assignment if role == "Werewolf")
              for g in open_role_sidecar(batch).games if g.game_id in selected_games}

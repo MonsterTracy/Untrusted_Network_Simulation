@@ -14,6 +14,7 @@ from tests.tom.test_counterfactual_consumer import P, PublicWitness
 from werewolf.artifact_io import canonical_jsonl_bytes
 from werewolf.canonical_collection import (BeliefObservationStatus, construct_belief_observation,
                                            freeze_public_event_history)
+from werewolf.canonical_collection.pre import construct_authoritative_pre_prefix
 from werewolf.canonical_collection.speech import V1SpeechAction
 from werewolf.observer_dtrs import report_state_probability as probability
 from werewolf.observer_dtrs import speech_consequences as consequences
@@ -311,6 +312,50 @@ def test_candidate_cli_requires_already_generated_jsonl(tmp_path, monkeypatch):
     row = {"type": "pre", **plan["selected"][0], "status": "input_error", "candidates": []}
     path.write_bytes(canonical_jsonl_bytes([plan, {"type": "settings"}, row]))
     assert study.read_candidate_study(path)[:3] == (plan, {"type": "settings"}, [row])
+
+
+@pytest.mark.parametrize(("returned_ids", "matches"), [
+    pytest.param(("a", "b"), True, id="publication-order"),
+    pytest.param(("a",), False, id="missing"),
+    pytest.param(("a", "c"), False, id="unexpected-member"),
+    pytest.param(("a", "b", "b"), False, id="duplicate"),
+])
+def test_candidate_inputs_validate_membership_and_keep_plan_order(monkeypatch, returned_ids, matches):
+    template, _, _ = fixture_game(single=True)
+    pres = {game_id: construct_authoritative_pre_prefix(
+        game_id=game_id, boundary_id=template.boundary_id, step_index=template.step_index,
+        report_trigger_id=template.report_trigger_id, current_speaker=template.current_speaker,
+        alive_observer_ids=template.alive_observer_ids, public_event_history=template.public_event_history,
+        v1_annotations=template.v1_annotations,
+        belief_observation_ids_by_observer={link.observer_id: link.observation_id for link in template.belief_observation_links},
+    ) for game_id in ("a", "b")}
+    selected = [study.candidate_study.opportunity(pres[game_id], TEAM, fold=0, attempt_id="attempt")
+                for game_id in ("b", "a")]
+    sources = {"publication_digest": "publication", "split_digest": study.frozen.SPLIT_DIGEST,
+               "fold_manifest_digest": "folds", "role_sidecar_digest": "roles", "q_manifest_digest": study.frozen.Q_DIGEST}
+    plan = {"sources": sources, "folds": study.development.SELECTION_FOLDS, "selected": selected}
+    members = [{"game_id": game_id, "bundle_digest": game_id, "attempt_id": "attempt"} for game_id in pres]
+    manifest = {"development_fold_manifest_digest": "folds", "role_sidecar_digest": "roles", "development_games": members}
+    publication = SimpleNamespace(manifest_digest="publication", manifest=manifest)
+    fold = SimpleNamespace(fold_index=0, game_ids=("a", "b"))
+    games = tuple(SimpleNamespace(game_id=game_id, bundle_digest=game_id,
+                                  authoritative_pre_prefixes=(pres[game_id],) if game_id in pres else ())
+                  for game_id in returned_ids)
+    view = SimpleNamespace(game_ids=returned_ids, games=games, fold_manifest=SimpleNamespace(folds=(fold,)))
+    roles = tuple(SimpleNamespace(game_id=game_id, bundle_digest=game_id,
+                                  role_assignment=tuple((seat, "Werewolf") for seat in TEAM)) for game_id in pres)
+    q_records = {study.candidate_study.pre_key(row): parent_matrix(pres[row["game_id"]]) for row in selected}
+    monkeypatch.setattr(study.candidate_study, "open_games", lambda ids: SimpleNamespace(public_view=view))
+    monkeypatch.setattr(study, "open_role_sidecar", lambda batch: SimpleNamespace(games=roles))
+    monkeypatch.setattr(study.development, "_frozen_q", lambda *args: q_records)
+
+    if not matches:
+        with pytest.raises(ValueError, match="读取的人口与固定名单不符"):
+            study.load_candidate_inputs(plan, publication)
+        return
+    inputs = study.load_candidate_inputs(plan, publication)
+    assert list(inputs) == [study.candidate_study.pre_key(row) for row in selected]
+    assert inputs == {key: (pres[key[0]], TEAM, q) for key, q in q_records.items()}
 
 
 def test_candidate_cli_reuses_fixed_sources_and_preserves_original_text(monkeypatch, tmp_path, model, predictor):
