@@ -1,0 +1,305 @@
+"""从权威公开 PRE 构造稀疏 3×3 的任务与主动作掩码。"""
+
+from dataclasses import asdict, dataclass
+from itertools import chain
+import json
+from math import fsum
+
+import numpy as np
+
+from werewolf.agents.prompt_template_v0 import (
+    DiscussionAct, project_discussion_content_indices, project_discussion_vote_stances,
+)
+from werewolf.artifact_io import open_artifact_envelope, read_artifact_file
+from werewolf.canonical_collection.public_history import PLAYER_IDS
+from werewolf.canonical_collection.speech import V1AnnotationStatus
+from werewolf.observer_dtrs import report_state_probability as probability
+from werewolf.strategy.counterfactual_tom import derive_public_phase_speaker_order
+
+
+METHOD = "matrix_social_intervention"
+ARMS = ("3wd", "map-2wd")
+OBJECTS = ("Self", "Mate", "Team")
+FAMILIES = ("I", "R", "V")
+CELLS = tuple(f"{obj}-{family}" for obj in OBJECTS for family in FAMILIES)
+IDENTITY = frozenset(("point_as_werewolf", "point_as_non_werewolf", "point_as_villager", "point_as_seer", "point_as_witch"))
+ABILITY = frozenset(("check_as_non_werewolf", "check_as_werewolf", "save", "poison"))
+RELATION = frozenset(("support", "oppose"))
+
+TEAMMATE_TYPE = "observer_dtrs_report_state_teammate"
+TEAMMATE_DIGEST = "bcd28a0c94009dc61fc87b5f44cb2638d1ddc47cfb8d849e8122728d50dfbd09"
+RISK_TYPE = "observer_dtrs_report_state_six_risk"
+RISK_DIGEST = "7d5162c1521784d30e7e39eb7b9767349ecaac0e2811a6b6fd9d67bb4682a2e1"
+DUAL_THRESHOLDS = (0.15195205962823471, 0.8565281574746385)
+SINGLE_THRESHOLDS = (0.15199915094681235, 0.760076622826904)
+STATES = ((False, False), (False, True), (True, False), (True, True))
+
+
+def frozen_inputs(teammate_path, risk_path, *, e1_digest):
+    """只接受题设指定的封存概率、六向规则和 E1 来源。"""
+    def open_pinned(path, kind, digest):
+        archive = open_artifact_envelope(path, expected_artifact_type=kind, expected_schema_version=kind)
+        if archive.manifest_digest != digest:
+            raise ValueError(f"矩阵 Planner 冻结产物身份不符：{kind}")
+        return archive
+
+    teammate = open_pinned(teammate_path, TEAMMATE_TYPE, TEAMMATE_DIGEST)
+    risk = open_pinned(risk_path, RISK_TYPE, RISK_DIGEST)
+    if teammate.manifest["e1_manifest_digest"] != e1_digest or risk.manifest["teammate_manifest_digest"] != TEAMMATE_DIGEST:
+        raise ValueError("矩阵 Planner 冻结产物来源不符")
+    head = json.loads(read_artifact_file(teammate, "models.json"))["tom_conditioned"]
+    result = json.loads(read_artifact_file(risk, "results.json"))
+    for actual, expected in ((result["selection"]["thresholds"], DUAL_THRESHOLDS),
+                             (result["protocol"]["single_wolf"]["thresholds"], SINGLE_THRESHOLDS)):
+        if (actual["beta"], actual["alpha"]) != expected:
+            raise ValueError("矩阵 Planner 冻结阈值不符")
+    if head["lambda"] != .0001 or tuple(head["features"]) != probability.FEATURES[:10]:
+        raise ValueError("矩阵 Planner 冻结条件头不符")
+    return teammate, head
+
+
+def report_panel(features, base, head):
+    """四态细分保留 E1 自身及团队边际。单狼仅保留自身。"""
+    if features[0][0].wolf_count == 1:
+        return {seat: {**row, "joint": (row["q0"], 0., row["q2"], 0.)} for seat, row in base.items()}
+    x = np.asarray([row[:10] for _, row in features])
+    r = probability.binary_head_probability(x, head)
+    fields = ("q0", "q1", "q2", "ps", "pT")
+    joint, pm = probability.split_teammate_probability(np.asarray([tuple(base[ctx.observer_id][f] for f in fields)
+                                                                  for ctx, _ in features]), r)
+    return {ctx.observer_id: {**base[ctx.observer_id], "joint": tuple(map(float, row)), "pm": float(mate)}
+            for (ctx, _), row, mate in zip(features, joint, pm, strict=True)}
+
+
+def post_diagnostics(features, observers, head):
+    panel = report_panel(features, observers, head)
+    self_safe = fsum(row["joint"][0] + row["joint"][1] for row in panel.values()) / len(panel)
+    mate_safe = (fsum(1 - row["pm"] for row in panel.values()) / len(panel)
+                 if features[0][0].wolf_count == 2 else None)
+    return {"V_s": self_safe, "V_m": mate_safe, "V_count": None if mate_safe is None else (self_safe + mate_safe) / 2}
+
+
+def permissions(panel, *, double, arm):
+    """MAP 直接由四态 argmax 得到，不消费三支区域或许可。"""
+    if arm not in ARMS:
+        raise ValueError("未知矩阵实验臂")
+    beta, alpha = DUAL_THRESHOLDS if double else SINGLE_THRESHOLDS
+    objects = OBJECTS if double else OBJECTS[:1]
+    permitted = set()
+    for seat, row in panel.items():
+        if arm == "map-2wd":
+            if double:
+                state = max(range(len(STATES)), key=row["joint"].__getitem__)
+                self_hit, mate_hit = STATES[state]
+                positive = (self_hit, mate_hit, self_hit or mate_hit)
+            else:
+                positive = (row["ps"] > .5,)
+            directions = ("POS" if hit else "NEG" for hit in positive)
+        else:
+            margins = (row["ps"], row["pm"], row["pT"]) if double else (row["ps"],)
+            directions = ("NEG" if p <= beta else "POS" if p >= alpha else None for p in margins)
+        permitted.update((seat, obj, direction) for obj, direction in zip(objects, directions, strict=True)
+                         if direction is not None)
+    return frozenset(permitted)
+
+
+@dataclass(frozen=True)
+class MatrixTask:
+    object: str
+    family: str
+    public_basis: tuple
+    required_premise: tuple | None
+    main_action_indices: tuple[int, ...]
+
+    @property
+    def cell(self):
+        return f"{self.object}-{self.family}"
+
+
+@dataclass(frozen=True)
+class PublicIssue:
+    speaker: str
+    predicate: str
+    target: str
+    basis: tuple
+
+
+def _response(issue, prior_claims, *, direct, mate):
+    """同一个公开谓词提供直接回应或替代议题的原生语义。"""
+    predicate, target = issue.predicate, issue.target
+    if predicate in ABILITY:
+        result = [("point_as_non_werewolf", target)] if direct and predicate == "check_as_werewolf" else []
+        if (predicate, target) in prior_claims:
+            result.append((predicate, target))
+        return result
+    if not direct:
+        return [(predicate, target)]
+    if predicate == "point_as_werewolf":
+        return [("point_as_non_werewolf", target)]
+    if predicate == "oppose":
+        return [("support", target), ("oppose", issue.speaker)] + ([("oppose", target)] if mate else [])
+    return [(predicate, target)]
+
+
+def _public_issues(pre):
+    state = pre.public_temporal_state
+    annotations = {a.event_id: a.actions for a in pre.v1_annotations if a.status is V1AnnotationStatus.OK}
+    issues = {family: {} for family in FAMILIES}
+    prior_claims = {}
+    for event in pre.public_event_history.events:
+        if event.event_type != "public_speech":
+            continue
+        for position, act in enumerate(annotations.get(event.event_id, ())):
+            if act.subject == pre.current_speaker and act.action in ABILITY:
+                prior_claims[act.action, act.object] = (event.event_id, "action", position)
+            if event.temporal_state.day != state.day:
+                continue
+            if act.action in IDENTITY | ABILITY:
+                family = "I"
+            elif act.action in RELATION:
+                family = "R"
+            elif act.action == "vote_intent" and event.temporal_state == state:
+                family = "V"
+            else:
+                continue
+            issue = PublicIssue(act.subject, act.action, act.object, (event.event_id, "action", position))
+            issues[family].setdefault(event.event_id, []).append(issue)
+    return issues, prior_claims
+
+
+def build_tasks(pre, alive_wolves, observers, snapshot):
+    """先构造共同任务底表，再由调用方按认知许可激活。"""
+    actor = pre.current_speaker
+    double = len(alive_wolves) == 2
+    groups = {"Self": {actor}}
+    if double:
+        groups.update(Mate=set(alive_wolves) - {actor}, Team=set(alive_wolves))
+    alive = set(pre.alive_observer_ids)
+    observers = frozenset(observers)
+    order = derive_public_phase_speaker_order(pre)
+    events = pre.public_event_history.events
+    phase_start = max(i for i, e in enumerate(events) if e.event_type == "phase_change")
+    agenda = (events[phase_start].event_id, "agenda", None)
+    pk = pre.public_temporal_state.phase.value == "pk_discussion"
+    issues, prior_claims = _public_issues(pre)
+    ballot = None
+    if pk:
+        # 顺序推导已验证紧接的完整普通轮票型与空放逐结果。
+        ballot = events[phase_start - 2]
+        issues["V"][ballot.event_id] = [
+            PublicIssue(v.voter, "vote_intent", v.target, (ballot.event_id, "vote", v.voter))
+            for v in ballot.votes if v.target is not None
+        ]
+    vote_issues = tuple(chain.from_iterable(issues["V"].values()))
+    all_stances = project_discussion_vote_stances(snapshot)
+
+    def semantic(act):
+        return act.action, None if act.target is None else PLAYER_IDS[act.target - 1]
+
+    content = {semantic(snapshot[i]): i for i in project_discussion_content_indices(snapshot)}
+    stances = {semantic(act): i for i, act in enumerate(all_stances) if isinstance(act, DiscussionAct)}
+    stances["no_commitment", None] = 0
+    legal_votes = tuple(target for action, target in stances if action == "vote_intent")
+    discussed_votes = {issue.target for issue in vote_issues}
+    agenda_targets = set(order) if pk else discussed_votes
+    proposed = set(legal_votes) & agenda_targets
+    if not pk and not vote_issues:
+        proposed = set(legal_votes)
+    tasks = []
+
+    def add(obj, family, refs, actions, premise=None):
+        lookup = stances if family == "V" else content
+        indices = tuple(sorted({lookup[action] for action in actions if action in lookup}))
+        claims = (prior_claims[action] for action in actions if action in lookup and action in prior_claims)
+        if indices:
+            tasks.append(MatrixTask(obj, family, tuple(dict.fromkeys(chain(refs, claims))), premise, indices))
+
+    def alternative(issue):
+        return _response(issue, prior_claims, direct=False, mate=False)
+
+    for obj, protected in groups.items():
+        for family in ("I", "R"):
+            grouped = tuple(issues[family].values())
+            direct = tuple(group for group in grouped if protected <= {issue.target for issue in group})
+            for group in direct:
+                refs = tuple(issue.basis for issue in group)
+                main = [act for issue in group if issue.target in protected
+                        for act in _response(issue, prior_claims, direct=True, mate=obj == "Mate")]
+                main += [act for issue in group if issue.target in alive - protected for act in alternative(issue)]
+                add(obj, family, refs, main)
+                source = group[0].speaker
+                if source in observers:
+                    add(obj, family, refs, main, (source, obj, "POS"))
+
+            if obj == "Self" and family == "I" and order[0] == actor and not direct:
+                add(obj, family, (agenda,), [("point_as_non_werewolf", actor), ("point_as_villager", actor)])
+            if obj == "Team" and not direct:
+                continue
+            direct_speakers = {group[0].speaker for group in direct}
+            joint_refs = tuple(issue.basis for issue in direct[0] if issue.target in protected) if obj == "Team" else ()
+            for issue in chain.from_iterable(grouped):
+                if issue.speaker in observers and issue.target in alive - protected:
+                    refs = (issue.basis, *joint_refs)
+                    actions = alternative(issue)
+                    if issue.speaker not in direct_speakers:
+                        add(obj, family, refs, actions, (issue.speaker, obj, "POS"))
+                    add(obj, family, refs, actions, (issue.speaker, obj, "NEG"))
+
+        direct_votes = tuple(issue for issue in vote_issues if issue.target in protected)
+        under_pressure = protected <= (discussed_votes | (set(order) if pk else set()))
+        if under_pressure:
+            targets = proposed if obj == "Team" else proposed - protected
+            actions = [("vote_intent", target) for target in targets]
+            refs = (agenda, *(issue.basis for issue in vote_issues))
+            add(obj, "V", refs, actions)
+            for issue in direct_votes:
+                if issue.speaker in observers:
+                    add(obj, "V", (*refs, issue.basis), actions, (issue.speaker, obj, "POS"))
+        direct_speakers = {issue.speaker for issue in direct_votes}
+        for issue in vote_issues:
+            if issue.speaker in observers and issue.target not in protected:
+                actions = alternative(issue)
+                if issue.speaker not in direct_speakers:
+                    add(obj, "V", (agenda, issue.basis), actions, (issue.speaker, obj, "POS"))
+                add(obj, "V", (agenda, issue.basis), actions, (issue.speaker, obj, "NEG"))
+
+    shared = "Team" if double else "Self"
+    add(shared, "V", (agenda, *(issue.basis for issue in vote_issues)),
+        [("vote_intent", target) for target in proposed] + [("abstain_intent", None), ("no_commitment", None)])
+    return tuple(dict.fromkeys(tasks))
+
+
+def active_tasks(tasks, allowed):
+    return {cell: selected for cell in CELLS if (selected := {
+        index: task for index, task in enumerate(tasks)
+        if task.cell == cell and (task.required_premise is None or task.required_premise in allowed)})}
+
+
+def task_records(active):
+    return {cell: [{"task_index": index, **asdict(task)} for index, task in tasks.items()] for cell, tasks in active.items()}
+
+
+def public_basis_records(pre, active):
+    """让请求中的公开事件引用可解析为发言动作、票型或议程。"""
+    refs = dict.fromkeys(ref for tasks in active.values() for task in tasks.values() for ref in task.public_basis)
+    events = {event.event_id: event for event in pre.public_event_history.events}
+    annotations = {annotation.event_id: annotation for annotation in pre.v1_annotations}
+    evidence = []
+    for ref in refs:
+        event_id, kind, position = ref
+        event = events[event_id]
+        record = {"reference": ref, **event.temporal_state.to_record()}
+        if kind == "action":
+            record["action"] = annotations[event_id].actions[position].to_record()
+        elif kind == "vote":
+            record["vote"] = next(v.to_record() for v in event.votes if v.voter == position)
+        evidence.append(record)
+    return evidence
+
+
+def main_actions(active, snapshot):
+    """跨格比较使用统一的原生谓词和目标，票向索引不与内容索引混用。"""
+    stances = (DiscussionAct("no_commitment", None), *project_discussion_vote_stances(snapshot)[1:])
+    actions = {"I": snapshot, "R": snapshot, "V": stances}
+    return {cell: frozenset(actions[task.family][index] for task in tasks.values() for index in task.main_action_indices)
+            for cell, tasks in active.items()}

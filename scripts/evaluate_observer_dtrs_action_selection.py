@@ -337,15 +337,16 @@ def summarize(rows, *, compare=False):
     return result
 
 
-def _social_speech_models(args, publication):
+def _social_speech_models(args, publication, *, load_rule=True):
     model, source = replay.load_probability_model(args.probability_artifact, publication)
-    rule = report_state_decision.load_shared_rule(args.risk_artifact,
-                                                  probability_manifest_digest=source["probability_manifest_digest"])
+    rule = (report_state_decision.load_shared_rule(args.risk_artifact,
+                                                   probability_manifest_digest=source["probability_manifest_digest"])
+            if load_rule else None)
     torch.set_num_threads(1)
     predictor = speech_consequences.SpeechConsequencePredictor(args.capsule, expected_manifest_digest=args.capsule_digest,
                                                                expected_scope="PINNED_FINAL_INFERENCE_UNQUALIFIED", device="cpu")
     return {"model": model, "rule": rule, "predictor": predictor}, {
-        "probability_source": source, "risk_manifest_digest": rule.rule_manifest_digest, "final_tom": predictor.identity,
+        "probability_source": source, "risk_manifest_digest": None if rule is None else rule.rule_manifest_digest, "final_tom": predictor.identity,
     }
 
 
@@ -375,6 +376,7 @@ def _frozen_publication():
 
 
 def main(argv=None):
+    from werewolf.observer_dtrs import matrix_planner as matrix
     from werewolf.observer_dtrs.speech_runtime import (
         CONDITIONED_SPEECH_ARMS, CONDITIONED_SPEECH_METHOD, CognitionConditionedSpeechPolicy,
         ReportEventArm, ThreeWaySpeechPolicy,
@@ -388,21 +390,69 @@ def main(argv=None):
     conditioned = commands.add_parser("online-conditioned", help="运行原生计划和社会价值选择的固定认知条件")
     conditioned.add_argument("--arm", choices=CONDITIONED_SPEECH_ARMS, required=True)
     conditioned.add_argument("--seed-namespace", required=True, help="两臂使用同一名称派生相同的有序种子")
+    online_matrix = commands.add_parser("online-matrix", help="运行稀疏矩阵发言策略")
+    online_matrix.add_argument("--arm", choices=matrix.ARMS, required=True)
+    online_matrix.add_argument("--seed-namespace", required=True)
+    matrix_diagnostic = commands.add_parser("diagnose-matrix", help="无 LLM 的固定 PRE 任务空间诊断")
+    matrix_diagnostic.add_argument("--candidate-jsonl", type=Path, required=True)
+    matrix_diagnostic.add_argument("--probability-artifact", type=Path, default=probability_study.DESTINATION)
+    for command in (online_matrix, matrix_diagnostic):
+        command.add_argument("--teammate-artifact", type=Path, default=replay.frozen.DATA / "dtrs/report-state-teammate")
+        command.add_argument("--six-risk-artifact", type=Path, default=replay.frozen.DATA / "dtrs/report-state-six-risk")
     for command in (compare, diagnose):
         command.add_argument("--candidate-jsonl", type=Path, required=True)
         command.add_argument("--runtime-config", type=Path, required=True)
     online.add_argument("--delta", type=action_selection.parse_delta, required=True)
-    for command in (compare, online, conditioned):
+    for command in (compare, online, conditioned, online_matrix):
         command.add_argument("--capsule", type=Path, required=True)
         command.add_argument("--capsule-digest", required=True)
         command.add_argument("--probability-artifact", type=Path, default=probability_study.DESTINATION)
-        command.add_argument("--risk-artifact", type=Path, default=risk_study.DESTINATION)
+        if command is not online_matrix:
+            command.add_argument("--risk-artifact", type=Path, default=risk_study.DESTINATION)
     for command in (compare, online):
         command.add_argument("--cognitive-artifact", type=Path, default=cognitive_study.DESTINATION)
-    for command in (online, conditioned):
+    for command in (online, conditioned, online_matrix):
         command.add_argument("--campaign", type=Path, required=True, help="使用现有 Classic7 campaign JSON")
         command.add_argument("--storage-profile", type=Path, help="默认使用现有服务器科研数据目录")
     args = parser.parse_args(argv)
+
+    if args.mode in ("diagnose-matrix", "online-matrix"):
+        teammate, head = matrix.frozen_inputs(args.teammate_artifact, args.six_risk_artifact,
+                                               e1_digest=probability_study.E1_MANIFEST_DIGEST)
+        publication = _frozen_publication()
+        identity = {"teammate_manifest_digest": teammate.manifest_digest, "six_risk_manifest_digest": matrix.RISK_DIGEST,
+                    "dual_thresholds": matrix.DUAL_THRESHOLDS, "single_thresholds": matrix.SINGLE_THRESHOLDS}
+        if args.mode == "online-matrix":
+            from scripts import collect_games
+
+            components, sources = _social_speech_models(args, publication, load_rule=False)
+            if sources["probability_source"]["probability_manifest_digest"] != probability_study.E1_MANIFEST_DIGEST:
+                raise ValueError("矩阵策略需要封存 E1")
+            sources.pop("risk_manifest_digest")
+            method = {"method": matrix.METHOD, "arm": args.arm, "seed_namespace": args.seed_namespace,
+                      **sources, **identity}
+            factory = partial(CognitionConditionedSpeechPolicy, arm=args.arm, matrix_head=head, **components)
+            return collect_games.run_campaign(args.campaign, storage_profile=args.storage_profile,
+                                              online_policy=(factory, method), seed_namespace=args.seed_namespace)
+
+        from scripts import observer_dtrs_matrix_diagnostic as diagnostic
+
+        destination = replay.frozen.DATA / "dtrs/speech-matrix-mechanism"
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError(f"已有矩阵机制诊断产物：{destination}")
+        plan, _, _, candidate_digest = replay.read_candidate_study(args.candidate_jsonl)
+        results, rows = diagnostic.evaluate(plan, publication, teammate, args.probability_artifact)
+        identity.update(plan["sources"], candidate_jsonl_sha256=candidate_digest,
+                        e1_manifest_digest=probability_study.E1_MANIFEST_DIGEST,
+                        source_sha256={str(path.relative_to(ROOT)): sha256_bytes(path.read_bytes())
+                                       for path in (Path(matrix.__file__).resolve(), Path(diagnostic.__file__).resolve())})
+        kind = "observer_dtrs_speech_matrix_mechanism"
+        archive = publish_artifact(destination, manifest_fields={
+            "artifact_type": kind, "schema_version": kind, "artifact_identity": destination.name, **identity,
+        }, files={"results.json": canonical_json_bytes({**identity, **results}),
+                  "records.jsonl": canonical_jsonl_bytes(rows)})
+        print(json.dumps({"path": str(destination), "manifest_digest": archive.manifest_digest, **results}), flush=True)
+        return
 
     if args.mode == "online":
         from scripts import collect_games

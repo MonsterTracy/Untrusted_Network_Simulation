@@ -1020,6 +1020,7 @@ def build_day_cognition_prompt(
     pre_speech_belief,
     tom_context=None,
     conditioned_cognition=None,
+    matrix_tasks=None,
 ):
     """Select public discussion intent from one frozen PRE belief."""
 
@@ -1083,6 +1084,27 @@ selected, the program represents the empty discussion intent canonically.
 These indices describe only what the current speaker intends to communicate
 publicly. They are public claim/positioning primitives, not truth labels.
 Strategic deception and bluff remain allowed within this frozen candidate space."""
+    if matrix_tasks is not None:
+        return f"""{context}
+
+{pre_speech_belief_block}
+
+MATRIX TASK OPTIONS
+每个激活格选择一个任务索引，整批只返回一次。public_basis 的引用可以在 public_evidence 中查到公开动作、选票或议程。
+Self、Mate、Team 是私有规划范围，Team 不是公开动作目标。
+required_premise 的 POS/NEG 是获许可的预测方向，不表示观察者公开说过或私下实际报告过该命题。
+I/R 的首个内容动作必须属于所选任务的索引。V 的票向必须属于所选任务的索引，
+V 选择 0 时必须同时选择空内容。辅助动作沿用原生解码。
+每格恰好提供一份计划，可选择同类表达。preferred_index 按以下格子顺序从 0 开始，
+表示你在后果评分前实际最希望采用的计划。
+{json.dumps(matrix_tasks, ensure_ascii=False, separators=(",", ":"))}
+
+DISCUSSION ACTION SEMANTICS
+{_render_discussion_action_glossary()}
+{intent_instructions}
+只返回 plans 和 preferred_index。plans 按格名存放 task_index、
+public_content_selection 和 public_vote_stance_index。不要输出公开正文或私人分析。"""
+
     if conditioned_cognition is not None:
         return f"""{context}
 

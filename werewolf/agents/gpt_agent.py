@@ -14,6 +14,7 @@ from werewolf.agents.llm_agent import (
     night_action_response_format,
     parse_belief_response,
     parse_conditioned_discussion_plans,
+    parse_matrix_discussion_plans,
     parse_day_cognition_response,
     parse_vote_response,
     validate_gameplay_public_speech,
@@ -557,12 +558,21 @@ class GPTAgent(LLMAgent):
         temperature,
         max_tokens,
         attempt,
+        matrix_tasks=None,
+        matrix_evidence=None,
+        candidate_snapshot=None,
     ):
         player_id = observation.get("current_act_idx")
         phase = observation.get("phase")
-        candidate_snapshot = freeze_discussion_candidates(observation)
+        if candidate_snapshot is None:
+            candidate_snapshot = freeze_discussion_candidates(observation)
         claim_catalog = build_public_claim_catalog(observation)
         claim_ids = tuple(claim.claim_id for claim in claim_catalog)
+        matrix_records = None
+        if matrix_tasks is not None:
+            from werewolf.observer_dtrs.matrix_planner import task_records
+
+            matrix_records = {"tasks": task_records(matrix_tasks), "public_evidence": matrix_evidence}
         prompt = build_day_cognition_prompt(
             observation,
             candidate_snapshot=candidate_snapshot,
@@ -570,6 +580,7 @@ class GPTAgent(LLMAgent):
             pre_speech_belief=pre_speech_belief,
             tom_context=tom_context,
             conditioned_cognition=conditioned_cognition,
+            matrix_tasks=matrix_records,
         )
         content, metadata = self._chat_with_metadata(
             [{"role": "user", "content": prompt}],
@@ -589,6 +600,7 @@ class GPTAgent(LLMAgent):
                 candidate_snapshot=candidate_snapshot,
                 claim_ids=claim_ids,
                 plan_batch=conditioned_cognition is not None,
+                matrix_tasks=matrix_tasks,
             ),
             extra_body={"chat_template_kwargs": {"enable_thinking": False}},
         )
@@ -597,6 +609,9 @@ class GPTAgent(LLMAgent):
                 f"Day cognition response was truncated "
                 f"(player={player_id}, phase={phase!r})"
             )
+        if matrix_tasks is not None:
+            decoded = parse_matrix_discussion_plans(content, candidate_snapshot=candidate_snapshot, matrix_tasks=matrix_tasks)
+            return decoded, candidate_snapshot, claim_catalog
         if conditioned_cognition is not None:
             plans = parse_conditioned_discussion_plans(content, candidate_snapshot=candidate_snapshot)
             return plans, candidate_snapshot, claim_catalog
@@ -618,6 +633,19 @@ class GPTAgent(LLMAgent):
         )
         return tuple(compile_discussion_intent(snapshot, public_content_action_indices=indices,
                                               public_vote_stance_index=stance) for indices, stance in plans), claims
+
+    def plan_matrix_speech(self, observation, *, pre_speech_belief, snapshot, tasks, evidence):
+        """由同一批 Cognition 选择各格计划和评分前首选。"""
+        temperature, max_tokens = self._request_limits()
+        with model_request_details(kind="day_cognition", attempt=1):
+            (decoded, preferred), _, claims = self._generate_day_cognition_once(
+                observation, pre_speech_belief=pre_speech_belief, temperature=temperature, max_tokens=max_tokens,
+                attempt=1, matrix_tasks=tasks, matrix_evidence=evidence, candidate_snapshot=snapshot,
+            )
+        plans = tuple((index, compile_discussion_intent(snapshot, public_content_action_indices=indices,
+                                                       public_vote_stance_index=stance))
+                      for index, indices, stance in decoded)
+        return plans, preferred, claims
 
     def realize_conditioned_speech(self, observation, *, discussion_acts, claim_catalog):
         """逐份实现原生计划，动作偏差交由实际解析记录。"""

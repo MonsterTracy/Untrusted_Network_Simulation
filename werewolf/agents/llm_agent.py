@@ -199,6 +199,7 @@ def day_cognition_response_format(
     candidate_snapshot,
     claim_ids,
     plan_batch=False,
+    matrix_tasks=None,
 ):
     if supports_json_schema is not True:
         raise BackendError(
@@ -229,6 +230,31 @@ def day_cognition_response_format(
         ),
         "public_vote_stance_index": {"type": "integer", "enum": list(range(len(vote_stances)))},
     }
+    if matrix_tasks is not None:
+        cells = {}
+        for cell, tasks in matrix_tasks.items():
+            main = sorted({index for task in tasks.values() for index in task.main_action_indices})
+            properties = {"task_index": {"type": "integer", "enum": list(tasks)}, **intent_properties}
+            if cell.endswith("-V"):
+                properties["public_vote_stance_index"] = {"type": "integer", "enum": main}
+            else:
+                content = _ranked_selection_schema(
+                    first_field="first_index", first_schema={"type": "integer", "enum": main},
+                    candidate_count=len(content_indices),
+                )
+                properties["public_content_selection"] = {"oneOf": content["oneOf"][1:]}
+            cells[cell] = {"type": "object", "additionalProperties": False,
+                           "required": list(properties), "properties": properties}
+
+        return {"type": "json_schema", "json_schema": {
+            "name": "matrix_discussion_plans", "strict": True,
+            "schema": {"type": "object", "additionalProperties": False, "required": ["plans", "preferred_index"],
+                       "properties": {
+                           "plans": {"type": "object", "additionalProperties": False,
+                                     "required": list(cells), "properties": cells},
+                           "preferred_index": {"type": "integer", "enum": list(range(len(cells)))},
+                       }},
+        }}
     if plan_batch:
         return {
             "type": "json_schema",
@@ -497,6 +523,38 @@ def parse_conditioned_discussion_plans(raw_response, *, candidate_snapshot):
             raise BeliefValidationError("条件发言计划投票立场索引无效")
         plans.append((indices, stance))
     return tuple(plans)
+
+
+def parse_matrix_discussion_plans(raw, *, candidate_snapshot, matrix_tasks):
+    """每个激活格解码一份计划，并校验所选任务的原生主动作索引。"""
+    try:
+        payload = json.loads(raw)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise BeliefValidationError("矩阵发言不是有效 JSON") from exc
+    if not isinstance(payload, dict) or set(payload) != {"plans", "preferred_index"}:
+        raise BeliefValidationError("矩阵发言必须提供 plans 和 preferred_index")
+    plans, preferred = payload["plans"], payload["preferred_index"]
+    if not isinstance(plans, dict) or set(plans) != set(matrix_tasks):
+        raise BeliefValidationError("矩阵发言必须恰好覆盖所有激活格")
+    if type(preferred) is not int or not 0 <= preferred < len(matrix_tasks):
+        raise BeliefValidationError("矩阵发言首选索引无效")
+    stances = project_discussion_vote_stances(candidate_snapshot)
+    decoded = []
+    for cell, tasks in matrix_tasks.items():
+        item = plans[cell]
+        if not isinstance(item, dict) or set(item) != {
+                "task_index", "public_content_selection", "public_vote_stance_index"}:
+            raise BeliefValidationError(f"矩阵计划字段无效：{cell}")
+        task_index, stance = item["task_index"], item["public_vote_stance_index"]
+        if type(task_index) is not int or task_index not in tasks or type(stance) is not int or not 0 <= stance < len(stances):
+            raise BeliefValidationError(f"矩阵任务或投票立场索引无效：{cell}")
+        indices = decode_public_content_selection(item["public_content_selection"], candidate_snapshot=candidate_snapshot)
+        task = tasks[task_index]
+        main = stance if task.family == "V" else (indices[0] if indices else None)
+        if main not in task.main_action_indices or (task.family == "V" and stance == 0 and indices):
+            raise BeliefValidationError(f"矩阵主动作不符合已选任务：{cell}")
+        decoded.append((task_index, indices, stance))
+    return tuple(decoded), preferred
 
 
 def validate_role_report(

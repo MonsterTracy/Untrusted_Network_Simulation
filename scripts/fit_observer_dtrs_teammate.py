@@ -22,7 +22,7 @@ from werewolf.artifact_io import (
     sha256_bytes,
 )
 from werewolf.observer_dtrs import report_state_decision as decision, report_state_probability as probability
-from werewolf.observer_dtrs.baselines import sigmoid
+from werewolf.observer_dtrs.report_state_probability import split_teammate_probability as four_probabilities
 from werewolf.observer_dtrs.context import ObserverContext
 from werewolf.observer_dtrs.labels import label_from_observation
 from werewolf.tom.protocol import BOOTSTRAP_VERSION, bootstrap_indices
@@ -146,8 +146,7 @@ def predict_r(method, params, features):
     """条件头只接收与 E1 同序的合法特征，不接收报告标签。"""
     if method == CONSTANT:
         return np.full(len(features), params["rate"])
-    logits = probability._linear(features[:, COLUMNS[method]], params)
-    return sigmoid(logits[:, 0])
+    return probability.binary_head_probability(features[:, COLUMNS[method]], params)
 
 
 def log_loss(true_probability):
@@ -181,24 +180,6 @@ def fit_all(partitions, folds):
     selection = select_regularization(partitions, folds)
     data = conditional_data([row for fold in folds for row in partitions[fold]])
     return ({method: fit_condition(method, data, selection["best_lambda"].get(method)) for method in METHODS}, selection)
-
-
-def four_probabilities(base, r):
-    """仅细分自身命中质量，保留原 E1 的边际定义。"""
-    base = np.asarray(base, dtype=float)
-    r = np.asarray(r, dtype=float)
-    old0, old1, old2, ps, pT = base.T
-    joint = np.column_stack((old0, old1, old2 * (1 - r), old2 * r))
-    pm = old1 + joint[:, 3]
-    if (not np.isfinite(r).all() or np.any((r < 0) | (r > 1))
-            or not np.isfinite(joint).all() or (joint < 0).any()
-            or not np.allclose(joint.sum(axis=1), 1, rtol=0, atol=1e-12)
-            or not np.allclose(joint[:, 2:].sum(axis=1), ps, rtol=0, atol=1e-12)
-            or not np.allclose(joint[:, 1:].sum(axis=1), pT, rtol=0, atol=1e-12)
-            or not np.array_equal(old2, ps) or not np.array_equal(old1 + old2, pT)
-            or np.any(ps > pT) or np.any(pm < old1) or np.any(pm > pT)):
-        raise ValueError("四态概率不归一、改变 E1 边际或违反事件包含关系")
-    return joint, pm
 
 
 def regions(ps, pm, pT, thresholds):

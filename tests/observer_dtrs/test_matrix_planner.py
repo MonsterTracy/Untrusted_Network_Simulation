@@ -1,0 +1,369 @@
+"""结构化议题、主动作掩码及两臂完整 Mock 游戏。"""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from scripts import observer_dtrs_matrix_diagnostic as diagnostic
+from tests.observer_dtrs.test_online_speech import (
+    AuditedBackend, ConditionedBackend, GPTAgent, ROLES, WerewolfTextEnvV0, _RecordedRuntime,
+    _conditioned_policy, _plan, _runtime, _track_native_actions, classic7_full_game_replay_executor,
+    model, new_config, pending_runtime, predictor, publish_canonical_game_bundle, snapshot,
+)
+from tests.tom.test_counterfactual_consumer import P, PublicWitness
+from werewolf.agents.llm_agent import BeliefValidationError, parse_matrix_discussion_plans
+from werewolf.agents.prompt_template_v0 import (
+    DiscussionAct, discussion_actions_for_speaker,
+)
+from werewolf.canonical_collection.public_history import freeze_public_event_history
+from werewolf.canonical_collection.speech import (
+    V1AnnotationStatus, V1PerceptionAttempt, V1SpeechAction, V1_SPEECH_PARSER_VERSION, V1_SPEECH_PROMPT_VERSION,
+    construct_v1_speech_annotation,
+)
+from werewolf.observer_dtrs import matrix_planner as matrix
+from werewolf.observer_dtrs.speech_runtime import (
+    CognitionConditionedSpeechPolicy, SpeechDecisionUnavailable, _conditioned_selection,
+)
+from werewolf.strategy.counterfactual_tom import derive_public_phase_speaker_order
+
+
+HEAD = {"intercept": [0.], "coefficients": [[0.]] * 10,
+        "standardization": {"mean": [0.] * 10, "std": [1.] * 10}}
+TEAM = P[2], P[4]
+
+
+def speech(witness, speaker, *actions):
+    witness.event("turn_start", speaker=speaker)
+    witness.event("public_speech", speaker=speaker, raw_text="合成公开议题。")
+    normalized = tuple(V1SpeechAction(speaker, action, target) for action, target in actions)
+    raw = "\n".join(f"{speaker} | {action} | {target or 'NONE'}" for action, target in actions)
+    attempt = V1PerceptionAttempt(1, f"mock-{len(witness.events)}", "mock", "mock",
+                                  V1_SPEECH_PROMPT_VERSION, V1_SPEECH_PARSER_VERSION,
+                                  V1AnnotationStatus.OK, raw, None, None)
+    witness.annotations.append(construct_v1_speech_annotation(
+        freeze_public_event_history(witness.events), status=V1AnnotationStatus.OK, actions=normalized, attempts=(attempt,)))
+
+
+def discussion(prior=(), *, speaker=P[2], alive=P):
+    witness = PublicWitness(alive=alive)
+    witness.events = witness.events[:3]
+    witness.annotations = []
+    for seat, actions in prior:
+        speech(witness, seat, *actions)
+    witness.event("turn_start", speaker=speaker)
+    return witness.pre()
+
+
+def panel_for(pre, team=TEAM, joint=(.3, .25, .25, .2), overrides=None):
+    overrides = overrides or {}
+    result = {}
+    for seat in pre.alive_observer_ids:
+        if seat not in team:
+            a, b, c, d = overrides.get(seat, joint)
+            result[seat] = {"ps": c+d, "pm": b+d, "pT": b+c+d, "joint": (a, b, c, d)}
+    return result
+
+
+def tasks_for(pre, team=TEAM):
+    actor = P.index(pre.current_speaker) + 1
+    order = derive_public_phase_speaker_order(pre)
+    native = discussion_actions_for_speaker(actor, [i for i, seat in enumerate(P, 1) if seat in order and i != actor])
+    live = tuple(seat for seat in team if seat in pre.alive_observer_ids)
+    observers = tuple(seat for seat in pre.alive_observer_ids if seat not in team)
+    return matrix.build_tasks(pre, live, observers, native), native
+
+
+@pytest.mark.parametrize("cooccurs", [False, True], ids=["case-a-mask", "case-b-basis"])
+def test_prior_cases_public_task_invariance_and_masks(cooccurs):
+    mate = (("point_as_werewolf", P[4]),)
+    other = ("point_as_werewolf", P[5])
+    pre = discussion(((P[3], mate + ((other,) if cooccurs else ())),
+                      (P[4], (("no_commitment", None),)), (P[5], (("no_commitment", None),)),
+                      (P[6], (("no_commitment", None),)), (P[0], (("no_commitment", None),)),
+                      (P[1], (("point_as_werewolf", P[2]), other))))
+    row = diagnostic.compare(pre, TEAM, panel_for(pre, joint=(.9, .03, .04, .03), overrides={P[1]: (.09, .46, .45, 0.)}))
+    assert row["status"] == "ok"
+    assert row["difference"]["map_only_task_indices"]
+    assert row["difference"]["map_only_activated"] == []
+    assert row["difference"]["within_cell"] == ([] if cooccurs else ["Mate-I"])
+    assert row["difference"]["map_only_global_main_actions"] == []
+    assert row["difference"]["task_basis_only"] is cooccurs
+    assert row["arms"]["map-2wd"]["main_actions"]["Mate-I"] == [["point_as_non_werewolf", 5], ["point_as_werewolf", 6]]
+    assert ["point_as_werewolf", 6] in row["arms"]["3wd"]["main_actions"]["Self-I"]
+
+
+def test_unresolved_keeps_public_opening_and_removes_prediction_only_cell():
+    pre = discussion(((P[1], (("point_as_werewolf", P[5]),)),))
+    row = diagnostic.compare(pre, TEAM, panel_for(pre))
+    assert row["all_bnd"] and row["public_supported_when_all_bnd"]
+    assert row["arms"]["3wd"]["activated"] == ["Team-V"]
+    assert set(row["difference"]["map_only_activated"]) == {"Self-I", "Mate-I"}
+    table, native = tasks_for(pre)
+    for cell in ("Self-I", "Mate-I"):
+        alt = [task for task in table if task.cell == cell]
+        assert len(alt) == 2
+        assert alt[0].required_premise[-1] == "POS" and alt[1].required_premise[-1] == "NEG"
+        assert alt[0].public_basis == alt[1].public_basis
+        assert tuple(native[i] for i in alt[0].main_action_indices) == (DiscussionAct("point_as_werewolf", 6),)
+        assert alt[0].main_action_indices == alt[1].main_action_indices
+    opening = discussion()
+    result = diagnostic.compare(opening, TEAM, panel_for(opening))
+    assert result["arms"]["3wd"]["activated"] == ["Self-I", "Team-V"]
+    assert diagnostic.summarize([row, result])["all_bnd_with_public_support"] == 2
+    panel = panel_for(pre)
+    del panel[P[1]]
+    assert diagnostic.compare(pre, TEAM, panel)["missing_observers"] == [P[1]]
+
+
+def test_joint_issues_and_capability_claims():
+    pre = discussion(((P[6], (("check_as_werewolf", P[2]), ("oppose", P[2]), ("point_as_seer", P[4]))),
+                      (P[0], (("support", P[4]),)), (P[1], (("save", P[4]),))))
+    table, native = tasks_for(pre)
+    public = matrix.main_actions(matrix.active_tasks(table, {}), native)
+    assert "Team-I" in public and "Team-R" not in public
+    assert DiscussionAct("point_as_non_werewolf", 3) in public["Self-I"]
+    assert DiscussionAct("save", 5) not in public["Mate-I"]
+    assert DiscussionAct("check_as_werewolf", 3) not in public["Self-I"]
+    pre = discussion(((P[6], (("oppose", P[2]), ("support", P[4]))),
+                      (P[0], (("support", P[4]),)), (P[1], (("poison", P[4]),))))
+    table, _ = tasks_for(pre)
+    assert any(task.cell == "Team-R" and task.required_premise is None for task in table)
+
+    witness = PublicWitness()
+    witness.events = witness.events[:3]
+    witness.annotations = []
+    for seat in P:
+        speech(witness, seat, ("poison", P[4]) if seat == P[2] else ("no_commitment", None))
+    witness.event("phase_change", day=1, phase="vote")
+    witness.event("vote_result", votes=[{"voter": seat, "target": P[6] if seat != P[6] else None} for seat in P])
+    witness.event("exile_result", exiled_players=[P[6]])
+    witness.event("phase_change", day=1, phase="night")
+    witness.event("death_announcement", dead_players=[])
+    witness.event("phase_change", day=2, phase="discussion")
+    witness.alive = P[:-1]
+    speech(witness, P[1], ("poison", P[4]))
+    witness.event("turn_start", speaker=P[2])
+    table, native = tasks_for(witness.pre())
+    assert DiscussionAct("poison", 5) in matrix.main_actions(matrix.active_tasks(table, {}), native)["Mate-I"]
+    prior, current = (a.event_id for a in witness.annotations if any(act.action == "poison" for act in a.actions))
+    matching = [task for task in table if task.cell == "Mate-I" and task.required_premise is None]
+    assert any({prior, current} <= {ref[0] for ref in task.public_basis} for task in matching)
+    assert not any(ref[1] == "vote" for task in table for ref in task.public_basis)
+
+
+def test_stale_votes_keep_only_remaining_shared_stances():
+    pre = discussion(((P[1], (("vote_intent", P[-1]),)),), alive=P[:-1])
+    table, native = tasks_for(pre)
+    public = matrix.main_actions(matrix.active_tasks(table, {}), native)
+    assert public == {"Team-V": {DiscussionAct("abstain_intent", None), DiscussionAct("no_commitment", None)}}
+
+
+def test_pk_uses_prior_poll_and_current_intent_with_original_vote_order():
+    witness = PublicWitness("pk_discussion")
+    del witness.events[-3:]
+    witness.annotations.pop()
+    speech(witness, P[2], ("vote_intent", P[0]))
+    witness.event("turn_start", speaker=P[0])
+    pre = witness.pre()
+    team = P[:2]
+    table, native = tasks_for(pre, team)
+    public = matrix.main_actions(matrix.active_tasks(table, {}), native)
+    assert public["Self-V"] == {DiscussionAct("vote_intent", 2), DiscussionAct("vote_intent", 3)}
+    assert public["Mate-V"] == {DiscussionAct("vote_intent", 3)}
+    assert {"action", "vote"} <= {ref[1] for task in table if task.family == "V" for ref in task.public_basis}
+    witness.events.pop()  # 将 PK PRE 改为该阶段首位。
+    witness.events.pop()
+    witness.annotations.pop()
+    assert witness.events[-1]["speaker"] == P[2]
+    pre = witness.pre()
+    table, _ = tasks_for(pre, (P[2], P[5]))
+    assert any(task.cell == "Self-I" for task in table)
+
+
+def test_single_wolf_and_map_tie_and_independence():
+    pre = discussion(alive=tuple(p for p in P if p != P[4]))
+    table, _ = tasks_for(pre)
+    assert {task.cell for task in table} == {"Self-I", "Self-V"}
+    assert matrix.permissions({"i": {"ps": .5}}, double=False, arm="map-2wd") == {("i", "Self", "NEG")}
+    assert matrix.permissions({"i": {"joint": (.25, .25, .25, .25)}}, double=True, arm="map-2wd") == {
+        ("i", o, "NEG") for o in matrix.OBJECTS}
+    for a in range(11):
+        for b in range(11 - a):
+            for c in range(11 - a - b):
+                d = 10 - a - b - c
+                row = {"joint": (a, b, c, d), "ps": (c+d)/10, "pm": (b+d)/10, "pT": (b+c+d)/10}
+                assert matrix.permissions({"i": row}, double=True, arm="3wd") <= matrix.permissions(
+                    {"i": row}, double=True, arm="map-2wd")
+
+
+def _reply(tasks):
+    plans = {}
+    for cell, options in tasks.items():
+        task = next((task for task in options if task["family"] == "V" and 0 in task["main_action_indices"]), options[0])
+        main = 0 if 0 in task["main_action_indices"] and task["family"] == "V" else task["main_action_indices"][0]
+        plans[cell] = {"task_index": task["task_index"],
+                       "public_content_selection": ({"mode": "none"} if task["family"] == "V"
+                                                    else {"mode": "two", "first_index": main, "second_rank": 0}),
+                       "public_vote_stance_index": main if task["family"] == "V" else 0}
+    return {"plans": plans, "preferred_index": int(len(plans) > 2)}
+
+
+def test_semantic_index_masks_and_preferred_contract():
+    table, native = tasks_for(discussion())
+    tasks = matrix.active_tasks(table, {})
+    reply = _reply(matrix.task_records(tasks))
+    decoded, _ = parse_matrix_discussion_plans(json.dumps(reply), candidate_snapshot=native, matrix_tasks=tasks)
+    assert len(decoded[0][1]) == 2 and decoded[-1][1:] == ((), 0)
+    reply["plans"]["Team-V"]["public_content_selection"] = {"mode": "one", "first_index": 0}
+    with pytest.raises(BeliefValidationError, match="主动作"):
+        parse_matrix_discussion_plans(json.dumps(reply), candidate_snapshot=native, matrix_tasks=tasks)
+    assert _conditioned_selection([.3, .4, .31], 2, optimize=True)["selected_index"] == 1
+    no_opt = _conditioned_selection([.3, .4, .31], 2, optimize=False)
+    assert no_opt["selected_index"] == 2 and no_opt["top_gap"] == pytest.approx(.09)
+
+
+class MatrixBackend(ConditionedBackend):
+    def chat_with_metadata(self, *, messages, response_format=None, **kwargs):
+        if response_format is None:
+            return super().chat_with_metadata(messages=messages, response_format=None, **kwargs)
+        schema = response_format["json_schema"]
+        assert schema["name"] == "matrix_discussion_plans"
+        block = messages[-1]["content"].split("\n\nDISCUSSION ACTION SEMANTICS", 1)[0]
+        payload = json.loads(block.splitlines()[-1])
+        tasks = payload["tasks"]
+        refs = {tuple(row["reference"]) for row in payload["public_evidence"]}
+        assert all(tuple(ref) in refs for options in tasks.values() for task in options for ref in task["public_basis"])
+        plan_schema = schema["schema"]["properties"]["plans"]
+        assert list(tasks) == plan_schema["required"]
+        for cell, options in tasks.items():
+            properties = plan_schema["properties"][cell]["properties"]
+            expected = sorted({index for option in options for index in option["main_action_indices"]})
+            if cell.endswith("-V"):
+                assert properties["public_vote_stance_index"]["enum"] == expected
+            else:
+                variants = properties["public_content_selection"]["oneOf"]
+                assert all(item["properties"]["first_index"]["enum"] == expected for item in variants)
+        self.plans.append(tasks)
+        result = _reply(tasks)
+        if self.failure == "planner":
+            result["plans"] = {}
+        return json.dumps(result), {"finish_reason": "stop"}
+
+
+def build_matrix_policy(predictor, model, audit, agents, arm, failure=None):
+    _, _, rows = _conditioned_policy(predictor, model, audit, agents, arm="3wd")
+    backend = MatrixBackend(failure=failure)
+    wrapped = AuditedBackend(backend, audit)
+    actor = GPTAgent(backend=wrapped, model_name=audit.plan.model_identity)
+    def plan(*args, **kwargs):
+        return actor.plan_matrix_speech(*args, **kwargs)
+
+    def realize(*args, **kwargs):
+        return actor.realize_conditioned_speech(*args, **kwargs)
+
+    for player in agents[:2]:
+        player.plan_matrix_speech = plan
+        player.realize_conditioned_speech = realize
+    policy = CognitionConditionedSpeechPolicy(agents=agents, predictor=predictor, model=model, rule=None,
+                                              matrix_head=HEAD, arm=arm, record_evidence=rows.append)
+    return policy, wrapped, rows
+
+
+@pytest.mark.parametrize("arm", matrix.ARMS)
+def test_matrix_mock_complete_game(tmp_path, model, predictor, arm):
+    plan, claim, setup, agents, audit, recorder, _ = _runtime(plan=_plan(ordered_seed_pool=(1,)))
+    env = WerewolfTextEnvV0(random_seed=claim.seed, log_save_path=None, speech_perceiver=setup.speech_perceiver)
+    policy, wrapped, rows = build_matrix_policy(predictor, model, audit, agents, arm)
+    env.speech_perceiver.backend = wrapped
+    native_calls = _track_native_actions(agents)
+    replay = classic7_full_game_replay_executor(new_config())
+    product = _RecordedRuntime(env, agents, list(ROLES), recorder, audit, replay, online_pilot=policy).run()
+    bundle = publish_canonical_game_bundle(tmp_path / recorder.game_id, plan=plan, claim=claim,
+                                          evidence=product.evidence, replay_executor=replay)
+    assert bundle.manifest["canonical_eligibility"]
+    assert len(rows) == len(wrapped._backend.plans) == 7
+    assert [call.args[0].boundary_id for call in predictor.predict.call_args_list] == [row["boundary_id"] for row in rows]
+    assert native_calls.count("non_wolf_speech") == len(recorder.prefixes) - len(rows)
+    assert any(row["selection"]["changed_from_preferred"] for row in rows)
+    assert any(len(row["candidates"]) > 2 for row in rows)
+    public = {event["event_id"]: event for event in env.public_events}
+    assert {(row["phase"], public[row["post_speech"]["boundary_event_id"]]["event_type"]) for row in rows} == {
+        ("discussion", "turn_start"), ("discussion", "phase_change"),
+        ("pk_discussion", "turn_start"), ("pk_discussion", "phase_change")}
+    assert {len(row["cognition"][next(iter(row["cognition"]))]["joint"]) for row in rows} == {4}
+    for row in rows:
+        chosen = row["candidates"][row["selection"]["selected_index"]]
+        assert row["status"] == "committed" and row["method"] == matrix.METHOD and row["arm"] == arm
+        assert row["cognition_preferred_index"] == row["selection"]["preferred_index"]
+        assert chosen["v1_status"] == "no_action" and chosen["plan_matches_v1"] is False
+        assert public[row["commit"]["event_id"]]["raw_text"] == chosen["text"]
+        assert row["post_speech"]["reused_selected_prediction"]
+        assert chosen["social_prediction"]["V_T"] == max(c["social_prediction"]["V_T"] for c in row["candidates"])
+        assert (chosen["social_prediction"]["V_m"] is None) is ("pm" not in next(iter(row["cognition"].values())))
+
+
+@pytest.mark.parametrize("failure", ["planner", "parser"])
+def test_matrix_failure_leaves_pending(model, predictor, failure):
+    env, recorder, _ = pending_runtime(native=True)
+    agents = [SimpleNamespace() for _ in range(7)]
+    policy, wrapped, rows = build_matrix_policy(predictor, model, recorder.call_audit, agents, "3wd", failure)
+    env.speech_perceiver.backend = wrapped
+    before = snapshot(env, recorder)
+    error = BeliefValidationError if failure == "planner" else SpeechDecisionUnavailable
+    with pytest.raises(error):
+        policy.handle_pre(env=env, recorder=recorder, call_audit=recorder.call_audit,
+                          observation=env.get_observation(), handoff=recorder._pending.handoff)
+    assert snapshot(env, recorder) == before
+    assert len(wrapped._backend.plans) == 1 and rows[0]["status"] == "failed"
+    if failure == "parser":
+        assert rows[0]["selection"]["status"] == "incomplete_pool"
+
+
+def test_offline_cli_binds_predictive_panels_and_preserves_unavailable_pre(tmp_path, monkeypatch):
+    from scripts import evaluate_observer_dtrs_action_selection as cli
+    from werewolf.artifact_io import canonical_jsonl_bytes, publish_artifact
+    from werewolf.observer_dtrs import report_state_probability as probability
+
+    dual = discussion()
+    single = discussion(((P[1], (("no_commitment", None),)),), alive=tuple(p for p in P if p != P[4]))
+    inputs = {(pre.game_id, pre.boundary_id): (pre, TEAM, None) for pre in (dual, single)}
+    manifest = {"split_digest": "mock-split"}
+    entries = [dict(game_id=pre.game_id, boundary_id=pre.boundary_id, prefix_digest=pre.prefix_digest,
+                    step_index=pre.step_index, fold=1, attempt_id="attempt", alive_wolves=count)
+               for pre, count in ((dual, 2), (single, 1))]
+
+    def predictions(pre, entry, *, missing=None):
+        live = tuple(seat for seat in TEAM if seat in pre.alive_observer_ids)
+        for seat in pre.alive_observer_ids:
+            if seat in TEAM or seat == missing:
+                continue
+            base = {"q0": .4, "q1": .0 if len(live) == 1 else .25, "q2": .6 if len(live) == 1 else .35,
+                    "ps": .6 if len(live) == 1 else .35, "pT": .6}
+            values = (base if len(live) == 1 else {"e1": base, "methods": {"tom_conditioned": {
+                "pm": .4, "E00": .4, "E01": .25, "E10": .2, "E11": .15}}})
+            yield {**entry, **values, "acting_wolf": pre.current_speaker, "observer_id": seat, "alive_wolf_ids": live}
+
+    def seal(name, kind, records):
+        return publish_artifact(tmp_path / name, manifest_fields={
+            "artifact_type": kind, "schema_version": kind, "artifact_identity": name,
+        }, files={"oof_predictions.jsonl": canonical_jsonl_bytes(records)})
+
+    e1 = seal("probability", probability.ARTIFACT_TYPE, predictions(single, entries[1], missing=P[1]))
+    teammate = seal("teammate", matrix.TEAMMATE_TYPE, predictions(dual, entries[0]))
+    monkeypatch.setattr(cli.probability_study, "E1_MANIFEST_DIGEST", e1.manifest_digest)
+    monkeypatch.setattr(cli.replay.frozen, "DATA", tmp_path)
+    monkeypatch.setattr(cli, "_frozen_publication", lambda: manifest)
+    monkeypatch.setattr(matrix, "frozen_inputs", lambda *args, **kwargs: (teammate, HEAD))
+    monkeypatch.setattr(cli.replay, "read_candidate_study", lambda _: ({"sources": manifest, "selected": entries}, None, None, "cohort"))
+    monkeypatch.setattr(cli.replay, "load_candidate_inputs", lambda *_: inputs)
+
+    cli.main(["diagnose-matrix", "--candidate-jsonl", str(tmp_path / "cohort.jsonl"),
+              "--probability-artifact", str(tmp_path / "probability")])
+    dest = tmp_path / "dtrs/speech-matrix-mechanism"
+    results = json.loads((dest / "results.json").read_text())
+    rows = [json.loads(line) for line in (dest / "records.jsonl").read_text().splitlines()]
+    assert results["status_counts"] == {"ok": 1, "unavailable": 1}
+    assert results["e1_manifest_digest"] == e1.manifest_digest
+    assert len(rows[0]["observers"]) == 5 and rows[0]["all_bnd"]
+    assert rows[1]["missing_observers"] == [P[1]] and P[1] in rows[1]["observers"]

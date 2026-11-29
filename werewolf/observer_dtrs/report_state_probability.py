@@ -7,6 +7,7 @@ import numpy as np
 
 from werewolf.artifact_io import open_artifact_envelope, read_artifact_file
 from werewolf.canonical_collection.public_history import PLAYER_IDS
+from werewolf.observer_dtrs.baselines import sigmoid
 from werewolf.observer_dtrs.context import contexts_for_pre
 from werewolf.observer_dtrs.probabilities import ProbabilityMatrix
 
@@ -62,6 +63,28 @@ def standardize(x, parameters):
 
 def _linear(x, head):
     return standardize(x, head["standardization"]) @ np.asarray(head["coefficients"]) + head["intercept"]
+
+
+def binary_head_probability(features, head):
+    return sigmoid(_linear(features, head)[:, 0])
+
+
+def split_teammate_probability(base, r):
+    """仅细分自身命中质量，保留原 E1 的边际定义。"""
+    base = np.asarray(base, dtype=float)
+    r = np.asarray(r, dtype=float)
+    old0, old1, old2, ps, pT = base.T
+    joint = np.column_stack((old0, old1, old2 * (1 - r), old2 * r))
+    pm = old1 + joint[:, 3]
+    if (not np.isfinite(r).all() or np.any((r < 0) | (r > 1))
+            or not np.isfinite(joint).all() or (joint < 0).any()
+            or not np.allclose(joint.sum(axis=1), 1, rtol=0, atol=1e-12)
+            or not np.allclose(joint[:, 2:].sum(axis=1), ps, rtol=0, atol=1e-12)
+            or not np.allclose(joint[:, 1:].sum(axis=1), pT, rtol=0, atol=1e-12)
+            or not np.array_equal(old2, ps) or not np.array_equal(old1 + old2, pT)
+            or np.any(ps > pT) or np.any(pm < old1) or np.any(pm > pT)):
+        raise ValueError("四态概率不归一、改变 E1 边际或违反事件包含关系")
+    return joint, pm
 
 
 def masked_log_softmax(relative_logits, dual):
