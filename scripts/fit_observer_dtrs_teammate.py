@@ -215,10 +215,13 @@ def interval_regions(base, thresholds):
     return result
 
 
-def risk_report(pop, state4, labels):
+def event_hits(state4):
+    return state4 >= 2, state4 % 2 == 1, state4 != 0
+
+
+def risk_report(pop, state4, labels, *, thresholds=THRESHOLDS):
     events, unmet, unsupported = {}, [], []
-    truth = (state4 >= 2, state4 % 2 == 1, state4 != 0)
-    for event, values, hits in zip(EVENTS, labels.T, truth, strict=True):
+    for event, values, hits in zip(EVENTS, labels.T, event_hits(state4), strict=True):
         cells = {region: pop.support(values == region) for region in REGIONS}
         events[event] = {
             "coverage": development._ratio(sum(cells[d]["weight_units"] for d in (NEG, POS)), pop.total_units),
@@ -236,7 +239,8 @@ def risk_report(pop, state4, labels):
                 unmet.append(f"{event}/{direction}")
     ranked = np.where(labels == POS, 2, np.where(labels == BND, 1, 0))
     violations = (ranked[:, :2] > ranked[:, 2:]).any(axis=1)
-    union_violations = (labels[:, :2] == NEG).all(axis=1) & (labels[:, 2] == POS)
+    union_violations = ((thresholds.alpha_s > 2 * thresholds.beta_s)
+                        & (labels[:, :2] == NEG).all(axis=1) & (labels[:, 2] == POS))
     return {"events": events, "all_six_budgets_met": not (unmet or unsupported),
             "over_budget": unmet, "no_support": unsupported, "consistent": not bool((violations | union_violations).any()),
             "order_violations": pop.support(violations),
@@ -378,7 +382,7 @@ def evaluate_scope(forecasts, thresholds, replicates):
     weights = pop.game_weights[pop.row_games] / len(pop.games)
     reference = interval_regions(base, thresholds)
     report = {"population": four_state_support(rows), "methods": {}, "preserves_frozen_e1_ps_pt": True,
-              "conservative_interval": {"risk": risk_report(pop, state4, reference[valid]),
+              "conservative_interval": {"risk": risk_report(pop, state4, reference[valid], thresholds=thresholds),
                                         "matrix": matrix_report(rows, reference, reference)}}
     pm_losses, extended = {}, {}
     for method in METHODS:
@@ -387,7 +391,8 @@ def evaluate_scope(forecasts, thresholds, replicates):
         labels = regions(base[:, 3], pm, base[:, 4], thresholds)
         report["methods"][method] = {
             "probability": score_report(supervised, weights, state4, r[valid], pm[valid], joint[valid]),
-            "risk": risk_report(pop, state4, labels[valid]), "matrix": matrix_report(rows, labels, reference),
+            "risk": risk_report(pop, state4, labels[valid], thresholds=thresholds),
+            "matrix": matrix_report(rows, labels, reference),
             "four_state_probability_checks": "passed",
         }
         pm_losses[method] = (pm[valid] - (state4 % 2 == 1)) ** 2

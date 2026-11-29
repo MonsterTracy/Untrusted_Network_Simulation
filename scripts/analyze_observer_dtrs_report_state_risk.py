@@ -104,8 +104,17 @@ def _supervised(predictions, *, double_only=False):
 @dataclass(frozen=True, slots=True)
 class Cut:
     threshold: float
-    mass: tuple[int, int]
-    errors: tuple[int, int]
+    mass: tuple[int, ...]
+    errors: tuple[int, ...]
+
+
+def cumulative_cuts(blocks, direction, event_count):
+    """按决定域扩张顺序累计同分块的质量与错误。"""
+    totals = [0] * (2 * event_count)
+    for threshold in sorted(blocks, reverse=direction == POS):
+        for i, value in enumerate(blocks[threshold]):
+            totals[i] += value
+        yield Cut(threshold, tuple(totals[:event_count]), tuple(totals[event_count:]))
 
 
 def direction_cuts(rows):
@@ -121,15 +130,7 @@ def direction_cuts(rows):
             block[i] += weight
             block[2 + i] += weight * (hit if direction == NEG else not hit)
 
-    cuts = {NEG: [], POS: []}
-    for direction, scores in blocks.items():
-        mass_s = mass_T = errors_s = errors_T = 0
-        for threshold in sorted(scores, reverse=direction == POS):
-            ms, mt, es, et = scores[threshold]
-            mass_s, mass_T = mass_s + ms, mass_T + mt
-            errors_s, errors_T = errors_s + es, errors_T + et
-            cuts[direction].append(Cut(threshold, (mass_s, mass_T), (errors_s, errors_T)))
-    return cuts
+    return {direction: list(cumulative_cuts(scores, direction, 2)) for direction, scores in blocks.items()}
 
 
 def choose_direction(cuts, direction, budget, *, shared):
