@@ -323,16 +323,18 @@ def summarize(rows):
     return {**_summary(rows), "strata": {key: _summary(group) for key, group in groups.items()}, "case_boundaries": cases}
 
 
-PRIOR_COGNITION_DIGEST = "a8dddc0418a71d0d763a88cf872301329ccd27f942514b10a05c524ccbce4da9"
-COGNITION_CHECK_DIRECTORY = "speech-matrix-3wd-cognition-feasibility"
+PRIOR_COGNITION_DIGEST = "e400649137a3a8abceaad158785bc9359ba4d4a320ff0306a273dc903a85d4d7"
+COGNITION_CHECK_DIRECTORY = "speech-matrix-3wd-cognition-auxiliary-feasibility"
+COGNITION_SINGLE_DIRECTORY = "speech-matrix-3wd-cognition-mate-i"
+COGNITION_SINGLE_GAME = "001785"
 COGNITION_CHECK_TYPE = "observer_dtrs_speech_matrix_cognition_feasibility"
 COGNITION_CASES = (("000044", 1), ("002745", 2), ("000508", 3), ("001785", 6))
 QWEN_CONTEXT_LIMIT = 8192  # configs/deployment/qwen35-9b.yaml 的 max-model-len
 CANDIDATE_DIRECTORY = "speech-matrix-candidates-joint-options"
 
 
-def select_cognition_cases(path, cohort):
-    """只复测旧封存产物的四个 3WD PRE，沿用其父 PRE 和预算。"""
+def select_cognition_cases(path, cohort, *, single=False):
+    """复测封存的 3WD PRE，沿用其父 PRE 和预算。"""
     archive = open_artifact_envelope(path, expected_artifact_type=COGNITION_CHECK_TYPE,
                                      expected_schema_version=COGNITION_CHECK_TYPE)
     if archive.manifest_digest != PRIOR_COGNITION_DIGEST or archive.manifest.get("mechanism_manifest_digest") != MECHANISM_DIGEST:
@@ -341,6 +343,8 @@ def select_cognition_cases(path, cohort):
     by_pre = {candidates.pre_key(item[0]): item for item in cohort}
     selected = []
     for game, budget in COGNITION_CASES:
+        if single and game != COGNITION_SINGLE_GAME:
+            continue
         matches = [row for row in old if row["arm"] == "3wd" and f"-game-{game}-" in row["game_id"]]
         if len(matches) != 1:
             raise ValueError(f"原封存结果缺少唯一的 3WD 案例：{game}")
@@ -354,7 +358,7 @@ def select_cognition_cases(path, cohort):
 
 
 def evaluate_cognition_case(item, *, agent):
-    """仅验证一次矩阵 Cognition 请求及合法计划解码。"""
+    """验证矩阵 Cognition 与有限索引纠错，保留每次实际请求。"""
     entry, pre, team, _, panel, prepared, mechanism, _ = item
     alive, observers, snapshot, table = prepared
     public, _ = public_speech_context(pre, team, observers)
@@ -369,12 +373,14 @@ def evaluate_cognition_case(item, *, agent):
                                    step=pre.step_index, seat=observation["current_act_idx"], method="3wd:cognition"):
             plans, preferred, _ = matrix_plan_batch(agent, observation, None, snapshot, active,
                                                     matrix.public_basis_records(pre, active), fixed_public_context=public)
-    except (BackendError, BeliefValidationError) as error:
+    except (BackendError, BeliefValidationError, GameplayGenerationExhausted) as error:
         result.update(status="failed", error=candidates.error_detail(error))
     else:
         result.update(status="ok", preferred_index=preferred, legal_plans=len(plans))
-    input_tokens = requests[0]["input_tokens"] if requests else None
-    result["context_headroom"] = (QWEN_CONTEXT_LIMIT - MATRIX_COGNITION_MAX_TOKENS - input_tokens
-                                  if type(input_tokens) is int else None)
+    input_tokens = [request["input_tokens"] for request in requests]
+    result["context_headroom"] = (QWEN_CONTEXT_LIMIT - MATRIX_COGNITION_MAX_TOKENS - max(input_tokens)
+                                  if input_tokens and all(type(tokens) is int for tokens in input_tokens) else None)
+    result["first_pass_ok"] = result["status"] == "ok" and len(requests) == 1
+    result["correction_attempted"] = len(requests) == 2
     result["seconds"] = perf_counter() - start
     return result

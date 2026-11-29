@@ -9,6 +9,7 @@ from werewolf.agents.llm_agent import (
     GameplaySpeechQualityError,
     LLMAgent,
     MATRIX_COGNITION_MAX_TOKENS,
+    MatrixAuxiliaryValidationError,
     RoleReportValidationError,
     belief_response_format,
     day_cognition_response_format,
@@ -242,17 +243,18 @@ class GPTAgent(LLMAgent):
             max_tokens = 32000
         return temperature, max_tokens
 
-    def _retry_validated_generation(self, *, stage, generate):
+    def _retry_validated_generation(self, *, stage, generate, max_attempts=GAMEPLAY_GENERATION_MAX_ATTEMPTS,
+                                    retry_errors=_GAMEPLAY_GENERATION_ERRORS):
         last_error = None
-        for attempt in range(1, GAMEPLAY_GENERATION_MAX_ATTEMPTS + 1):
+        for attempt in range(1, max_attempts + 1):
             try:
                 with model_request_details(kind=stage, attempt=attempt):
                     return generate(attempt, last_error)
-            except _GAMEPLAY_GENERATION_ERRORS as exc:
+            except retry_errors as exc:
                 last_error = exc
         raise GameplayGenerationExhausted(
             stage=stage,
-            attempts=GAMEPLAY_GENERATION_MAX_ATTEMPTS,
+            attempts=max_attempts,
             last_error=last_error,
         ) from last_error
 
@@ -565,6 +567,7 @@ class GPTAgent(LLMAgent):
         candidate_snapshot=None,
         fixed_public_context=None,
         free_cognition=None,
+        matrix_correction=None,
     ):
         player_id = observation.get("current_act_idx")
         phase = observation.get("phase")
@@ -593,6 +596,8 @@ class GPTAgent(LLMAgent):
             fixed_public_context=fixed_public_context,
             free_cognition=free_cognition,
         )
+        if matrix_correction is not None:
+            prompt += f"\n更正无效字段：{matrix_correction}。按原 Schema 重新返回完整批次。"
         content, metadata = self._chat_with_metadata(
             [{"role": "user", "content": prompt}],
             player_log_context={
@@ -655,12 +660,14 @@ class GPTAgent(LLMAgent):
         """由同一批 Cognition 选择各格计划和评分前首选。"""
         temperature, max_tokens = self._request_limits()
         max_tokens = MATRIX_COGNITION_MAX_TOKENS if max_tokens is None else min(max_tokens, MATRIX_COGNITION_MAX_TOKENS)
-        with model_request_details(kind="day_cognition", attempt=1):
-            (decoded, preferred), _, claims = self._generate_day_cognition_once(
+        (decoded, preferred), _, claims = self._retry_validated_generation(
+            stage="day_cognition", max_attempts=2, retry_errors=(MatrixAuxiliaryValidationError,),
+            generate=lambda attempt, error: self._generate_day_cognition_once(
                 observation, pre_speech_belief=pre_speech_belief, temperature=temperature, max_tokens=max_tokens,
-                attempt=1, matrix_tasks=tasks, matrix_evidence=evidence, candidate_snapshot=snapshot,
-                fixed_public_context=fixed_public_context,
-            )
+                attempt=attempt, matrix_tasks=tasks, matrix_evidence=evidence, candidate_snapshot=snapshot,
+                fixed_public_context=fixed_public_context, matrix_correction=None if error is None else error.correction,
+            ),
+        )
         plans = tuple((index, compile_discussion_intent(snapshot, public_content_action_indices=indices,
                                                        public_vote_stance_index=stance))
                       for index, indices, stance in decoded)

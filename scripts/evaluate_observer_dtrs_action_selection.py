@@ -401,8 +401,9 @@ def main(argv=None):
     matrix_candidates = commands.add_parser("matrix-candidates", help="封存固定 PRE 的矩阵及等预算候选评价")
     matrix_candidates.add_argument("--candidate-jsonl", type=Path, required=True)
     matrix_candidates.add_argument("--check-cognition", action="store_true", help="只复测原封存的四个 Matrix-3WD Cognition PRE")
+    matrix_candidates.add_argument("--single-cognition-case", action="store_true", help="仅复测 001785 的 Mate-I 辅助动作")
     matrix_candidates.add_argument("--prior-cognition-artifact", type=Path,
-                                   default=replay.frozen.DATA / "dtrs/speech-matrix-cognition-feasibility")
+                                   default=replay.frozen.DATA / "dtrs/speech-matrix-3wd-cognition-feasibility")
     matrix_candidates.add_argument("--capsule", type=Path)
     matrix_candidates.add_argument("--capsule-digest")
     matrix_candidates.add_argument("--probability-artifact", type=Path, default=probability_study.DESTINATION)
@@ -431,7 +432,11 @@ def main(argv=None):
     if args.mode == "matrix-candidates":
         from scripts import observer_dtrs_matrix_candidates as fixed
 
-        directory = fixed.COGNITION_CHECK_DIRECTORY if args.check_cognition else fixed.CANDIDATE_DIRECTORY
+        if args.single_cognition_case and not args.check_cognition:
+            parser.error("--single-cognition-case 需要 --check-cognition")
+        directory = fixed.CANDIDATE_DIRECTORY
+        if args.check_cognition:
+            directory = fixed.COGNITION_SINGLE_DIRECTORY if args.single_cognition_case else fixed.COGNITION_CHECK_DIRECTORY
         destination = replay.frozen.DATA / "dtrs" / directory
         if destination.exists() or destination.is_symlink():
             raise FileExistsError(f"已有固定 PRE 矩阵候选产物：{destination}")
@@ -444,7 +449,7 @@ def main(argv=None):
         cohort = fixed.load_cohort(args.mechanism_artifact, plan, candidate_digest, publication, teammate,
                                    args.probability_artifact, probability_study.E1_MANIFEST_DIGEST)
         if args.check_cognition:
-            cases = fixed.select_cognition_cases(args.prior_cognition_artifact, cohort)
+            cases = fixed.select_cognition_cases(args.prior_cognition_artifact, cohort, single=args.single_cognition_case)
             print(json.dumps({"scope": "cognition_check_plan", "cases": [
                 {"game_id": item[0]["game_id"], "boundary_id": item[0]["boundary_id"],
                  "arm": "3wd", "budget": size, "prior_status": status} for item, size, status in cases
@@ -452,6 +457,8 @@ def main(argv=None):
             agent, settings = generation.load_agent(args.runtime_config)
             rows = [{**fixed.evaluate_cognition_case(item, agent=agent), "prior_status": status}
                     for item, _, status in cases]
+            first_pass_successes = sum(row["first_pass_ok"] for row in rows)
+            successes = sum(row["status"] == "ok" for row in rows)
             summary = {"scope": "cognition_interface_feasibility", "arm": "3wd", "cases": len(rows),
                        "mechanism_manifest_digest": fixed.MECHANISM_DIGEST,
                        "prior_cognition_manifest_digest": fixed.PRIOR_COGNITION_DIGEST,
@@ -459,7 +466,11 @@ def main(argv=None):
                        "budgets": [size for _, size, _ in cases],
                        "context_limit": fixed.QWEN_CONTEXT_LIMIT,
                        "max_output_tokens": fixed.MATRIX_COGNITION_MAX_TOKENS,
-                       "all_accepted_and_valid": all(row["status"] == "ok" for row in rows),
+                       "first_pass_success_rate": first_pass_successes / len(rows),
+                       "success_rate_with_correction": successes / len(rows),
+                       "correction_attempts": sum(row["correction_attempted"] for row in rows),
+                       "corrected_successes": successes - first_pass_successes,
+                       "all_accepted_and_valid": successes == len(rows),
                        "all_within_context": all(row["context_headroom"] is not None and row["context_headroom"] >= 0
                                                  for row in rows)}
             kind = fixed.COGNITION_CHECK_TYPE

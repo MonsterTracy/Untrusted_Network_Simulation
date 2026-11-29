@@ -66,6 +66,9 @@ def model_request_details(**details):
             record = scope.records[first_record]
             if record["status"] == "response_received":
                 record["validation_error_type"] = type(error).__name__
+                validation_details = getattr(error, "request_validation_details", None)
+                if validation_details is not None:
+                    record["validation_error_details"] = validation_details
         raise
     finally:
         _request_context.reset(token)

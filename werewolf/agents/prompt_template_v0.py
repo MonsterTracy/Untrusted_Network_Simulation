@@ -1117,7 +1117,8 @@ MATRIX TASK OPTIONS
 每格选一个 joint_index，即 joint_options_by_cell 中该格选项的零基位置。选项是 [任务索引, 主动作索引]。
 tasks 每行是 [任务索引, public_evidence 的零基行号列表, 前提或 null]。
 前提为 [观察者, Self/Mate/Team, POS/NEG]，分别预测命中发言狼、存活队友或至少一只存活狼，并非实际报告。
-I/R 的主内容已确定。content 可为空或填一个不同的辅助内容。vote 填票向索引，无票向填 0。
+I/R 的 aux_rank 填 0 表示无辅助。若需辅助，先从下表内容索引中跳过已选主动作，再填剩余列表从 1 开始的序号。
+I/R 的 vote 填独立票向索引，无票向填 0。
 V 的主票向已确定。非零票向用 content 填 0–2 个不同内容，按实际发言顺序排列，无 vote 字段。
 V 主票向为 0 时只填 joint_index，表示原生空计划。content 使用下表绝对索引，空辅助填 []。
 

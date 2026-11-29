@@ -56,6 +56,23 @@ class BeliefValidationError(ValueError):
     """A transient gameplay belief response violates its contract."""
 
 
+class MatrixAuxiliaryValidationError(BeliefValidationError):
+    """仅记录矩阵辅助字段的数值及合法范围。"""
+
+    def __init__(self, *, cell, joint, main, rank, legal_content, vote, vote_count, invalid):
+        self.request_validation_details = {
+            "cell": cell, "joint_index": joint, "main_action_index": main,
+            "aux_rank": rank if type(rank) is int else None,
+            "aux_content_index": legal_content[rank - 1] if type(rank) is int and 1 <= rank <= len(legal_content) else None,
+            "legal_aux_content_indices": legal_content,
+            "vote": vote if type(vote) is int else None, "legal_vote_range": [0, vote_count - 1],
+            "invalid_fields": invalid,
+        }
+        self.correction = "；".join(f"{cell}.{field} 必须是 {lo}–{hi} 的整数"
+                                  for field, (lo, hi) in invalid.items())
+        super().__init__(f"矩阵内容计划辅助动作无效：{cell} {self.request_validation_details}")
+
+
 class GameplayGenerationExhausted(RuntimeError):
     """All semantic generation attempts for one gameplay stage failed."""
 
@@ -206,10 +223,12 @@ MATRIX_COGNITION_MAX_TOKENS = 512
 def _matrix_plan_schema(options, *, vote_cell, content_indices, vote_count):
     def variant(joint_indices, *, empty=False):
         fields = {"joint_index": {"type": "integer", "enum": joint_indices}}
-        if not empty:
-            fields["content"] = {"type": "array", "minItems": 0, "maxItems": 2 if vote_cell else 1,
+        if vote_cell and not empty:
+            fields["content"] = {"type": "array", "minItems": 0, "maxItems": 2,
                                  "items": {"type": "integer", "enum": list(content_indices)}}
         if not vote_cell:
+            # 0 表示无辅助，其余依次对应跳过主动作后的所有原生内容索引。
+            fields["aux_rank"] = {"type": "integer", "enum": list(range(len(content_indices)))}
             fields["vote"] = {"type": "integer", "enum": list(range(vote_count))}
         return {"type": "object", "additionalProperties": False, "required": list(fields), "properties": fields}
 
@@ -580,7 +599,7 @@ def parse_matrix_discussion_plans(raw, *, candidate_snapshot, matrix_tasks):
         raise BeliefValidationError("矩阵发言必须恰好覆盖所有激活格")
     if type(preferred) is not int or not 0 <= preferred < len(matrix_tasks):
         raise BeliefValidationError("矩阵发言首选索引无效")
-    content = frozenset(project_discussion_content_indices(candidate_snapshot))
+    content = project_discussion_content_indices(candidate_snapshot)
     stance_count = len(project_discussion_vote_stances(candidate_snapshot))
     decoded = []
     for cell, options in matrix_joint_options(matrix_tasks).items():
@@ -597,21 +616,30 @@ def parse_matrix_discussion_plans(raw, *, candidate_snapshot, matrix_tasks):
                 raise BeliefValidationError(f"矩阵投票计划辅助动作无效：{cell}")
             decoded.append((task_index, (), 0))
             continue
-        fields = {"joint_index", "content"} if vote_cell else {"joint_index", "content", "vote"}
-        if set(item) != fields or not isinstance(item["content"], list):
-            raise BeliefValidationError(f"矩阵计划字段无效：{cell}")
-        auxiliary = tuple(item["content"])
-        if any(type(index) is not int or index not in content for index in auxiliary):
-            raise BeliefValidationError(f"矩阵辅助内容索引无效：{cell}")
         if vote_cell:
+            if set(item) != {"joint_index", "content"} or not isinstance(item["content"], list):
+                raise BeliefValidationError(f"矩阵计划字段无效：{cell}")
+            auxiliary = tuple(item["content"])
+            if any(type(index) is not int or index not in content for index in auxiliary):
+                raise BeliefValidationError(f"矩阵辅助内容索引无效：{cell}")
             if len(auxiliary) > 2 or len(set(auxiliary)) != len(auxiliary):
                 raise BeliefValidationError(f"矩阵投票计划辅助动作无效：{cell}")
             indices, stance = auxiliary, main
         else:
-            vote = item["vote"]
-            if len(auxiliary) > 1 or main in auxiliary or type(vote) is not int or not 0 <= vote < stance_count:
-                raise BeliefValidationError(f"矩阵内容计划辅助动作无效：{cell}")
-            indices, stance = (main, *auxiliary), vote
+            if set(item) != {"joint_index", "aux_rank", "vote"}:
+                raise BeliefValidationError(f"矩阵计划字段无效：{cell}")
+            rank, vote = item["aux_rank"], item["vote"]
+            legal_content = [index for index in content if index != main]
+            invalid = {}
+            if type(rank) is not int or not 0 <= rank <= len(legal_content):
+                invalid["aux_rank"] = [0, len(legal_content)]
+            if type(vote) is not int or not 0 <= vote < stance_count:
+                invalid["vote"] = [0, stance_count - 1]
+            if invalid:
+                raise MatrixAuxiliaryValidationError(cell=cell, joint=joint, main=main, rank=rank,
+                                                     legal_content=legal_content, vote=vote,
+                                                     vote_count=stance_count, invalid=invalid)
+            indices, stance = ((main, legal_content[rank - 1]) if rank else (main,)), vote
         decoded.append((task_index, indices, stance))
     return tuple(decoded), preferred
 

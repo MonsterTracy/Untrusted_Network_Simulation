@@ -197,10 +197,13 @@ def test_matrix_transport_constrains_auxiliary_fields_per_cell():
             if vote and main == 0:
                 assert set(fields) == {"joint_index"}
                 continue
-            assert set(fields) == ({"joint_index", "content"} if vote else {"joint_index", "content", "vote"})
-            assert fields["content"]["maxItems"] == (2 if vote else 1)
-            assert fields["content"]["items"]["enum"] == list(project_discussion_content_indices(snapshot))
-            if not vote:
+            if vote:
+                assert set(fields) == {"joint_index", "content"}
+                assert fields["content"]["maxItems"] == 2
+                assert fields["content"]["items"]["enum"] == list(project_discussion_content_indices(snapshot))
+            else:
+                assert set(fields) == {"joint_index", "aux_rank", "vote"}
+                assert fields["aux_rank"]["enum"] == list(range(len(project_discussion_content_indices(snapshot))))
                 assert fields["vote"]["enum"] == list(range(len(project_discussion_vote_stances(snapshot))))
 
 
@@ -239,7 +242,50 @@ def test_cognition_only_probe_requests_one_batch_and_no_actor():
     assert row["status"] == "ok" and row["requested_candidates"] == row["legal_plans"] > 2
     assert len(row["requests"]) == 1 and row["requests"][0]["status"] == "response_received"
     assert row["context_headroom"] == 8192 - 6145 - 512
+    assert row["first_pass_ok"] and not row["correction_attempted"]
     assert client.actor_attempts == client.parser_attempts == 0
+
+
+@pytest.mark.parametrize("failure", ["once", "twice", "joint"])
+def test_cognition_correction_is_bounded_and_only_for_auxiliary_indices(failure):
+    class InvalidIndex(Client):
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+
+        def request(self, **kwargs):
+            response = super().request(**kwargs)
+            self.calls.append(kwargs)
+            response.usage["prompt_tokens"] += len(self.calls)
+            if len(self.calls) == 1 or failure == "twice":
+                message = response.choices[0].message
+                value = json.loads(message.content)
+                cell = next(plan for plan in value["plans"].values() if "aux_rank" in plan)
+                cell["joint_index" if failure == "joint" else "aux_rank"] = 999
+                message.content = json.dumps(value)
+            return response
+
+    client = InvalidIndex()
+    backend = OpenAICompatibleBackend(client=client, default_model="mock", supports_json_schema=True)
+    row = study.evaluate_cognition_case(_item(), agent=GPTAgent(backend=backend, model_name="mock", temperature=.6))
+    assert row["status"] == ("ok" if failure == "once" else "failed")
+    assert not row["first_pass_ok"] and row["correction_attempted"] == (failure != "joint")
+    assert client.actor_attempts == client.parser_attempts == 0
+    if failure == "joint":
+        assert len(client.calls) == 1
+        return
+    assert [record["attempt"] for record in row["requests"]] == [1, 2]
+    first, second = client.calls
+    assert {key: value for key, value in first.items() if key != "messages"} == {
+        key: value for key, value in second.items() if key != "messages"}
+    initial_prompt = first["messages"][0]["content"]
+    correction = second["messages"][0]["content"].removeprefix(initial_prompt)
+    details = row["requests"][0]["validation_error_details"]
+    assert f"{details['cell']}.aux_rank" in correction and "999" not in correction
+    assert details["aux_rank"] == 999 and details["aux_content_index"] is None and details["vote"] == 0
+    assert details["invalid_fields"] == {"aux_rank": [0, len(details["legal_aux_content_indices"])]}
+    assert details["main_action_index"] not in details["legal_aux_content_indices"]
+    assert row["context_headroom"] == 8192 - 6147 - 512
 
 
 def test_probe_selects_only_four_pres_from_prior_frozen_3wd(tmp_path, monkeypatch):
@@ -261,5 +307,6 @@ def test_probe_selects_only_four_pres_from_prior_frozen_3wd(tmp_path, monkeypatc
         ("pre-000044", 1, "ok"), ("pre-002745", 2, "failed"),
         ("pre-000508", 3, "failed"), ("pre-001785", 6, "failed"),
     ]
+    assert study.select_cognition_cases(tmp_path / "baseline", cohort, single=True) == selected[-1:]
     with pytest.raises(ValueError, match="PRE 或预算与原实验不符"):
         study.select_cognition_cases(tmp_path / "baseline", cohort[1:])

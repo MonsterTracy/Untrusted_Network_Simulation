@@ -205,7 +205,7 @@ def _reply(joint_options):
         _, main = options[position]
         plans[cell] = {"joint_index": position}
         if not vote_cell:
-            plans[cell].update(content=[int(main == 0)], vote=0)
+            plans[cell].update(aux_rank=1, vote=0)
         elif main != 0:
             plans[cell]["content"] = []
     return {"plans": plans, "preferred_index": int(len(plans) > 2)}
@@ -221,10 +221,10 @@ def test_semantic_index_masks_and_preferred_contract():
     reordered, _ = parse_matrix_discussion_plans(json.dumps(reply), candidate_snapshot=native, matrix_tasks=tasks)
     assert reordered == decoded
     first = reply["plans"][next(iter(tasks))]
-    first["content"] = [decoded[0][1][0]]
+    first["aux_rank"] = -1
     with pytest.raises(BeliefValidationError, match="内容计划辅助动作"):
         parse_matrix_discussion_plans(json.dumps(reply), candidate_snapshot=native, matrix_tasks=tasks)
-    first["content"] = []
+    first["aux_rank"] = 0
     reply["plans"][next(reversed(tasks))]["content"] = [0]
     with pytest.raises(BeliefValidationError, match="投票计划辅助动作"):
         parse_matrix_discussion_plans(json.dumps(reply), candidate_snapshot=native, matrix_tasks=tasks)
@@ -376,7 +376,7 @@ def test_offline_cli_binds_predictive_panels_and_preserves_unavailable_pre(tmp_p
 
 @pytest.mark.parametrize("count", [1, 2, 3, 6, 7])
 def test_joint_options_preserve_all_original_task_actions_and_native_auxiliary(count):
-    from werewolf.agents.prompt_template_v0 import compile_discussion_intent
+    from werewolf.agents.prompt_template_v0 import compile_discussion_intent, project_discussion_content_indices
 
     native = discussion_actions_for_speaker(3, [1, 2, 4, 5, 6, 7])
     active = {}
@@ -404,7 +404,8 @@ def test_joint_options_preserve_all_original_task_actions_and_native_auxiliary(c
                 if main:
                     plan["content"] = list(auxiliary)
             else:
-                plan.update(content=list(auxiliary), vote=vote)
+                available = [index for index in project_discussion_content_indices(native) if index != main]
+                plan.update(aux_rank=available.index(auxiliary[0]) + 1 if auxiliary else 0, vote=vote)
             reply["preferred_index"] = count - 1
             decoded, preferred = parse_matrix_discussion_plans(
                 json.dumps(reply), candidate_snapshot=native, matrix_tasks=active)
@@ -417,6 +418,25 @@ def test_joint_options_preserve_all_original_task_actions_and_native_auxiliary(c
         reply["plans"][cell]["joint_index"] = len(choices)
         with pytest.raises(BeliefValidationError, match="联合索引"):
             parse_matrix_discussion_plans(json.dumps(reply), candidate_snapshot=native, matrix_tasks=active)
+
+
+def test_mate_identity_auxiliary_ranks_cover_every_non_primary_native_index():
+    from werewolf.agents.llm_agent import day_cognition_response_format
+
+    native = (DiscussionAct("point_as_werewolf", 1), DiscussionAct("vote_intent", 3),
+              DiscussionAct("point_as_villager", 2), DiscussionAct("support", 4))
+    active = {"Mate-I": {4: matrix.MatrixTask("Mate", "I", (), None, (0, 2))}}
+    schema = day_cognition_response_format(supports_json_schema=True, candidate_snapshot=native,
+                                           claim_ids=(), matrix_tasks=active)["json_schema"]["schema"]
+    fields = schema["properties"]["plans"]["properties"]["Mate-I"]["properties"]
+    for joint, main in enumerate((0, 2)):
+        for rank, auxiliary in zip(fields["aux_rank"]["enum"], [None, *[i for i in (0, 2, 3) if i != main]], strict=True):
+            for vote in fields["vote"]["enum"]:
+                reply = {"plans": {"Mate-I": {"joint_index": joint, "aux_rank": rank, "vote": vote}}, "preferred_index": 0}
+                decoded, preferred = parse_matrix_discussion_plans(
+                    json.dumps(reply), candidate_snapshot=native, matrix_tasks=active)
+                assert decoded == ((4, (main,) if auxiliary is None else (main, auxiliary), vote),)
+                assert preferred == 0
 
 
 def test_v1_preserves_authoritative_speaker_and_does_not_repair_subject():
