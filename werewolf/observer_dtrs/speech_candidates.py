@@ -46,10 +46,15 @@ class DeclaredSpeechCandidate(SpeechCandidate):
 
 
 @dataclass(frozen=True)
+class SpeechText:
+    text: str
+
+
+@dataclass(frozen=True)
 class SpeechCandidates:
     pre: AuthoritativePREPrefix
     topic: str
-    candidates: tuple[SpeechCandidate, ...]
+    candidates: tuple[SpeechCandidate | SpeechText, ...]
 
 
 def build_candidate_context(pre, known_wolf_ids, q):
@@ -62,11 +67,21 @@ def build_candidate_context(pre, known_wolf_ids, q):
     ):
         raise ValueError("候选生成要求与当前 PRE 匹配的冻结 ProbabilityMatrix")
 
-    order = derive_public_phase_speaker_order(pre)
-    remaining = order[order.index(pre.current_speaker) + 1:]
     observer_ids = tuple(context.observer_id for context in observers)
     wolf_ids = observers[0].alive_wolf_ids
     columns = tuple(q.seat_ids.index(wolf) for wolf in wolf_ids)
+    context, _ = public_speech_context(pre, known_wolf_ids, observer_ids)
+    context["wolf_suspicion_mass"] = {
+        "observer_ids": observer_ids, "wolf_ids": wolf_ids,
+        "values": [[q.values[q.seat_ids.index(observer)][col] for col in columns] for observer in observer_ids],
+    }
+    return context
+
+
+def public_speech_context(pre, known_wolf_ids, observer_ids):
+    """共用合法发言上下文，预测字段由研究调用方显式投影。"""
+    order = derive_public_phase_speaker_order(pre)
+    remaining = order[order.index(pre.current_speaker) + 1:]
     return {
         "speaker": pre.current_speaker,
         "day": pre.public_temporal_state.day,
@@ -76,13 +91,7 @@ def build_candidate_context(pre, known_wolf_ids, q):
         "public_events": pre.public_event_history.to_records(),
         "remaining_speakers": remaining,
         "replyable_observers": tuple(seat for seat in remaining if seat in observer_ids),
-        "wolf_suspicion_mass": {
-            "observer_ids": observer_ids,
-            "wolf_ids": wolf_ids,
-            "values": [[q.values[q.seat_ids.index(observer)][col] for col in columns]
-                       for observer in observer_ids],
-        },
-    }
+    }, order
 
 
 def basis_response_properties(observer_ids, event_ids):

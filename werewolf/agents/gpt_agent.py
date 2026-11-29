@@ -411,6 +411,16 @@ class GPTAgent(LLMAgent):
             raise GameplayActionValidationError("发言候选响应被截断")
         return parse_speech_candidates(content, pre=pre, context=context)
 
+    def request_speech_plans(self, prompt, *, properties):
+        """沿用研究候选的语言后端和解码设置，返回原始结构化响应。"""
+        temperature, max_tokens = self._request_limits()
+        return self._chat_with_metadata(
+            [{"role": "user", "content": prompt}],
+            temperature=temperature, max_tokens=max_tokens,
+            response_format=self._decision_response_format("speech_plans", **properties),
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+        )
+
     def verify_speech_candidate_bases(self, batch, *, known_wolf_ids):
         """一次核验整批候选的预测前提及公开引用。"""
         from werewolf.observer_dtrs.action_selection import (

@@ -25,6 +25,7 @@ from scripts import analyze_observer_dtrs_speech_candidates as candidate_study  
 from scripts import analyze_observer_dtrs_team_event as development  # noqa: E402
 from scripts import fit_observer_dtrs_report_event as frozen  # noqa: E402
 from scripts import fit_observer_dtrs_report_state as probability_study  # noqa: E402
+from scripts import observer_dtrs_speech_planning as planner_study  # noqa: E402
 from werewolf.agents import prompt_template_v0  # noqa: E402
 from werewolf.artifact_io import (  # noqa: E402
     canonical_json_bytes, canonical_jsonl_bytes, open_artifact_envelope, publish_artifact, read_artifact_file, sha256_bytes,
@@ -37,6 +38,7 @@ from werewolf.canonical_collection.speech import (  # noqa: E402
 )
 from werewolf.development_publication import open_role_sidecar  # noqa: E402
 from werewolf.observer_dtrs import report_state_probability as probability  # noqa: E402
+from werewolf.observer_dtrs import report_state_decision as report_decision  # noqa: E402
 from werewolf.observer_dtrs import speech_consequences as consequences  # noqa: E402
 from werewolf.observer_dtrs.speech_candidates import SPEECH_FUNCTIONS, parse_speech_candidates  # noqa: E402
 from werewolf.runtime_config import normalize_runtime_config  # noqa: E402
@@ -54,6 +56,7 @@ DESTINATIONS = {name: frozen.DATA / "dtrs" / directory for name, directory in (
     ("factual", "speech-consequence-replay"), ("candidates", "speech-consequence-candidates"),
     ("schedule-only", "speech-consequence-schedule-only"),
     ("action-space", "speech-consequence-action-space"),
+    ("planner", "speech-consequence-planner"),
 )}
 BOOTSTRAP_REPLICATES = probability_study.BOOTSTRAP_REPLICATES
 ACTION_SPACE_PRE_COUNT = 30
@@ -314,12 +317,6 @@ def _observed_action_references(game, pre, builder, score, evaluate, native_acti
     return references
 
 
-def _risk_diagnostics(observers):
-    mean_e1 = fsum(row["q1"] for row in observers.values()) / len(observers)
-    mean_e2 = fsum(row["q2"] for row in observers.values()) / len(observers)
-    return {"V_s": 1 - mean_e2, "mean_E1": mean_e1, "mean_E2": mean_e2}
-
-
 def _single_action_summary(candidates):
     scored = [(i, row["prediction"]) for i, row in enumerate(candidates) if row["prediction"] is not None]
     distribution = Counter(p["V_T"] for _, p in scored)
@@ -349,13 +346,13 @@ def evaluate_action_space_pre(pre, team, matrix, model, *, game, predictor):
     native_actions = set(native)
 
     contexts, current = consequences.current_exposure(pre, team, matrix, model)
-    baseline = {**_risk_diagnostics(current.observers), "V_T": 1 - current.mean_team_probability}
+    baseline = {**consequences.risk_diagnostics(current.observers), "V_T": 1 - current.mean_team_probability}
     forward_times, cache = [], {}
     forecast = partial(predictor.forecast, record_forward=forward_times.append)
 
     def score(plan):
         prediction = consequences.score_consequence_plan(plan, contexts, current, model, forecast, cache)
-        prediction.update(_risk_diagnostics(prediction["exposure"]["observers"]))
+        prediction.update(consequences.risk_diagnostics(prediction["exposure"]["observers"]))
         prediction.update(V_T=prediction["V_soc"], G_T=prediction["V_soc"] - baseline["V_T"],
                           G_s=prediction["V_s"] - baseline["V_s"])
         return {"status": "predicted", "prediction": prediction}
@@ -661,6 +658,24 @@ def verify_factual_population(rows, lineage):
     return archive.manifest_digest
 
 
+def load_planner_p1(path, plan, candidate_digest, lineage):
+    """只对同一 E5 名单、E1 和 Capsule 读取 P1 原生单动作排名。"""
+    archive = open_artifact_envelope(path, expected_artifact_type=ARTIFACT_TYPE,
+                                     expected_schema_version=ARTIFACT_TYPE)
+    manifest = archive.manifest
+    if (manifest["mode"] != "action-space" or manifest["candidate_jsonl_sha256"] != candidate_digest
+            or manifest["probability_source"] != lineage["probability_source"]
+            or manifest["final_tom"]["capsule_digest"] != lineage["final_tom"]["capsule_digest"]):
+        raise ValueError("P1 榜单与固定候选归档、E1 或 Capsule 不符")
+    rows = [json.loads(line) for line in read_artifact_file(archive, "records.jsonl").splitlines()]
+    if len(rows) != len(plan["selected"]) or any(
+        any(row.get(key) != value for key, value in entry.items()) or not row["native_v1"]["complete"]
+        or not row["native_v1"]["candidates"] for row, entry in zip(rows, plan["selected"], strict=True)
+    ):
+        raise ValueError("P1 榜单须按原固定名单提供完整的原生单动作记录")
+    return {candidate_study.pre_key(row): row for row in rows}, archive.manifest_digest
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="mode", required=True)
@@ -668,22 +683,27 @@ def main(argv=None):
     schedule = commands.add_parser("schedule-only", help="对已封存的 E3 人口比较调度及完整发言")
     candidates = commands.add_parser("candidates", help="读取已经生成的固定样本候选")
     action_space = commands.add_parser("action-space", help="在原 E5 固定 PRE 上诊断结构化行动空间")
-    for command in (factual, candidates, schedule, action_space):
+    planner = commands.add_parser("planner", help="在原 E5 固定 PRE 上比较认知条件发言规划")
+    for command in (factual, candidates, schedule, action_space, planner):
         command.add_argument("--capsule", type=Path, required=True)
         command.add_argument("--capsule-digest", required=True)
         command.add_argument("--probability-artifact", type=Path, default=probability_study.DESTINATION)
     candidates.add_argument("--candidate-jsonl", type=Path, required=True)
     candidates.add_argument("--runtime-config", type=Path, required=True)
     action_space.add_argument("--candidate-jsonl", type=Path, required=True)
+    planner.add_argument("--candidate-jsonl", type=Path, required=True)
+    planner.add_argument("--runtime-config", type=Path, required=True)
+    planner.add_argument("--p1-artifact", type=Path, default=DESTINATIONS["action-space"])
+    planner.add_argument("--risk-artifact", type=Path, default=frozen.DATA / "dtrs/report-state-risk")
     args = parser.parse_args(argv)
 
     started = perf_counter()
     destination = DESTINATIONS[args.mode]
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"已有发言后果评价产物：{destination}")
-    if args.mode in ("candidates", "action-space"):
+    if args.mode in ("candidates", "action-space", "planner"):
         plan, settings, generated, candidate_digest = read_candidate_study(args.candidate_jsonl)
-        if args.mode == "action-space" and len(generated) != ACTION_SPACE_PRE_COUNT:
+        if args.mode != "candidates" and len(generated) != ACTION_SPACE_PRE_COUNT:
             raise ValueError(f"行动空间诊断需要原 E5 的全部 {ACTION_SPACE_PRE_COUNT} 个固定 PRE")
     publication = open_artifact_envelope(frozen.DEVELOPMENT, expected_artifact_type=frozen.PUBLICATION_TYPE,
                                          expected_schema_version=frozen.PUBLICATION_VERSION)
@@ -696,6 +716,7 @@ def main(argv=None):
 
     lineage = {"probability_source": probability_source, "final_tom": predictor.identity}
     sources = [Path(__file__).resolve(), Path(consequences.__file__).resolve(), Path(probability.__file__).resolve()]
+    extra_files = {}
     if args.mode in ("factual", "schedule-only"):
         scheduled = args.mode == "schedule-only"
         rows, development_source = evaluate_factual(model, predictor, schedule_only=scheduled)
@@ -717,6 +738,28 @@ def main(argv=None):
                    "primary_metric": "V_T", **summarize_action_space(rows),
                    "elapsed_before_publish_seconds": perf_counter() - started}
         sources.extend(Path(module.__file__).resolve() for module in (prompt_template_v0, speech_planning, realization))
+    elif args.mode == "planner":
+        review = planner_study.sample_for_review(plan)
+        rule = report_decision.load_shared_rule(
+            args.risk_artifact, probability_manifest_digest=probability_source["probability_manifest_digest"])
+        if rule.thresholds != planner_study.THRESHOLDS or model["method"] != probability.MULTINOMIAL:
+            raise ValueError("P2 使用已指定的 E1 Masked Multinomial 和 E2 冻结共享阈值")
+        p1, p1_digest = load_planner_p1(args.p1_artifact, plan, candidate_digest, lineage)
+        inputs = load_candidate_inputs(plan, publication)
+        agent, settings = candidate_study.load_agent(args.runtime_config)
+        perceiver, parser_source = load_perceiver(args.runtime_config)
+        rows, blinded = planner_study.evaluate(plan, inputs, review, p1, model, rule,
+                                              bind_q=candidate_study.bind_q, agent=agent,
+                                              perceiver=perceiver, predictor=predictor)
+        lineage.update(candidate_jsonl_sha256=candidate_digest, p1_manifest_digest=p1_digest,
+                       risk_manifest_digest=rule.rule_manifest_digest)
+        results = {"scope": "fixed_e5_pre_planner_pilot", "source": plan["sources"], "primary_metric": "V_T",
+                   "thresholds": rule.thresholds.to_record(), "review_sample": review, "parser": parser_source,
+                   "generator": {key: settings[key] for key in ("profile", "backend", "model", "runtime_config_sha256",
+                                 "temperature", "max_tokens", "max_retries", "chat_template_kwargs", "source_sha256")},
+                   **planner_study.summarize(rows), "elapsed_before_publish_seconds": perf_counter() - started}
+        extra_files["blind_review.jsonl"] = canonical_jsonl_bytes(blinded)
+        sources.extend(Path(module.__file__).resolve() for module in (planner_study, prompt_template_v0, report_decision))
     else:
         inputs = load_candidate_inputs(plan, publication)
         perceiver, parser_source = load_perceiver(args.runtime_config)
@@ -728,9 +771,10 @@ def main(argv=None):
         "artifact_type": ARTIFACT_TYPE, "schema_version": ARTIFACT_TYPE, "artifact_identity": destination.name,
         "mode": args.mode, **lineage,
         "source_sha256": {str(path.relative_to(ROOT)): sha256_bytes(path.read_bytes()) for path in sources},
-    }, files={"results.json": canonical_json_bytes({**lineage, **results}), "records.jsonl": canonical_jsonl_bytes(rows)})
+    }, files={"results.json": canonical_json_bytes({**lineage, **results}), "records.jsonl": canonical_jsonl_bytes(rows),
+              **extra_files})
     output = {"path": str(destination), "manifest_digest": result.manifest_digest, "records": len(rows)}
-    if args.mode == "action-space":
+    if args.mode in ("action-space", "planner"):
         output["elapsed_seconds"] = perf_counter() - started
     print(json.dumps(output), flush=True)
 

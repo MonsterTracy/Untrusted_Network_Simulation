@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from math import fsum
 
 import torch
@@ -181,6 +182,12 @@ def social_values(current, updated):
             "V_Q": 1 - updated.mean_team_mass, "G_Q": current.mean_team_mass - updated.mean_team_mass}
 
 
+def risk_diagnostics(observers):
+    mean_e1 = fsum(row["q1"] for row in observers.values()) / len(observers)
+    mean_e2 = fsum(row["q2"] for row in observers.values()) / len(observers)
+    return {"V_s": 1 - mean_e2, "mean_E1": mean_e1, "mean_E2": mean_e2}
+
+
 def forecast_record(plan, forecast, updated, current):
     return {"plan_digest": plan.token_plan.plan_digest, "model_input_digest": plan.model_input_digest,
             "hypothetical_boundary_digest": plan.token_plan.prefix_digest,
@@ -201,11 +208,14 @@ def score_consequence_plan(plan, contexts, current, model, forecast, cache):
     return forecast_record(plan, prediction, updated, current)
 
 
-def score_candidates(batch, known_wolf_ids, matrix, model, *, perceiver, predictor, perception_context=None):
+def score_candidates(batch, known_wolf_ids, matrix, model, *, perceiver, predictor, perception_context=None,
+                     cache=None, record_forward=None):
     """解析既有候选，重复输入共享同一预测，候选身份分别保留。"""
     pre = batch.pre
     contexts, current = current_exposure(pre, known_wolf_ids, matrix, model)
-    cache, records = {}, []
+    cache = {} if cache is None else cache
+    forecast = predictor.forecast if record_forward is None else partial(predictor.forecast, record_forward=record_forward)
+    records = []
     for i, candidate in enumerate(batch.candidates):
         with perception_context(i, candidate.text) if perception_context is not None else nullcontext():
             audit = perceiver.parse_with_audit(speaker=PLAYER_IDS.index(pre.current_speaker) + 1,
@@ -224,7 +234,7 @@ def score_candidates(batch, known_wolf_ids, matrix, model, *, perceiver, predict
         except ConsequenceCapacityError:
             record["prediction_status"] = "capacity_exceeded"
             continue
-        prediction = score_consequence_plan(plan, contexts, current, model, predictor.forecast, cache)
+        prediction = score_consequence_plan(plan, contexts, current, model, forecast, cache)
         record.update(prediction_status="predicted", prediction=prediction)
 
     return {"game_id": pre.game_id, "boundary_id": pre.boundary_id, "prefix_digest": pre.prefix_digest,
