@@ -259,3 +259,77 @@ def test_artifact_runs_nested_and_frozen_evaluation_round_trip(monkeypatch, tmp_
     assert intervals["multinomial_minus_hierarchical"]["joint_brier_difference"] == pytest.approx(difference)
     with pytest.raises(FileExistsError):
         study.main()
+
+
+def test_observer_shared_uses_all_pre_observers_and_preserves_weights(partitions):
+    rows = partitions[1]
+    shared = study.observer_shared_rows(rows)
+    missing = [replace(row, state=None, report_status="missing") for row in rows]
+    assert [row.features for row in study.observer_shared_rows(missing)] == [row.features for row in shared]
+    assert [row.sample_id for row in shared] == [row.sample_id for row in rows]
+    for original, pooled in zip(rows, shared, strict=True):
+        panel = np.asarray([row.features for row in rows if row.sample_id[:2] == pooled.sample_id[:2]])
+        np.testing.assert_allclose(pooled.features, panel.mean(axis=0))
+        assert all(pooled.features[i] == original.features[i] for i in probability.CONTEXT_COLUMNS)
+    # 保留各观察者平方项的均值；原始狼嫌疑质量不同的行不会先平均后平方。
+    assert any(row.features[2] > row.features[0] ** 2 for row in shared if row.context.wolf_count == 2)
+    _, _, labels, weights = study.supervised(rows)
+    _, _, shared_labels, shared_weights = study.supervised(shared)
+    np.testing.assert_array_equal(labels, shared_labels)
+    np.testing.assert_array_equal(weights, shared_weights)
+
+
+def test_observer_shared_cli_reuses_e1_and_publishes_separate_comparison(monkeypatch, tmp_path, partitions):
+    e1_path = tmp_path / "e1"
+    shared_path = tmp_path / "observer-shared"
+    _, x, y, weights = study.supervised(partitions[1])
+    methods = (probability.CONTEXT_ONLY, probability.MULTINOMIAL)
+    models = {name: study.fit_method(name, x, y, weights, .01) for name in methods}
+    scores = {name: study.evaluate_predictions(partitions[4], model=model)[0] for name, model in models.items()}
+    lineage = {"q_manifest_digest": "frozen-q"}
+    artifact = study.publish_artifact(e1_path, manifest_fields={
+        "artifact_type": probability.ARTIFACT_TYPE, "schema_version": probability.ARTIFACT_TYPE, **lineage,
+    }, files={
+        "models.json": study.canonical_json_bytes({"selected_method": probability.MULTINOMIAL, "models": models}),
+        "results.json": study.canonical_json_bytes({"fold4_evaluation": scores, "protocol": {}}),
+        "oof_predictions.jsonl": b"",
+    })
+    before = {path.name: path.read_bytes() for path in e1_path.iterdir()}
+    monkeypatch.setattr(study, "DESTINATION", e1_path)
+    monkeypatch.setattr(study, "SHARED_DESTINATION", shared_path)
+    monkeypatch.setattr(study, "E1_MANIFEST_DIGEST", artifact.manifest_digest)
+    monkeypatch.setattr(study, "BOOTSTRAP_REPLICATES", 40)
+    monkeypatch.setattr(sys, "argv", ["fit_observer_dtrs_report_state", "--observer-shared"])
+    monkeypatch.setattr(study.team_event, "load_development", lambda *args, **kwargs: (partitions, lineage))
+    original_fit = study.fit_method
+    calls = []
+
+    def fit(method, features, labels, mass, regularization):
+        calls.append(method)
+        return original_fit(method, features, labels, mass, regularization)
+
+    monkeypatch.setattr(study, "fit_method", fit)
+    study.main()
+    assert calls == [probability.MULTINOMIAL] * (4 * len(study.LAMBDA_GRID) + 1)
+    assert before == {path.name: path.read_bytes() for path in e1_path.iterdir()}
+    model = json.loads((shared_path / "model.json").read_text())
+    results = json.loads((shared_path / "results.json").read_text())
+    assert results["e1_manifest_digest"] == artifact.manifest_digest
+    assert results["selection"]["selection_folds"] == [0, 1, 2, 3]
+    assert model["lambda"] in study.LAMBDA_GRID
+    evaluation = results["fold4_evaluation"]
+    assert evaluation[study.SPECIFIC_MODEL] == scores[probability.MULTINOMIAL]
+    assert evaluation[probability.CONTEXT_ONLY] == scores[probability.CONTEXT_ONLY]
+    shared = evaluation[study.SHARED_MODEL]
+    assert shared["single_wolf"]["calibration"]["E1"]["bins"][0]["mean_probability"] == 0
+    for group, entry in shared.items():
+        assert entry["population"] == evaluation[study.SPECIFIC_MODEL][group]["population"]
+        assert entry["game_weight_mass"] == evaluation[study.SPECIFIC_MODEL][group]["game_weight_mass"]
+        assert set(entry["scores"]) == {"joint_brier", "joint_log_loss", "speaker_brier", "team_brier"}
+        assert all("ece" in stat for stat in entry["calibration"].values())
+    intervals = results["fold4_paired_bootstrap"]
+    for first, second in ((probability.CONTEXT_ONLY, study.SHARED_MODEL), (study.SHARED_MODEL, study.SPECIFIC_MODEL)):
+        diff = evaluation[second]["overall"]["scores"]["joint_brier"] - evaluation[first]["overall"]["scores"]["joint_brier"]
+        assert intervals[f"{second}_minus_{first}"]["joint_brier_difference"] == pytest.approx(diff)
+    with pytest.raises(FileExistsError):
+        study.main()

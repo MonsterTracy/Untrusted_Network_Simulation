@@ -1,8 +1,8 @@
-"""拟合双层报告概率，保存 Development 评价及嵌套折外预测。"""
+"""拟合双层报告概率或单独评价观察者共享 ToM 对照。"""
 
 import argparse
-from collections import Counter
-from dataclasses import dataclass
+from collections import Counter, defaultdict
+from dataclasses import dataclass, replace
 from itertools import combinations
 import json
 import os
@@ -24,7 +24,9 @@ if __package__ in (None, ""):
 from scripts import analyze_observer_dtrs_report_event as report_event  # noqa: E402
 from scripts import analyze_observer_dtrs_team_event as team_event  # noqa: E402
 from scripts import fit_observer_dtrs_report_event as frozen  # noqa: E402
-from werewolf.artifact_io import canonical_json_bytes, canonical_jsonl_bytes, publish_artifact, sha256_bytes  # noqa: E402
+from werewolf.artifact_io import (  # noqa: E402
+    canonical_json_bytes, canonical_jsonl_bytes, open_artifact_envelope, publish_artifact, read_artifact_file, sha256_bytes,
+)
 from werewolf.observer_dtrs import report_state_probability as probability  # noqa: E402
 from werewolf.observer_dtrs.baselines import sigmoid  # noqa: E402
 from werewolf.observer_dtrs.context import ObserverContext  # noqa: E402
@@ -33,6 +35,12 @@ from werewolf.tom.protocol import BOOTSTRAP_VERSION, bootstrap_indices  # noqa: 
 
 
 DESTINATION = frozen.DATA / "dtrs/report-state-probability"
+E1_MANIFEST_DIGEST = "7142e1e3cc8dbb5ccac9da000e62274273f5be21646280ec590dd871af25cfa4"
+SHARED_DESTINATION = frozen.DATA / "dtrs/report-state-observer-shared"
+SHARED_ARTIFACT_TYPE = "observer_dtrs_report_state_observer_shared"
+SHARED_MODEL = "observer_shared"
+SPECIFIC_MODEL = "observer_specific"
+TOM_COLUMNS = tuple(i for i in range(len(probability.FEATURES)) if i not in probability.CONTEXT_COLUMNS)
 LAMBDA_GRID = (1e-4, 1e-3, 1e-2, 1e-1, 1.)
 SOLVER_OPTIONS = {"maxiter": 1000, "gtol": 1e-7, "ftol": 1e-12}
 BOOTSTRAP_REPLICATES = 10_000
@@ -190,9 +198,9 @@ def joint_losses(log_q, q, y):
     return (0.5 * np.sum((q - np.eye(3)[y]) ** 2, axis=1), -log_q[np.arange(len(y)), y])
 
 
-def select_models(partitions, folds):
+def select_models(partitions, folds, *, methods=METHODS):
     """在传入折内比较模型及 λ，按验证游戏数合并各折的游戏等权分数。"""
-    totals = {(method, value): np.zeros(2) for method in METHODS for value in LAMBDA_GRID}
+    totals = {(method, value): np.zeros(2) for method in methods for value in LAMBDA_GRID}
     games = 0
     for held in folds:
         _, x, y, weights = supervised(row for fold in folds if fold != held for row in partitions[fold])
@@ -207,15 +215,15 @@ def select_models(partitions, folds):
 
     best_lambda = {
         method: min(LAMBDA_GRID, key=lambda value: (*totals[method, value], -value))
-        for method in METHODS
+        for method in methods
     }
-    selected_method = min((probability.HIERARCHICAL, probability.MULTINOMIAL),
+    selected_method = min((method for method in methods if method != probability.CONTEXT_ONLY),
                           key=lambda method: (*totals[method, best_lambda[method]], method != probability.HIERARCHICAL))
     return {
         "selection_folds": folds, "validation_games": games,
         "scores": {method: {str(value): dict(zip(("joint_brier", "joint_log_loss"),
                                                  (totals[method, value] / games).tolist(), strict=True))
-                            for value in LAMBDA_GRID} for method in METHODS},
+                            for value in LAMBDA_GRID} for method in methods},
         "best_lambda": best_lambda, "selected_method": selected_method,
     }
 
@@ -284,15 +292,16 @@ def evaluate_predictions(rows, *, model=None, m1_parameters=None):
     return summary, losses
 
 
-def paired_intervals(rows, evaluations):
-    """对固定 Fold 4 预测，用相同整局抽样索引比较三组联合 Brier。"""
+def paired_intervals(rows, evaluations, *, pairs=None):
+    """对固定 Fold 4 预测，用相同整局抽样索引比较联合 Brier。"""
     game_ids = [row.game_id for row in rows if row.state is not None]
     games, game_index, counts = np.unique(game_ids, return_inverse=True, return_counts=True)
     draws = bootstrap_indices(tuple(games.tolist()), BOOTSTRAP_REPLICATES, frozen.BOOTSTRAP_SEED)
-    scores = {method: np.bincount(game_index, weights=evaluations[method]["joint_brier"]) / counts
-              for method in METHODS}
+    scores = {method: np.bincount(game_index, weights=losses["joint_brier"]) / counts
+              for method, losses in evaluations.items()}
     intervals = {}
-    for first, second in combinations(METHODS, 2):
+    comparisons = combinations(METHODS, 2) if pairs is None else pairs
+    for first, second in comparisons:
         delta = scores[second] - scores[first]
         intervals[f"{second}_minus_{first}"] = {
             "joint_brier_difference": float(delta.mean()),
@@ -320,8 +329,101 @@ def run_development(partitions, m1_parameters):
     return {"selected_method": selection["selected_method"], "models": models}, results, oof
 
 
+def observer_shared_rows(rows):
+    """在有效标签筛选前，对合法 PRE 内的既有 ToM 派生特征等权取均值。"""
+    by_pre = defaultdict(list)
+    for row in rows:
+        by_pre[row.sample_id[:2]].append(row.features)
+    means = {key: np.asarray(features)[:, TOM_COLUMNS].mean(axis=0).tolist()
+             for key, features in by_pre.items()}
+    shared = []
+    for row in rows:
+        features = list(row.features)
+        for column, mean in zip(TOM_COLUMNS, means[row.sample_id[:2]], strict=True):
+            features[column] = mean
+        shared.append(replace(row, features=tuple(features)))
+    return shared
+
+
+def run_observer_shared(partitions, e1_models, e1_results):
+    train_folds = team_event.SELECTION_FOLDS
+    train = {fold: observer_shared_rows(partitions[fold]) for fold in train_folds}
+    method = probability.MULTINOMIAL
+    selection = select_models(train, train_folds, methods=(method,))
+    _, x, y, weights = supervised(row for fold in train_folds for row in train[fold])
+    model = fit_method(method, x, y, weights, selection["best_lambda"][method])
+
+    held = partitions[team_event.EVALUATION_FOLD]
+    evaluation, losses = {}, {}
+    evaluation[SHARED_MODEL], losses[SHARED_MODEL] = evaluate_predictions(observer_shared_rows(held), model=model)
+    reference_methods = {probability.CONTEXT_ONLY: probability.CONTEXT_ONLY, SPECIFIC_MODEL: method}
+    for name, reference_method in reference_methods.items():
+        archived = e1_results["fold4_evaluation"][reference_method]
+        replayed, losses[name] = evaluate_predictions(held, model=e1_models[reference_method])
+        for group, replayed_group in replayed.items():
+            saved = archived[group]
+            shared_group = evaluation[SHARED_MODEL][group]
+            if (saved["population"] != replayed_group["population"] or saved["population"] != shared_group["population"]
+                    or not np.isclose(saved["game_weight_mass"], shared_group["game_weight_mass"],
+                                      rtol=0, atol=report_event.SCORE_ATOL)):
+                raise ValueError(f"Observer-shared 与 E1 的 Fold 4 人口或权重不符：{name}/{group}")
+            if saved["scores"] is not None and any(
+                not np.isclose(value, replayed_group["scores"][score], rtol=0, atol=report_event.SCORE_ATOL)
+                for score, value in saved["scores"].items()
+            ):
+                raise ValueError(f"冻结 E1 模型重建的 Fold 4 分数不符：{name}/{group}")
+        evaluation[name] = archived
+    pairs = ((probability.CONTEXT_ONLY, SHARED_MODEL), (SHARED_MODEL, SPECIFIC_MODEL))
+    return model, {"selection": selection, "fold4_evaluation": evaluation,
+                   "fold4_paired_bootstrap": paired_intervals(held, losses, pairs=pairs)}
+
+
+def execution_source():
+    files = (Path(__file__), Path(probability.__file__), Path(team_event.__file__))
+    return {"git_head": subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip(),
+            "file_sha256": {str(path.resolve().relative_to(ROOT)): sha256_bytes(path.read_bytes()) for path in files}}
+
+
+def publish_observer_shared():
+    if os.path.lexists(SHARED_DESTINATION):
+        raise FileExistsError(f"已有 Observer-shared Artifact：{SHARED_DESTINATION}")
+    e1 = open_artifact_envelope(DESTINATION, expected_artifact_type=probability.ARTIFACT_TYPE,
+                                expected_schema_version=probability.ARTIFACT_TYPE)
+    if e1.manifest_digest != E1_MANIFEST_DIGEST:
+        raise ValueError("Observer-shared 需要已封存的 E1 正式产物")
+    e1_results = json.loads(read_artifact_file(e1, "results.json"))
+    e1_models = json.loads(read_artifact_file(e1, "models.json"))
+    if e1_models["selected_method"] != probability.MULTINOMIAL:
+        raise ValueError("E1 正式主模型不是 Masked Multinomial")
+    partitions, lineage = team_event.load_development(team_event.DEVELOPMENT_FOLDS, build_samples=pre_samples)
+    if any(e1.manifest.get(key) != value for key, value in lineage.items()):
+        raise ValueError("Observer-shared 与 E1 的冻结 Development、Split、Fold 或 Q 不符")
+
+    with threadpool_limits(limits=1, user_api="blas"):
+        model, results = run_observer_shared(partitions, e1_models["models"], e1_results)
+    lineage = {**lineage, "e1_manifest_digest": e1.manifest_digest, "source": execution_source()}
+    results.update({**lineage, "scope": "development_fold4_observer_shared",
+                    "aggregation": {"unit": "same_pre", "population": "all_eligible_alive_nonwolf_observers",
+                                    "order": "derive_features_before_mean_and_label_selection",
+                                    "mean_features": [probability.FEATURES[i] for i in TOM_COLUMNS],
+                                    "preserved_features": list(probability.METHOD_FEATURES[probability.CONTEXT_ONLY])},
+                    "e1_reference": "archived_fold4_summary_and_frozen_model_inference_for_pairing",
+                    "e1_protocol": e1_results["protocol"],
+                    "runtime": {"python": platform.python_version(), "numpy": np.__version__, "scipy": scipy.__version__}})
+    artifact = publish_artifact(SHARED_DESTINATION, manifest_fields={
+        "artifact_type": SHARED_ARTIFACT_TYPE, "schema_version": SHARED_ARTIFACT_TYPE,
+        "artifact_identity": SHARED_DESTINATION.name, **lineage,
+    }, files={"model.json": canonical_json_bytes(model), "results.json": canonical_json_bytes(results)})
+    print(json.dumps({"path": str(SHARED_DESTINATION), "manifest_digest": artifact.manifest_digest,
+                      "lambda": model["lambda"]}), flush=True)
+
+
 def main():
-    argparse.ArgumentParser(description=__doc__).parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--observer-shared", action="store_true", help="只拟合并评价观察者共享 ToM 对照")
+    if parser.parse_args().observer_shared:
+        publish_observer_shared()
+        return
     if os.path.lexists(DESTINATION):
         raise FileExistsError(f"已有报告状态概率 Artifact：{DESTINATION}")
     m1 = report_event.open_fitted_models()
@@ -335,11 +437,7 @@ def main():
     with threadpool_limits(limits=1, user_api="blas"):
         models, results, oof = run_development(partitions, m1["models"]["M1"])
 
-    source_files = (Path(__file__), Path(probability.__file__), Path(team_event.__file__))
-    source = {"git_head": subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip(),
-              "file_sha256": {str(path.resolve().relative_to(ROOT)): sha256_bytes(path.read_bytes())
-                              for path in source_files}}
-    lineage = {**lineage, "frozen_m1_digest": report_event.FIT_DIGEST, "source": source}
+    lineage = {**lineage, "frozen_m1_digest": report_event.FIT_DIGEST, "source": execution_source()}
     results.update({
         **lineage, "scope": "development_internal_fixed_final_tom", "target": "successful_raw_report_state",
         "population": overall, "historical_population_differences": differences,
