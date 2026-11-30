@@ -1119,8 +1119,8 @@ tasks 每行是 [任务索引, public_evidence 的零基行号列表, 前提或 
 前提为 [观察者, Self/Mate/Team, POS/NEG]，分别预测命中发言狼、存活队友或至少一只存活狼，并非实际报告。
 I/R 的 aux_rank 填 0 表示无辅助。若需辅助，先从下表内容索引中跳过已选主动作，再填剩余列表从 1 开始的序号。
 I/R 的 vote 填独立票向索引，无票向填 0。
-V 的主票向已确定。非零票向用 content 填 0–2 个不同内容，按实际发言顺序排列，无 vote 字段。
-V 主票向为 0 时只填 joint_index，表示原生空计划。content 使用下表绝对索引，空辅助填 []。
+V 主票向为 0 时只填 joint_index，表示原生空计划。非零票向用 content 选择 mode：
+none 无辅助；one 填首动作的绝对索引 first_index；two 另填 second_rank，即排除首动作后剩余内容列表的零基序号。无 vote 字段。
 
 {json.dumps(matrix_tasks, ensure_ascii=False, separators=(",", ":"))}
 

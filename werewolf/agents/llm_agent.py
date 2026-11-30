@@ -59,8 +59,14 @@ class BeliefValidationError(ValueError):
 class MatrixAuxiliaryValidationError(BeliefValidationError):
     """仅记录矩阵辅助字段的数值及合法范围。"""
 
-    def __init__(self, *, cell, joint, main, rank, legal_content, vote, vote_count, invalid):
-        self.request_validation_details = {
+    def __init__(self, message, details, correction):
+        self.request_validation_details = details
+        self.correction = correction
+        super().__init__(f"{message}：{details['cell']} {details}")
+
+    @classmethod
+    def for_rank(cls, *, cell, joint, main, rank, legal_content, vote, vote_count, invalid):
+        details = {
             "cell": cell, "joint_index": joint, "main_action_index": main,
             "aux_rank": rank if type(rank) is int else None,
             "aux_content_index": legal_content[rank - 1] if type(rank) is int and 1 <= rank <= len(legal_content) else None,
@@ -68,9 +74,26 @@ class MatrixAuxiliaryValidationError(BeliefValidationError):
             "vote": vote if type(vote) is int else None, "legal_vote_range": [0, vote_count - 1],
             "invalid_fields": invalid,
         }
-        self.correction = "；".join(f"{cell}.{field} 必须是 {lo}–{hi} 的整数"
-                                  for field, (lo, hi) in invalid.items())
-        super().__init__(f"矩阵内容计划辅助动作无效：{cell} {self.request_validation_details}")
+        correction = "；".join(f"{cell}.{field} 必须是 {lo}–{hi} 的整数"
+                               for field, (lo, hi) in invalid.items())
+        return cls("矩阵内容计划辅助动作无效", details, correction)
+
+    @classmethod
+    def for_vote(cls, cell, joint, main, content_count, error):
+        prefix = f"{cell}.content"
+        reason = str(error)
+        if main == 0:
+            rule = f"{cell} 主票向为 0，必须省略 content"
+        elif reason == "invalid public content first_index":
+            rule = f"{prefix}.first_index 必须为原生内容绝对索引"
+        elif reason == "invalid public content second_rank" and content_count >= 2:
+            rule = f"{prefix}.second_rank 必须在 0–{content_count - 2} 内"
+        else:
+            modes = "/".join(("none", "one", "two")[:min(content_count, 2) + 1])
+            rule = f"{prefix} 必须按 Schema 选择 {modes}"
+        details = {"cell": cell, "joint_index": joint, "main_action_index": main,
+                   "content_count": content_count, "invalid_field": "content", "reason": reason}
+        return cls("矩阵投票计划辅助动作无效", details, rule)
 
 
 class GameplayGenerationExhausted(RuntimeError):
@@ -224,8 +247,9 @@ def _matrix_plan_schema(options, *, vote_cell, content_indices, vote_count):
     def variant(joint_indices, *, empty=False):
         fields = {"joint_index": {"type": "integer", "enum": joint_indices}}
         if vote_cell and not empty:
-            fields["content"] = {"type": "array", "minItems": 0, "maxItems": 2,
-                                 "items": {"type": "integer", "enum": list(content_indices)}}
+            fields["content"] = _ranked_selection_schema(
+                first_field="first_index", first_schema={"type": "integer", "enum": list(content_indices)},
+                candidate_count=len(content_indices))
         if not vote_cell:
             # 0 表示无辅助，其余依次对应跳过主动作后的所有原生内容索引。
             fields["aux_rank"] = {"type": "integer", "enum": list(range(len(content_indices)))}
@@ -427,6 +451,8 @@ def decode_public_content_selection(selection, *, candidate_snapshot):
     if not isinstance(selection, dict):
         raise BeliefValidationError("invalid public_content_selection")
     mode = selection.get("mode")
+    if not isinstance(mode, str):
+        raise BeliefValidationError("invalid public_content_selection")
     expected_fields = {
         "none": {"mode"},
         "one": {"mode", "first_index"},
@@ -611,20 +637,15 @@ def parse_matrix_discussion_plans(raw, *, candidate_snapshot, matrix_tasks):
             raise BeliefValidationError(f"矩阵联合索引无效：{cell}")
         task_index, main = options[joint]
         vote_cell = cell.endswith("-V")
-        if vote_cell and main == 0:
-            if set(item) != {"joint_index"}:
-                raise BeliefValidationError(f"矩阵投票计划辅助动作无效：{cell}")
-            decoded.append((task_index, (), 0))
-            continue
         if vote_cell:
-            if set(item) != {"joint_index", "content"} or not isinstance(item["content"], list):
-                raise BeliefValidationError(f"矩阵计划字段无效：{cell}")
-            auxiliary = tuple(item["content"])
-            if any(type(index) is not int or index not in content for index in auxiliary):
-                raise BeliefValidationError(f"矩阵辅助内容索引无效：{cell}")
-            if len(auxiliary) > 2 or len(set(auxiliary)) != len(auxiliary):
-                raise BeliefValidationError(f"矩阵投票计划辅助动作无效：{cell}")
-            indices, stance = auxiliary, main
+            fields = {"joint_index", "content"} if main else {"joint_index"}
+            if set(item) != fields:
+                raise MatrixAuxiliaryValidationError.for_vote(cell, joint, main, len(content), "invalid content fields")
+            try:
+                indices = decode_public_content_selection(item["content"], candidate_snapshot=candidate_snapshot) if main else ()
+            except BeliefValidationError as error:
+                raise MatrixAuxiliaryValidationError.for_vote(cell, joint, main, len(content), error) from error
+            stance = main
         else:
             if set(item) != {"joint_index", "aux_rank", "vote"}:
                 raise BeliefValidationError(f"矩阵计划字段无效：{cell}")
@@ -636,7 +657,7 @@ def parse_matrix_discussion_plans(raw, *, candidate_snapshot, matrix_tasks):
             if type(vote) is not int or not 0 <= vote < stance_count:
                 invalid["vote"] = [0, stance_count - 1]
             if invalid:
-                raise MatrixAuxiliaryValidationError(cell=cell, joint=joint, main=main, rank=rank,
+                raise MatrixAuxiliaryValidationError.for_rank(cell=cell, joint=joint, main=main, rank=rank,
                                                      legal_content=legal_content, vote=vote,
                                                      vote_count=stance_count, invalid=invalid)
             indices, stance = ((main, legal_content[rank - 1]) if rank else (main,)), vote

@@ -207,7 +207,7 @@ def _reply(joint_options):
         if not vote_cell:
             plans[cell].update(aux_rank=1, vote=0)
         elif main != 0:
-            plans[cell]["content"] = []
+            plans[cell]["content"] = {"mode": "none"}
     return {"plans": plans, "preferred_index": int(len(plans) > 2)}
 
 
@@ -402,7 +402,9 @@ def test_joint_options_preserve_all_original_task_actions_and_native_auxiliary(c
             plan = reply["plans"][cell] = {"joint_index": joint}
             if cell.endswith("-V"):
                 if main:
-                    plan["content"] = list(auxiliary)
+                    remaining = [i for i in project_discussion_content_indices(native) if i != auxiliary[0]]
+                    plan["content"] = {"mode": "two", "first_index": auxiliary[0],
+                                       "second_rank": remaining.index(auxiliary[1])}
             else:
                 available = [index for index in project_discussion_content_indices(native) if index != main]
                 plan.update(aux_rank=available.index(auxiliary[0]) + 1 if auxiliary else 0, vote=vote)
@@ -437,6 +439,49 @@ def test_mate_identity_auxiliary_ranks_cover_every_non_primary_native_index():
                     json.dumps(reply), candidate_snapshot=native, matrix_tasks=active)
                 assert decoded == ((4, (main,) if auxiliary is None else (main, auxiliary), vote),)
                 assert preferred == 0
+
+
+@pytest.mark.parametrize(("cell", "joint", "stance", "repeated"), [
+    ("Self-V", 0, 3, 7), ("Team-V", 1, 1, 41), ("Self-V", 1, 1, 0),
+    ("Team-V", 1, 3, 44), ("Team-V", 1, 1, 12), ("Mate-V", 0, 4, 47),
+    ("Team-V", 5, 5, 31), ("Self-V", 1, 1, 12), ("Mate-V", 1, 4, 45),
+    ("Team-V", 0, 6, 0),
+])
+def test_archived_duplicate_vote_auxiliary_fields_are_rejected(cell, joint, stance, repeated):
+    # 封存失败响应中触发拒绝的原样字段。其他格与问题无关。
+    from werewolf.agents.llm_agent import MatrixAuxiliaryValidationError
+
+    native = discussion_actions_for_speaker(3, [1, 2, 4, 5, 6, 7])
+    obj, _ = cell.split("-")
+    tasks = {cell: {j: matrix.MatrixTask(obj, "V", (), None, (stance,)) for j in range(joint + 1)}}
+    response = {"plans": {cell: {"joint_index": joint, "content": [repeated, repeated]}}, "preferred_index": 0}
+    with pytest.raises(MatrixAuxiliaryValidationError, match="投票计划辅助动作"):
+        parse_matrix_discussion_plans(json.dumps(response), candidate_snapshot=native, matrix_tasks=tasks)
+
+
+@pytest.mark.parametrize("n", [0, 1, 2, 5])
+def test_vote_schema_covers_exact_ordered_auxiliary_space(n):
+    from itertools import permutations
+    from werewolf.agents.llm_agent import day_cognition_response_format
+
+    native = (DiscussionAct("vote_intent", 7), *(DiscussionAct("support", j + 1) for j in range(n)))
+    tasks = {"Team-V": {0: matrix.MatrixTask("Team", "V", (), None, (1,))}}
+    response = day_cognition_response_format(supports_json_schema=True, candidate_snapshot=native,
+                                             claim_ids=(), matrix_tasks=tasks)
+    schema = response["json_schema"]["schema"]["properties"]["plans"]["properties"]["Team-V"]
+    variants = schema["properties"]["content"]["oneOf"]
+    decoded = []
+    for variant in variants:
+        choices = {"mode": ["none"]} | {key: spec["enum"] for key, spec in variant["properties"].items()}
+        from itertools import product
+        for values in product(*choices.values()):
+            value = {"joint_index": 0, "content": dict(zip(choices, values, strict=True))}
+            data = {"plans": {"Team-V": value}, "preferred_index": 0}
+            (plan,), _ = parse_matrix_discussion_plans(json.dumps(data), candidate_snapshot=native, matrix_tasks=tasks)
+            assert plan[2] == 1
+            decoded.append(plan[1])
+    assert len(decoded) == 1 + n*n
+    assert set(decoded) == {(), *[(i,) for i in range(1, n+1)], *permutations(range(1, n+1), 2)}
 
 
 def test_v1_preserves_authoritative_speaker_and_does_not_repair_subject():

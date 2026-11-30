@@ -199,8 +199,9 @@ def test_matrix_transport_constrains_auxiliary_fields_per_cell():
                 continue
             if vote:
                 assert set(fields) == {"joint_index", "content"}
-                assert fields["content"]["maxItems"] == 2
-                assert fields["content"]["items"]["enum"] == list(project_discussion_content_indices(snapshot))
+                options = fields["content"]["oneOf"]
+                assert [v["properties"]["mode"]["enum"][0] for v in options] == ["none", "one", "two"]
+                assert options[2]["properties"]["first_index"]["enum"] == list(project_discussion_content_indices(snapshot))
             else:
                 assert set(fields) == {"joint_index", "aux_rank", "vote"}
                 assert fields["aux_rank"]["enum"] == list(range(len(project_discussion_content_indices(snapshot))))
@@ -246,7 +247,7 @@ def test_cognition_only_probe_requests_one_batch_and_no_actor():
     assert client.actor_attempts == client.parser_attempts == 0
 
 
-@pytest.mark.parametrize("failure", ["once", "twice", "joint"])
+@pytest.mark.parametrize("failure", ["once", "twice", "joint", "vote"])
 def test_cognition_correction_is_bounded_and_only_for_auxiliary_indices(failure):
     class InvalidIndex(Client):
         def __init__(self):
@@ -261,14 +262,17 @@ def test_cognition_correction_is_bounded_and_only_for_auxiliary_indices(failure)
                 message = response.choices[0].message
                 value = json.loads(message.content)
                 cell = next(plan for plan in value["plans"].values() if "aux_rank" in plan)
-                cell["joint_index" if failure == "joint" else "aux_rank"] = 999
+                if failure == "vote":
+                    next(plan for name, plan in value["plans"].items() if name.endswith("-V"))["content"] = [7, 7]
+                else:
+                    cell["joint_index" if failure == "joint" else "aux_rank"] = 999
                 message.content = json.dumps(value)
             return response
 
     client = InvalidIndex()
     backend = OpenAICompatibleBackend(client=client, default_model="mock", supports_json_schema=True)
     row = study.evaluate_cognition_case(_item(), agent=GPTAgent(backend=backend, model_name="mock", temperature=.6))
-    assert row["status"] == ("ok" if failure == "once" else "failed")
+    assert row["status"] == ("ok" if failure in ("once", "vote") else "failed")
     assert not row["first_pass_ok"] and row["correction_attempted"] == (failure != "joint")
     assert client.actor_attempts == client.parser_attempts == 0
     if failure == "joint":
@@ -281,6 +285,10 @@ def test_cognition_correction_is_bounded_and_only_for_auxiliary_indices(failure)
     initial_prompt = first["messages"][0]["content"]
     correction = second["messages"][0]["content"].removeprefix(initial_prompt)
     details = row["requests"][0]["validation_error_details"]
+    if failure == "vote":
+        assert details["invalid_field"] == "content" and "content" in correction
+        assert row["context_headroom"] == 8192 - 6147 - 512
+        return
     assert f"{details['cell']}.aux_rank" in correction and "999" not in correction
     assert details["aux_rank"] == 999 and details["aux_content_index"] is None and details["vote"] == 0
     assert details["invalid_fields"] == {"aux_rank": [0, len(details["legal_aux_content_indices"])]}
