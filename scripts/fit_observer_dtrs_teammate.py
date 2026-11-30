@@ -361,21 +361,23 @@ def evaluate_scope(forecasts, thresholds, replicates):
                               for row, (_, _, _, ps, pT) in zip(supervised, base[valid], strict=True)]
     pop = risk.Population(population_predictions)
     weights = pop.game_weights[pop.row_games] / len(pop.games)
-    reference = interval_regions(base, thresholds)
-    report = {"population": four_state_support(rows), "methods": {}, "preserves_frozen_e1_ps_pt": True,
-              "conservative_interval": {"risk": risk_report(pop, state4, reference[valid], thresholds=thresholds),
-                                        "matrix": matrix_report(rows, reference, reference)}}
+    report = {"population": four_state_support(rows), "methods": {}, "preserves_frozen_e1_ps_pt": True}
+    if thresholds is not None:
+        reference = interval_regions(base, thresholds)
+        report["conservative_interval"] = {"risk": risk_report(pop, state4, reference[valid], thresholds=thresholds),
+                                           "matrix": matrix_report(rows, reference, reference)}
     pm_losses, extended = {}, {}
     for method in METHODS:
         r = np.concatenate([f.r[method] for f in forecasts])
         joint, pm = four_probabilities(base, r)
-        labels = regions(base[:, 3], pm, base[:, 4], thresholds)
         report["methods"][method] = {
             "probability": score_report(supervised, weights, state4, r[valid], pm[valid], joint[valid]),
-            "risk": risk_report(pop, state4, labels[valid], thresholds=thresholds),
-            "matrix": matrix_report(rows, labels, reference),
             "four_state_probability_checks": "passed",
         }
+        if thresholds is not None:
+            labels = regions(base[:, 3], pm, base[:, 4], thresholds)
+            report["methods"][method].update(risk=risk_report(pop, state4, labels[valid], thresholds=thresholds),
+                                             matrix=matrix_report(rows, labels, reference))
         pm_losses[method] = (pm[valid] - (state4 % 2 == 1)) ** 2
         extended[method] = r, pm, joint
     report["paired_bootstrap"] = paired_bootstrap(pop, pm_losses, replicates)
@@ -427,19 +429,35 @@ def run_study(partitions, e1_oof, e1_outer_selection, e1_model, thresholds, *,
 
 
 def main(argv=None):
-    argparse.ArgumentParser(description=__doc__).parse_args(argv)
-    if os.path.lexists(DESTINATION):
-        raise FileExistsError(f"已有队友报告状态 Artifact：{DESTINATION}")
-    archive = open_artifact_envelope(e1.DESTINATION, expected_artifact_type=probability.ARTIFACT_TYPE,
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--epoch35-q", type=Path)
+    parser.add_argument("--q-digest")
+    parser.add_argument("--e1", type=Path)
+    parser.add_argument("--e1-digest")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args(argv)
+    explicit = (args.epoch35_q, args.q_digest, args.e1, args.e1_digest, args.output)
+    if any(explicit) and not all(explicit):
+        parser.error("Epoch 35 requires --epoch35-q --q-digest --e1 --e1-digest --output")
+    destination = args.output or DESTINATION
+    e1_path, e1_digest = (args.e1, args.e1_digest) if args.epoch35_q else (e1.DESTINATION, e1.E1_MANIFEST_DIGEST)
+    if os.path.lexists(destination):
+        raise FileExistsError(f"已有队友报告状态 Artifact：{destination}")
+    archive = open_artifact_envelope(e1_path, expected_artifact_type=probability.ARTIFACT_TYPE,
                                      expected_schema_version=probability.ARTIFACT_TYPE)
-    if archive.manifest_digest != e1.E1_MANIFEST_DIGEST:
+    if archive.manifest_digest != e1_digest:
         raise ValueError("需要已封存的 E1 正式产物")
     e1_results = json.loads(read_artifact_file(archive, "results.json"))
-    e1_model = probability.load_development_model(e1.DESTINATION)
-    rule = decision.load_shared_rule(risk.DESTINATION, probability_manifest_digest=archive.manifest_digest)
-    if rule.thresholds != THRESHOLDS:
-        raise ValueError("研究只使用已指定的冻结 E2 共享阈值")
-    partitions, lineage = development.load_development(development.DEVELOPMENT_FOLDS, build_samples=pre_samples)
+    e1_model = probability.load_development_model(e1_path)
+    rule, input_options = None, {}
+    if args.epoch35_q:
+        input_options["epoch35_q"] = (args.epoch35_q, args.q_digest)
+    else:
+        rule = decision.load_shared_rule(risk.DESTINATION, probability_manifest_digest=archive.manifest_digest)
+        if rule.thresholds != THRESHOLDS:
+            raise ValueError("研究只使用已指定的冻结 E2 共享阈值")
+    partitions, lineage = development.load_development(development.DEVELOPMENT_FOLDS, build_samples=pre_samples,
+                                                        **input_options)
     if any(archive.manifest.get(key) != value for key, value in lineage.items()):
         raise ValueError("E1 与固定 Development、Fold 或 Q 来源不符")
     if {str(fold): e1.population(rows) for fold, rows in partitions.items()} != e1_results["fold_populations"]:
@@ -452,17 +470,20 @@ def main(argv=None):
             "single": four_state_support([row for row in rows if row.context.wolf_count == 1], single=True),
         }
     with threadpool_limits(limits=1, user_api="blas"):
-        models, results, oof, fold4 = run_study(partitions, e1_oof, e1_results["outer_selection"], e1_model, rule.thresholds)
+        models, results, oof, fold4 = run_study(
+            partitions, e1_oof, e1_results["outer_selection"], e1_model, rule.thresholds if rule else None)
 
     files = (Path(__file__), Path(e1.__file__), Path(risk.__file__), Path(probability.__file__))
     source = {"git_head": subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip(),
               "file_sha256": {str(path.resolve().relative_to(ROOT)): sha256_bytes(path.read_bytes()) for path in files}}
-    identity = {**lineage, "e1_manifest_digest": archive.manifest_digest, "e2_manifest_digest": rule.rule_manifest_digest,
+    identity = {**lineage, "e1_manifest_digest": archive.manifest_digest,
+                "e2_manifest_digest": rule.rule_manifest_digest if rule else None,
                 "source": source}
     results.update({
         **identity, "scope": "development_internal_teammate_diagnostic", "population_by_fold": population,
         "protocol": {"primary_metric": "pm_brier", "selection": "inner_r_brier_then_r_log_loss_then_larger_lambda",
-                     "lambda_grid": e1.LAMBDA_GRID, "thresholds": rule.thresholds.to_record(), "risk_budget": float(BUDGET),
+                     "lambda_grid": e1.LAMBDA_GRID, "thresholds": rule.thresholds.to_record() if rule else None,
+                     "risk_budget": float(BUDGET),
                      "weights": "equal_game_then_equal_successful_dual_observer_record",
                      "conditional_weighting": "restrict_base_weights_to_E10_E11_then_renormalize",
                      "brier": {"binary": "weighted_mean_squared_error",
@@ -472,11 +493,11 @@ def main(argv=None):
                                    "replicates": e1.BOOTSTRAP_REPLICATES, "seed": e1.frozen.BOOTSTRAP_SEED},
                      "matrix_population": "all_eligible_dual_observers"},
     })
-    published = publish_artifact(DESTINATION, manifest_fields={
-        "artifact_type": ARTIFACT_TYPE, "schema_version": ARTIFACT_TYPE, "artifact_identity": DESTINATION.name, **identity,
+    published = publish_artifact(destination, manifest_fields={
+        "artifact_type": ARTIFACT_TYPE, "schema_version": ARTIFACT_TYPE, "artifact_identity": destination.name, **identity,
     }, files={"models.json": canonical_json_bytes(models), "results.json": canonical_json_bytes(results),
               "oof_predictions.jsonl": canonical_jsonl_bytes(oof), "fold4_predictions.jsonl": canonical_jsonl_bytes(fold4)})
-    print(json.dumps({"path": str(DESTINATION), "manifest_digest": published.manifest_digest,
+    print(json.dumps({"path": str(destination), "manifest_digest": published.manifest_digest,
                       "oof_records": len(oof), "fold4_records": len(fold4)}), flush=True)
 
 

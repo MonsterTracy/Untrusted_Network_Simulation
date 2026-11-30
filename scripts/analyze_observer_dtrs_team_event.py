@@ -20,8 +20,10 @@ if __package__ in (None, ""):
 
 from scripts import analyze_observer_dtrs_report_event as report_study
 from scripts import fit_observer_dtrs_report_event as frozen
-from werewolf.artifact_io import open_artifact_envelope, read_artifact_file
-from werewolf.development_publication import open_role_sidecar
+from werewolf.artifact_io import canonical_jsonl_bytes, open_artifact_envelope, publish_artifact, read_artifact_file
+from werewolf.development_publication import (
+    DEVELOPMENT_PUBLICATION_ARTIFACT_TYPE, DEVELOPMENT_PUBLICATION_SCHEMA_VERSION, open_role_sidecar,
+)
 from werewolf.observer_dtrs.context import SPEECH_PHASES, contexts_for_pre
 from werewolf.observer_dtrs.decision import Region
 from werewolf.observer_dtrs.features import observer_features
@@ -41,6 +43,10 @@ HISTORICAL_POPULATION = {
     "successful_empty": 17547, "nonempty_team_misses": 10747,
 }
 PRE_IDENTITY = ("game_id", "boundary_id", "prefix_digest", "step_index")
+EPOCH35_DEVELOPMENT = frozen.DATA / "publications/paper-development-qwen35-9b-1500-v1"
+EPOCH35_PUBLICATION_DIGEST = "396ea0fa3f3f03dd1dfce8b25c0162ca489b992321d0c9e6f772eb2b0c4a2acd"
+EPOCH35_FOLD_COUNTS = {0: 300, 1: 300, 2: 300, 3: 300, 4: 300}
+EPOCH35_PRE_COUNT = 5835
 ZERO, ONE = Decimal(0), Decimal(1)
 
 # 以下切点来自研究者提供的服务器 Fold 0–3 结果，保留完整十进制字面值。
@@ -143,19 +149,32 @@ def pre_samples(pre, wolves, reports, q_record, *, attempt_id):
         )
 
 
-def _frozen_q(publication, selected_games):
+def _frozen_q(publication, selected_games, *, epoch35_q=None):
+    path, expected_digest = epoch35_q if epoch35_q else (frozen.Q_PATH, frozen.Q_DIGEST)
     archive = open_artifact_envelope(
-        frozen.Q_PATH, expected_artifact_type=frozen.Q_TYPE, expected_schema_version=frozen.Q_TYPE,
+        path, expected_artifact_type=frozen.Q_TYPE, expected_schema_version=frozen.Q_TYPE,
     )
     manifest = archive.manifest
-    if (archive.manifest_digest != frozen.Q_DIGEST
-            or manifest["publication_digest"] != frozen.PUBLICATION_DIGEST
-            or manifest["split_digest"] != frozen.SPLIT_DIGEST
+    expected_publication = EPOCH35_PUBLICATION_DIGEST if epoch35_q else frozen.PUBLICATION_DIGEST
+    if (archive.manifest_digest != expected_digest
+            or manifest["publication_digest"] != expected_publication
+            or manifest["split_digest"] != publication.get("split_manifest_digest")
             or manifest["development_game_set_digest"] != publication["development_game_set_digest"]
             or manifest["collection_identity_digest"] != publication["collection_identity_digest"]
-            or tuple(manifest["row_and_column_seat_order"]) != frozen.PLAYER_IDS
-            or manifest["file_table"]["predictions.jsonl"]["sha256"] != frozen.Q_SHA256):
+            or tuple(manifest["row_and_column_seat_order"]) != frozen.PLAYER_IDS):
         raise ValueError("Q 档案与冻结 Development 来源不符")
+    q_sha256 = manifest["file_table"]["predictions.jsonl"]["sha256"]
+    source = {"q_manifest_digest": archive.manifest_digest, "q_predictions_sha256": q_sha256}
+    if epoch35_q:
+        from werewolf.observer_dtrs.epoch35_capsule import CHECKPOINT_DIGEST
+
+        if (manifest["checkpoint_digest"] != CHECKPOINT_DIGEST
+                or manifest["fold_manifest_digest"] != publication["development_fold_manifest_digest"]
+                or manifest["role_sidecar_digest"] != publication["role_sidecar_digest"]):
+            raise ValueError("Epoch 35 Q 的模型、分折或角色侧车来源不符")
+        source["capsule_digest"] = manifest["capsule_digest"]
+    elif q_sha256 != frozen.Q_SHA256:
+        raise ValueError("Q 档案字节摘要与历史冻结值不符")
     all_games = {member["game_id"] for member in publication["development_games"]}
     seen, by_pre = set(), {}
     for line in read_artifact_file(archive, "predictions.jsonl").splitlines():
@@ -166,19 +185,25 @@ def _frozen_q(publication, selected_games):
         seen.add(key)
         if key[0] in selected_games:
             by_pre[key] = record
-    if len(seen) != HISTORICAL_POPULATION["pres"]:
-        raise ValueError(f"冻结 Q PRE 数量不符：实际 {len(seen)}，预期 {HISTORICAL_POPULATION['pres']}")
-    return by_pre
+    expected_count = EPOCH35_PRE_COUNT if epoch35_q else HISTORICAL_POPULATION["pres"]
+    if len(seen) != expected_count:
+        raise ValueError(f"冻结 Q PRE 数量不符：实际 {len(seen)}，预期 {expected_count}")
+    return by_pre, source
 
 
-def load_development(folds, *, build_samples=pre_samples, visit_game=None):
-    """按冻结名单读完整游戏，仅消费所请求折的 PRE 和 Q。"""
-    publication = open_artifact_envelope(
-        frozen.DEVELOPMENT, expected_artifact_type=frozen.PUBLICATION_TYPE,
-        expected_schema_version=frozen.PUBLICATION_VERSION,
-    )
+def development_population(folds, *, epoch35=False):
+    """从冻结 Publication 读取游戏、折和角色侧车联结所需身份。"""
+    if epoch35:
+        path, expected = EPOCH35_DEVELOPMENT, EPOCH35_PUBLICATION_DIGEST
+        kind, version = DEVELOPMENT_PUBLICATION_ARTIFACT_TYPE, DEVELOPMENT_PUBLICATION_SCHEMA_VERSION
+        split, counts = None, EPOCH35_FOLD_COUNTS
+    else:
+        path, expected = frozen.DEVELOPMENT, frozen.PUBLICATION_DIGEST
+        kind, version = frozen.PUBLICATION_TYPE, frozen.PUBLICATION_VERSION
+        split, counts = frozen.SPLIT_DIGEST, dict.fromkeys(DEVELOPMENT_FOLDS, EVALUATION_POPULATION["games"])
+    publication = open_artifact_envelope(path, expected_artifact_type=kind, expected_schema_version=version)
     pm = publication.manifest
-    if publication.manifest_digest != frozen.PUBLICATION_DIGEST or pm["split_manifest_digest"] != frozen.SPLIT_DIGEST:
+    if publication.manifest_digest != expected or pm.get("split_manifest_digest") != split:
         raise ValueError("Development Publication 或 Split 身份不符")
     fold_record = json.loads(read_artifact_file(publication, "public/development_fold_manifest.json"))
     fold_games = {
@@ -186,21 +211,26 @@ def load_development(folds, *, build_samples=pre_samples, visit_game=None):
         for fold in fold_record["folds"]
     }
     if ({fold: len(ids) for fold, ids in fold_games.items()}
-            != dict.fromkeys(DEVELOPMENT_FOLDS, EVALUATION_POPULATION["games"])
+            != counts
             or fold_record["manifest_digest"] != pm["development_fold_manifest_digest"]):
         raise ValueError("冻结 Development Fold 名单不符")
     selected_folds = {fold: fold_games[fold] for fold in folds}
     fold_by_game = {game_id: fold for fold, ids in selected_folds.items() for game_id in ids}
     selected_games = set(fold_by_game)
     members = {game["game_id"]: game for game in pm["development_games"] if game["game_id"] in selected_games}
-    by_pre = _frozen_q(pm, selected_games)
+    if set(members) != selected_games or len(fold_by_game) != sum(map(len, selected_folds.values())):
+        raise ValueError("Development Fold 与 Publication 成员不符")
+    return publication, selected_folds, fold_by_game, members
+
+
+def iter_development_games(publication, members, fold_by_game):
     game_ids = tuple(members)
-    rows, teams = [], None
+    teams = None
     for offset in range(0, len(game_ids), 120):
         batch_ids = game_ids[offset:offset + 120]
         batch = open_development_input(
-            frozen.DEVELOPMENT, expected_publication_digest=frozen.PUBLICATION_DIGEST,
-            expected_split_digest=frozen.SPLIT_DIGEST, game_ids=batch_ids,
+            publication.path, expected_publication_digest=publication.manifest_digest,
+            expected_split_digest=publication.manifest.get("split_manifest_digest"), game_ids=batch_ids,
         )
         if batch.public_view.game_ids != batch_ids:
             raise ValueError("Development 批次与冻结成员名单不符")
@@ -213,29 +243,68 @@ def load_development(folds, *, build_samples=pre_samples, visit_game=None):
             member = members[game.game_id]
             if game.bundle_digest != member["bundle_digest"] or not member["attempt_id"]:
                 raise ValueError(f"游戏尝试或 Bundle 身份不符：{game.game_id}")
-            wolves = teams[game.game_id, game.bundle_digest]
-            if visit_game is not None:
-                visit_game(fold_by_game[game.game_id], game, wolves,
-                           publication_digest=publication.manifest_digest, attempt_id=member["attempt_id"])
-            reports = {report.observation_id: report for report in game.belief_observations}
-            if len(reports) != len(game.belief_observations):
-                raise ValueError(f"原始报告重复：{game.game_id}")
-            for pre in game.authoritative_pre_prefixes:
-                if pre.current_speaker not in wolves or pre.public_temporal_state.phase.value not in SPEECH_PHASES:
-                    continue
-                key = game.game_id, pre.boundary_id
-                q_record = by_pre.pop(key, None)
-                if q_record is None:
-                    raise ValueError(f"合法狼人发言 PRE 缺少冻结 Q：{key}")
-                rows.extend(build_samples(pre, wolves, reports, q_record, attempt_id=member["attempt_id"]))
+            yield fold_by_game[game.game_id], game, teams[game.game_id, game.bundle_digest], member["attempt_id"]
+
+
+def wolf_speech_pres(game, wolves):
+    return (pre for pre in game.authoritative_pre_prefixes
+            if pre.current_speaker in wolves and pre.public_temporal_state.phase.value in SPEECH_PHASES)
+
+
+def load_development(folds, *, build_samples=pre_samples, visit_game=None, epoch35_q=None):
+    """按冻结名单读完整游戏，仅消费所请求折的 PRE 和 Q。"""
+    publication, selected_folds, fold_by_game, members = development_population(folds, epoch35=epoch35_q is not None)
+    pm = publication.manifest
+    by_pre, q_source = _frozen_q(pm, set(members), epoch35_q=epoch35_q)
+    rows = []
+    for fold, game, wolves, attempt_id in iter_development_games(publication, members, fold_by_game):
+        if visit_game is not None:
+            visit_game(fold, game, wolves, publication_digest=publication.manifest_digest, attempt_id=attempt_id)
+        reports = {report.observation_id: report for report in game.belief_observations}
+        if len(reports) != len(game.belief_observations):
+            raise ValueError(f"原始报告重复：{game.game_id}")
+        for pre in wolf_speech_pres(game, wolves):
+            key = game.game_id, pre.boundary_id
+            q_record = by_pre.pop(key, None)
+            if q_record is None:
+                raise ValueError(f"合法狼人发言 PRE 缺少冻结 Q：{key}")
+            rows.extend(build_samples(pre, wolves, reports, q_record, attempt_id=attempt_id))
     if by_pre:
         raise ValueError(f"所选折有 {len(by_pre)} 个 Q PRE 未匹配，首个为 {next(iter(by_pre))}")
     source = {
-        "publication_digest": publication.manifest_digest, "split_digest": pm["split_manifest_digest"],
-        "fold_manifest_digest": fold_record["manifest_digest"], "q_manifest_digest": frozen.Q_DIGEST,
-        "q_predictions_sha256": frozen.Q_SHA256,
+        "publication_digest": publication.manifest_digest, "split_digest": pm.get("split_manifest_digest"),
+        "fold_manifest_digest": pm["development_fold_manifest_digest"], **q_source,
     }
     return frozen.split_samples(rows, selected_folds), source
+
+
+def publish_epoch35_q(output, predictor):
+    from werewolf.observer_dtrs.epoch35_capsule import CHECKPOINT_DIGEST, TRAINED_MAX_DAY
+
+    publication, _, fold_by_game, members = development_population(DEVELOPMENT_FOLDS, epoch35=True)
+    records, counts = [], Counter()
+    for fold, game, wolves, attempt_id in iter_development_games(publication, members, fold_by_game):
+        for pre in wolf_speech_pres(game, wolves):
+            prediction = predictor.predict(pre)
+            records.append({**{name: getattr(pre, name) for name in PRE_IDENTITY}, "fold": fold,
+                            "attempt_id": attempt_id, "q": prediction.probabilities,
+                            "plan_digest": prediction.plan_digest, "token_count": prediction.token_count,
+                            "max_public_day": pre.maximum_public_day,
+                            "outside_training_day_domain": pre.maximum_public_day > TRAINED_MAX_DAY})
+            counts[fold] += 1
+    if sum(counts[fold] for fold in SELECTION_FOLDS) != 4654 or counts[EVALUATION_FOLD] != 1181:
+        raise ValueError(f"Epoch 35 Q 预测人口不符：{dict(counts)}")
+    pm = publication.manifest
+    return publish_artifact(output, manifest_fields={
+        "artifact_type": frozen.Q_TYPE, "schema_version": frozen.Q_TYPE,
+        "publication_digest": publication.manifest_digest, "split_digest": None,
+        "fold_manifest_digest": pm["development_fold_manifest_digest"],
+        "development_game_set_digest": pm["development_game_set_digest"],
+        "collection_identity_digest": pm["collection_identity_digest"],
+        "role_sidecar_digest": pm["role_sidecar_digest"], "checkpoint_digest": CHECKPOINT_DIGEST,
+        "capsule_digest": predictor.identity["capsule_digest"], "inference": predictor.identity,
+        "row_and_column_seat_order": frozen.PLAYER_IDS, "counts": {str(k): v for k, v in counts.items()},
+    }, files={"predictions.jsonl": canonical_jsonl_bytes(records)})
 
 
 def population(rows):

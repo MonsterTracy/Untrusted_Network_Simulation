@@ -310,7 +310,7 @@ def paired_intervals(rows, evaluations, *, pairs=None):
     return intervals
 
 
-def run_development(partitions, m1_parameters):
+def run_development(partitions, m1_parameters=None):
     # 只将开发训练折交给选择和嵌套折外拟合。
     selection_folds = team_event.SELECTION_FOLDS
     train = {fold: partitions[fold] for fold in selection_folds}
@@ -323,7 +323,8 @@ def run_development(partitions, m1_parameters):
     evaluation, scores = {}, {}
     for method, model in models.items():
         evaluation[method], scores[method] = evaluate_predictions(held, model=model)
-    evaluation["frozen_m1"], _ = evaluate_predictions(held, m1_parameters=m1_parameters)
+    if m1_parameters is not None:
+        evaluation["frozen_m1"], _ = evaluate_predictions(held, m1_parameters=m1_parameters)
     results = {"selection": selection, "outer_selection": outer_selection, "oof_records": len(oof),
                "fold4_evaluation": evaluation, "fold4_paired_bootstrap": paired_intervals(held, scores)}
     return {"selected_method": selection["selected_method"], "models": models}, results, oof
@@ -420,24 +421,54 @@ def publish_observer_shared():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--observer-shared", action="store_true", help="只拟合并评价观察者共享 ToM 对照")
-    if parser.parse_args().observer_shared:
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--observer-shared", action="store_true", help="只拟合并评价观察者共享 ToM 对照")
+    mode.add_argument("--epoch35-capsule", type=Path, help="生成独立1500局校准人口的Q")
+    mode.add_argument("--epoch35-q", type=Path, help="在新冻结Q上拟合E1")
+    parser.add_argument("--capsule-digest")
+    parser.add_argument("--q-digest")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    if args.epoch35_capsule:
+        if not args.capsule_digest or not args.output or args.q_digest:
+            parser.error("--epoch35-capsule requires --capsule-digest and --output")
+        if os.path.lexists(args.output):
+            raise FileExistsError(args.output)
+        import torch
+        from werewolf.observer_dtrs.epoch35_capsule import Epoch35CapsulePredictor
+
+        torch.set_num_threads(1)
+        predictor = Epoch35CapsulePredictor(args.epoch35_capsule, expected_manifest_digest=args.capsule_digest)
+        artifact = team_event.publish_epoch35_q(args.output, predictor)
+        print(json.dumps({"path": str(artifact.path), "manifest_digest": artifact.manifest_digest,
+                          "counts": artifact.manifest["counts"]}), flush=True)
+        return
+    if args.epoch35_q:
+        if not args.q_digest or not args.output or args.capsule_digest:
+            parser.error("--epoch35-q requires --q-digest and --output")
+    elif any((args.output, args.q_digest, args.capsule_digest)):
+        parser.error("explicit output and digests require an Epoch 35 input")
+    if args.observer_shared:
         publish_observer_shared()
         return
-    if os.path.lexists(DESTINATION):
-        raise FileExistsError(f"已有报告状态概率 Artifact：{DESTINATION}")
-    m1 = report_event.open_fitted_models()
-    partitions, lineage = team_event.load_development(team_event.DEVELOPMENT_FOLDS, build_samples=pre_samples)
-    if lineage["fold_manifest_digest"] != m1["development_fold_manifest_digest"]:
+    destination = args.output if args.epoch35_q else DESTINATION
+    if os.path.lexists(destination):
+        raise FileExistsError(f"已有报告状态概率 Artifact：{destination}")
+    input_options = {"epoch35_q": (args.epoch35_q, args.q_digest)} if args.epoch35_q else {}
+    m1 = None if args.epoch35_q else report_event.open_fitted_models()
+    partitions, lineage = team_event.load_development(team_event.DEVELOPMENT_FOLDS, build_samples=pre_samples,
+                                                        **input_options)
+    if m1 is not None and lineage["fold_manifest_digest"] != m1["development_fold_manifest_digest"]:
         raise ValueError("Development Fold 名单与冻结 M1 来源不符")
     overall = population([row for rows in partitions.values() for row in rows])
-    differences = historical_population_check(overall)
+    differences = None if args.epoch35_q else historical_population_check(overall)
     print(json.dumps({"stage": "development_loaded", "population": overall,
                       "historical_population_differences": differences}, ensure_ascii=False), flush=True)
     with threadpool_limits(limits=1, user_api="blas"):
-        models, results, oof = run_development(partitions, m1["models"]["M1"])
+        models, results, oof = run_development(partitions, m1["models"]["M1"] if m1 is not None else None)
 
-    lineage = {**lineage, "frozen_m1_digest": report_event.FIT_DIGEST, "source": execution_source()}
+    lineage = {**lineage, "frozen_m1_digest": report_event.FIT_DIGEST if m1 is not None else None,
+               "source": execution_source()}
     results.update({
         **lineage, "scope": "development_internal_fixed_final_tom", "target": "successful_raw_report_state",
         "population": overall, "historical_population_differences": differences,
@@ -452,12 +483,12 @@ def main():
                                    "seed": frozen.BOOTSTRAP_SEED, "replicates": BOOTSTRAP_REPLICATES}},
         "runtime": {"python": platform.python_version(), "numpy": np.__version__, "scipy": scipy.__version__},
     })
-    artifact = publish_artifact(DESTINATION, manifest_fields={
+    artifact = publish_artifact(destination, manifest_fields={
         "artifact_type": probability.ARTIFACT_TYPE, "schema_version": probability.ARTIFACT_TYPE,
-        "artifact_identity": DESTINATION.name, **lineage,
+        "artifact_identity": destination.name, **lineage,
     }, files={"models.json": canonical_json_bytes(models), "results.json": canonical_json_bytes(results),
               "oof_predictions.jsonl": canonical_jsonl_bytes(oof)})
-    print(json.dumps({"path": str(DESTINATION), "manifest_digest": artifact.manifest_digest,
+    print(json.dumps({"path": str(destination), "manifest_digest": artifact.manifest_digest,
                       "selected_method": models["selected_method"], "oof_records": len(oof)}), flush=True)
 
 

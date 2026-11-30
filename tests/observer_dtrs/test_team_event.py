@@ -121,7 +121,8 @@ def mocked_development(monkeypatch):
         "development_fold_manifest_digest": "fold-digest",
         "development_game_set_digest": "game-set", "collection_identity_digest": "collection",
     }
-    pub = SimpleNamespace(manifest_digest=study.frozen.PUBLICATION_DIGEST, manifest=manifest)
+    pub = SimpleNamespace(path=study.frozen.DEVELOPMENT, manifest_digest=study.frozen.PUBLICATION_DIGEST,
+                          manifest=manifest)
     q_manifest = {
         "publication_digest": pub.manifest_digest, "split_digest": manifest["split_manifest_digest"],
         "development_game_set_digest": "game-set", "collection_identity_digest": "collection",
