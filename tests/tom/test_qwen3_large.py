@@ -65,6 +65,46 @@ def test_large_native_graph_and_measured_parameters(model):
                    for module in model.transformer.modules())
 
 
+def test_epoch35_capsule_uses_native_weights_and_extends_temporal(model, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from tests.observer_dtrs.conftest import prefix_for
+    from werewolf import artifact_io
+    from werewolf.artifact_io.tensor_state import encode_tensor_container
+    from werewolf.observer_dtrs import epoch35_capsule as capsule
+    from werewolf.tom import makto
+    from werewolf.tom.dataset import tensorize_public_pre
+    from werewolf.tom.state import model_tensor_values
+
+    parent = capsule.TRAINING_TEMPORAL_PARENT
+    training = publish_temporal(tmp_path / "training", 5, parent)
+    temporal = TemporalCodeProvider.explicit(training.path, parent)
+    descriptor, payload = encode_tensor_container(model_tensor_values(model), payload_path="model.bin")
+    assert len(temporal.day) == 6 and capsule.MAX_DAY == 256
+    monkeypatch.setattr(capsule, "TRAINING_TEMPORAL_DIGEST", training.manifest_digest)
+    monkeypatch.setattr(capsule, "MODEL_SHA256", artifact_io.sha256_bytes(payload))
+    checkpoint = SimpleNamespace(manifest_digest=capsule.CHECKPOINT_DIGEST, manifest={
+        "binding": {"temporal_artifact_digest": training.manifest_digest, "protocol": {"initialization_seed": 17}},
+        "containers": {"model": descriptor},
+    })
+    monkeypatch.setattr(makto, "_open_epoch35_checkpoint", lambda path: checkpoint)
+    monkeypatch.setattr(artifact_io, "read_artifact_file", lambda envelope, name: payload)
+    artifact = capsule.compile_epoch35_capsule("checkpoint", training.path, tmp_path / "capsule")
+    predictor = capsule.Epoch35CapsulePredictor(artifact.path, expected_manifest_digest=artifact.manifest_digest)
+    extended = predictor._model.temporal
+    assert extended.day.shape == (257, 128)
+    assert temporal.day.tobytes() == extended.day[:6].tobytes()
+    assert temporal.phase.tobytes() == extended.phase.tobytes()
+    assert not (extended.day[5] == extended.day[6]).all()
+    pre = prefix_for()
+    _, tensors = tensorize_public_pre(pre, ExperimentCapacity(1024))
+    model.eval()
+    with torch.inference_mode():
+        expected = model(**{name: a.unsqueeze(0) for name, a in tensors.kwargs().items()})[0].exp()
+    actual = torch.tensor(predictor.predict(pre).probabilities)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 def test_large_temporal_zero_extension_preserves_original_code(model, example):
     temporal, sample, _ = example
     original_day, original_phase = temporal.day.tobytes(), temporal.phase.tobytes()
