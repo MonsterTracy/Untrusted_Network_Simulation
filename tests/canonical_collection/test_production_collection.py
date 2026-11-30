@@ -107,7 +107,8 @@ def test_runtime_factory_is_never_called_before_durable_claim(tmp_path):
         )
 
 
-def test_online_stop_preserves_current_terminal_and_resume_uses_next_seed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("historical", (False, True))
+def test_online_stop_preserves_current_terminal_and_resume_uses_next_seed(tmp_path, monkeypatch, historical):
     from types import SimpleNamespace
 
     from werewolf.artifact_io import canonical_json_bytes, sha256_bytes
@@ -119,10 +120,16 @@ def test_online_stop_preserves_current_terminal_and_resume_uses_next_seed(tmp_pa
         "speech_method_sha256": sha256_bytes(canonical_json_bytes(method))})
     destination, stop = tmp_path / "collection", tmp_path / "stop"
     calls = []
+    scenes = [{"seed": seed, "roles": [f"roles-{seed}"], "seat_profiles": [f"profile-{seed}"]}
+              for seed in plan.ordered_seed_pool] if historical else None
     monkeypatch.setattr(production_runtime, "classic7_full_game_replay_executor", lambda _: None)
 
-    def factory(*, plan, claim):
+    def factory(*, plan, claim, **assignment):
         calls.append(claim.seed)
+        if historical:
+            assert assignment == {name: scenes[claim.ordinal][name] for name in ("roles", "seat_profiles")}
+        else:
+            assert assignment == {}
         _, _, evidence, replay = _fixture(plan, claim, game_id=f"game-{claim.ordinal:03d}")
 
         def run():
@@ -134,7 +141,7 @@ def test_online_stop_preserves_current_terminal_and_resume_uses_next_seed(tmp_pa
     def execute(*, resume=False):
         return execute_three_way_games(plan=plan, destination=destination, runtime_factory=factory,
                                        policy_factory=lambda **_: None, method=method, stop_file=stop,
-                                       resume=resume).ledger_state
+                                       resume=resume, scenarios=scenes).ledger_state
 
     stop.touch()
     empty = execute()

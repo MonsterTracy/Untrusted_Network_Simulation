@@ -16,6 +16,7 @@ from werewolf.observer_dtrs.probabilities import ProbabilityMatrix
 from werewolf.strategy.counterfactual_tom import derive_public_phase_speaker_order
 from werewolf.structured_history import StructuredTokenDescriptor, StructuredTokenPlan, plan_public_history
 from werewolf.tom.evaluation import predict_structured_observers
+from werewolf.observer_dtrs.epoch35_capsule import Epoch35CapsulePredictor
 from werewolf.tom.final_capacity import derived_capacity, validate_final_pre
 
 
@@ -145,6 +146,10 @@ class SpeechConsequencePredictor(CapsulePredictor):
                 "model_input_digest": digest, "reused_selected_prediction": matched, "q": q}
 
 
+class Epoch35SpeechConsequencePredictor(SpeechConsequencePredictor, Epoch35CapsulePredictor):
+    """复用原 E3 公共历史及后果接口，使用 Epoch 35 的冻结推理图。"""
+
+
 @dataclass(frozen=True)
 class Exposure:
     observers: dict
@@ -165,15 +170,18 @@ def current_exposure(pre, known_wolf_ids, matrix, model):
     return tuple(context for context, _ in panel), _exposure(panel, model)
 
 
-def consequence_exposure(contexts, plan, matrix, model):
+def consequence_features(contexts, plan, matrix):
     first = contexts[0]
     if ((plan.game_id, plan.parent_boundary_id, plan.parent_prefix_digest)
             != (first.game_id, first.boundary_id, first.prefix_digest)
             or (matrix.game_id, matrix.prefix_digest) != (plan.game_id, plan.token_plan.prefix_digest)):
         raise ValueError("假设 Q 与父 PRE 或候选计划不一致")
-    panel = [(ctx, probability.observer_report_features(ctx, matrix.values[PLAYER_IDS.index(ctx.observer_id)]))
-             for ctx in contexts]
-    return _exposure(panel, model)
+    return [(ctx, probability.observer_report_features(ctx, matrix.values[PLAYER_IDS.index(ctx.observer_id)]))
+            for ctx in contexts]
+
+
+def consequence_exposure(contexts, plan, matrix, model):
+    return _exposure(consequence_features(contexts, plan, matrix), model)
 
 
 def social_values(current, updated):

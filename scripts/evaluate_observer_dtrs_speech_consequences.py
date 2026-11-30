@@ -40,6 +40,7 @@ from werewolf.development_publication import open_role_sidecar  # noqa: E402
 from werewolf.observer_dtrs import report_state_probability as probability  # noqa: E402
 from werewolf.observer_dtrs import report_state_decision as report_decision  # noqa: E402
 from werewolf.observer_dtrs import speech_consequences as consequences  # noqa: E402
+from werewolf.observer_dtrs import matrix_planner  # noqa: E402
 from werewolf.observer_dtrs.speech_candidates import SPEECH_FUNCTIONS, parse_speech_candidates  # noqa: E402
 from werewolf.runtime_config import normalize_runtime_config  # noqa: E402
 from werewolf.speech import realization  # noqa: E402
@@ -462,7 +463,8 @@ class ReplayRecord:
         return self.game_id, self.data["boundary_id"]
 
 
-def replay_speech(game, pre, team, reports, current_q, model, *, attempt_id, predictor, schedule_only=False):
+def replay_speech(game, pre, team, reports, current_q, model, *, attempt_id, predictor, schedule_only=False,
+                  teammate_head=None):
     contexts, current = consequences.current_exposure(pre, team, current_q, model)
     speech, annotation = game.realized_speech(pre)
     order = consequences.derive_public_phase_speaker_order(pre)
@@ -492,6 +494,10 @@ def replay_speech(game, pre, team, reports, current_q, model, *, attempt_id, pre
     updated = consequences.consequence_exposure(contexts, plan, forecast.matrix, model)
     record.update(status="predicted", current_exposure=asdict(current),
                   prediction=consequences.forecast_record(plan, forecast, updated, current))
+    if teammate_head is not None:
+        features = consequences.consequence_features(contexts, plan, forecast.matrix)
+        record["prediction"]["four_state_diagnostics"] = matrix_planner.post_diagnostics(
+            features, updated.observers, teammate_head)
     if followup is None:
         return ReplayRecord(record)
 
@@ -532,7 +538,7 @@ def replay_speech(game, pre, team, reports, current_q, model, *, attempt_id, pre
     return ReplayRecord(record)
 
 
-def evaluate_factual(model, predictor, *, schedule_only=False):
+def evaluate_factual(model, predictor, *, schedule_only=False, epoch35_q=None, teammate_head=None):
     current_game = None
 
     def visit_game(fold, game, team, *, publication_digest, attempt_id):
@@ -542,10 +548,11 @@ def evaluate_factual(model, predictor, *, schedule_only=False):
     def build_samples(pre, team, reports, q_record, *, attempt_id):
         q = development.bind_q(pre, q_record)
         return (replay_speech(current_game, pre, team, reports, q, model, attempt_id=attempt_id, predictor=predictor,
-                              schedule_only=schedule_only),)
+                              schedule_only=schedule_only, teammate_head=teammate_head),)
 
+    options = {"epoch35_q": epoch35_q} if epoch35_q else {}
     parts, lineage = development.load_development((development.EVALUATION_FOLD,),
-                                                  build_samples=build_samples, visit_game=visit_game)
+                                                  build_samples=build_samples, visit_game=visit_game, **options)
     return [row.data for row in parts[development.EVALUATION_FOLD]], lineage
 
 
@@ -639,6 +646,20 @@ def load_probability_model(path, publication):
                    "method": model["method"], "lambda": model["lambda"]}
 
 
+def load_epoch35_probability_model(path, *, expected_digest, capsule_digest):
+    archive = open_artifact_envelope(path, expected_artifact_type=probability.ARTIFACT_TYPE,
+                                     expected_schema_version=probability.ARTIFACT_TYPE)
+    m = archive.manifest
+    if (archive.manifest_digest != expected_digest or m["capsule_digest"] != capsule_digest
+            or m["publication_digest"] != development.EPOCH35_PUBLICATION_DIGEST):
+        raise ValueError("Epoch 35 Capsule、E1 或校准人口来源不符")
+    model = probability.load_development_model(path)
+    fields = ("publication_digest", "split_digest", "fold_manifest_digest", "q_manifest_digest",
+              "q_predictions_sha256", "capsule_digest")
+    return model, {**{name: m[name] for name in fields}, "probability_manifest_digest": archive.manifest_digest,
+                   "method": model["method"], "lambda": model["lambda"]}
+
+
 def verify_factual_population(rows, lineage):
     archive = open_artifact_envelope(DESTINATIONS["factual"], expected_artifact_type=ARTIFACT_TYPE,
                                      expected_schema_version=ARTIFACT_TYPE)
@@ -688,6 +709,12 @@ def main(argv=None):
         command.add_argument("--capsule", type=Path, required=True)
         command.add_argument("--capsule-digest", required=True)
         command.add_argument("--probability-artifact", type=Path, default=probability_study.DESTINATION)
+    schedule.add_argument("--epoch35-q", type=Path)
+    schedule.add_argument("--q-digest")
+    schedule.add_argument("--probability-digest")
+    schedule.add_argument("--teammate-artifact", type=Path)
+    schedule.add_argument("--teammate-digest")
+    schedule.add_argument("--output", type=Path)
     candidates.add_argument("--candidate-jsonl", type=Path, required=True)
     candidates.add_argument("--runtime-config", type=Path, required=True)
     action_space.add_argument("--candidate-jsonl", type=Path, required=True)
@@ -698,6 +725,44 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     started = perf_counter()
+    epoch35 = args.mode == "schedule-only" and args.epoch35_q is not None
+    if args.mode == "schedule-only":
+        explicit = (args.epoch35_q, args.q_digest, args.probability_digest, args.teammate_artifact,
+                    args.teammate_digest, args.output)
+        if any(explicit) and not all(explicit):
+            parser.error("Epoch 35 replay requires Q and its digest, an E1 digest, teammate path/digest and --output")
+    if epoch35:
+        if args.output.exists() or args.output.is_symlink():
+            raise FileExistsError(args.output)
+        torch.set_num_threads(1)
+        predictor = consequences.Epoch35SpeechConsequencePredictor(
+            args.capsule, expected_manifest_digest=args.capsule_digest)
+        model, probability_source = load_epoch35_probability_model(
+            args.probability_artifact, expected_digest=args.probability_digest, capsule_digest=args.capsule_digest)
+        if probability_source["q_manifest_digest"] != args.q_digest:
+            raise ValueError("Epoch 35 回放 Q 不是 E1 校准时使用的 Q")
+        head = matrix_planner.epoch35_teammate(
+            args.teammate_artifact, expected_digest=args.teammate_digest,
+            e1_digest=args.probability_digest, capsule_digest=args.capsule_digest)
+        rows, development_source = evaluate_factual(model, predictor, schedule_only=True,
+                                                   epoch35_q=(args.epoch35_q, args.q_digest), teammate_head=head)
+        lineage = {"probability_source": probability_source, "final_tom": predictor.identity,
+                   "teammate_manifest_digest": args.teammate_digest}
+        results = {"scope": "epoch35_calibration_fold4_factual_replay", "source": development_source,
+                   "final_tom_training_population": {"games": 4500, "validation_games": 300,
+                                                     "publication_digest": frozen.PUBLICATION_DIGEST},
+                   "primary_metric": "team_brier", "elapsed_seconds": perf_counter() - started,
+                   **summarize_factual(rows, schedule_only=True)}
+        sources = (Path(__file__).resolve(), Path(consequences.__file__).resolve(),
+                   Path(probability.__file__).resolve(), Path(matrix_planner.__file__).resolve())
+        result = publish_artifact(args.output, manifest_fields={
+            "artifact_type": ARTIFACT_TYPE, "schema_version": ARTIFACT_TYPE, "artifact_identity": args.output.name,
+            "mode": "schedule-only", **lineage,
+            "source_sha256": {str(path.relative_to(ROOT)): sha256_bytes(path.read_bytes()) for path in sources},
+        }, files={"results.json": canonical_json_bytes({**lineage, **results}), "records.jsonl": canonical_jsonl_bytes(rows)})
+        print(json.dumps({"path": str(result.path), "manifest_digest": result.manifest_digest, "records": len(rows),
+                          "elapsed_seconds": results["elapsed_seconds"]}), flush=True)
+        return
     destination = DESTINATIONS[args.mode]
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"已有发言后果评价产物：{destination}")

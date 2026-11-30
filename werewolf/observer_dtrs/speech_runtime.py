@@ -654,7 +654,8 @@ def evaluate_conditioned_pool(pre, team, q, model, *, actor, observation, genera
 class CognitionConditionedSpeechPolicy:
     """整局固定认知条件，只在狼人发言处执行原生计划及社会价值选择。"""
 
-    def __init__(self, *, agents, predictor, model, rule, arm, record_evidence, matrix_head=None, optimize=True):
+    def __init__(self, *, agents, predictor, model, rule, arm, record_evidence, matrix_head=None,
+                 matrix_thresholds=None, optimize=True):
         from werewolf.observer_dtrs import matrix_planner
 
         arms = CONDITIONED_SPEECH_ARMS if matrix_head is None else matrix_planner.ARMS
@@ -662,6 +663,7 @@ class CognitionConditionedSpeechPolicy:
             raise ValueError('未知的条件发言实验臂')
         self._arm = arm
         self._matrix_head = matrix_head
+        self._matrix_thresholds = matrix_thresholds
         self._optimize = optimize
         self._agents = tuple(agents)
         self._predictor = predictor
@@ -694,6 +696,11 @@ class CognitionConditionedSpeechPolicy:
             actor = self._agents[seat - 1]
             audit['stage'] = 'current_final_tom'
             prediction = self._predictor.predict(pre)
+            if self._matrix_thresholds is not None:
+                from werewolf.observer_dtrs.epoch35_capsule import TRAINED_MAX_DAY
+
+                audit["max_public_day"] = pre.maximum_public_day
+                audit["outside_training_day_domain"] = pre.maximum_public_day > TRAINED_MAX_DAY
             q = ProbabilityMatrix(prediction.game_id, prediction.boundary_id, prediction.prefix_digest,
                                   prediction.probabilities)
             audit['stage'] = 'cognition'
@@ -703,7 +710,8 @@ class CognitionConditionedSpeechPolicy:
                 alive = features[0][0].alive_wolf_ids
                 base = probability.predict_observers(features, self._model)
                 panel = matrix_planner.report_panel(features, base, self._matrix_head)
-                allowed = matrix_planner.permissions(panel, double=len(alive) == 2, arm=self._arm)
+                allowed = matrix_planner.permissions(panel, double=len(alive) == 2, arm=self._arm,
+                                                     thresholds=self._matrix_thresholds)
                 snapshot = freeze_discussion_candidates(observation)
                 table = matrix_planner.build_tasks(pre, alive, panel, snapshot)
                 active = matrix_planner.active_tasks(table, allowed)

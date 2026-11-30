@@ -251,8 +251,19 @@ def publish_plan(path, plan):
     return loaded
 
 
+def historical_scenarios(path):
+    from scripts.run_werewolf_baseline import _read_plan
+    from scripts.tom_gameplay_collection import BASELINE_PLAN_SHA256
+
+    parent = _read_plan(path)
+    if (parent["plan_sha256"] != BASELINE_PLAN_SHA256
+            or parent["runtime_config_sha256"] != sha256_bytes(RUNTIME.read_bytes())):
+        raise ValueError("须使用历史表 6 的冻结场景和相同原生运行配置")
+    return parent
+
+
 def run_campaign(campaign_path=None, *, resume=False, split_protocol_path=None, split_protocol_digest=None,
-                 storage_profile=None, online_policy=None, seed_namespace=None, stop_file=None):
+                 storage_profile=None, online_policy=None, seed_namespace=None, stop_file=None, baseline_plan=None):
     storage_profile = STORAGE if storage_profile is None else Path(storage_profile)
     root = cli._storage_root(storage_profile)
     campaign_path = campaign_path or root / "operator/collection_campaign.json"
@@ -261,9 +272,22 @@ def run_campaign(campaign_path=None, *, resume=False, split_protocol_path=None, 
         raise ValueError("在线策略逐个尝试固定种子；seed_pool_size 须等于 target_games")
     if seed_namespace is not None and (online_policy is None or not seed_namespace.strip()):
         raise ValueError("共享种子名称仅用于新的在线策略对照")
+    parent, scenarios = None, None
+    if baseline_plan is not None:
+        if online_policy is None or seed_namespace is not None:
+            raise ValueError("历史场景只支持在线策略，且已自带固定种子顺序")
+        parent = historical_scenarios(cli._artifact_path(root, baseline_plan))
+        scenarios = parent["scenarios"]
+        if len(scenarios) != campaign["seed_pool_size"]:
+            raise ValueError("Campaign 必须覆盖历史计划的全部场景")
     if stop_file is not None:
         stop_file = cli._artifact_path(root, stop_file)
     identity = campaign["collection_id"]
+    ordered_seeds = None
+    if scenarios is not None:
+        ordered_seeds = tuple(scene["seed"] for scene in scenarios)
+    elif online_policy is not None or not resume:
+        ordered_seeds = derive_seed_pool(seed_namespace or identity, campaign["seed_pool_size"])
     plan_path = cli._artifact_path(root, f"plans/{identity}.json")
     destination = cli._artifact_path(root, identity, "canonical")
     if resume:
@@ -287,6 +311,9 @@ def run_campaign(campaign_path=None, *, resume=False, split_protocol_path=None, 
         provenance["speech_method_sha256"] = sha256_bytes(canonical_json_bytes(method))
     if seed_namespace is not None:
         provenance["seed_namespace"] = seed_namespace
+    if parent is not None:
+        provenance["historical_scenario_plan_digest"] = parent["plan_sha256"]
+        provenance["seed_rule_identity"] = "frozen_table6_scenario_order"
     fields = plan_fields(campaign, head, provenance, split_protocol=split_protocol)
     if resume:
         for field, expected in fields.items():
@@ -295,7 +322,7 @@ def run_campaign(campaign_path=None, *, resume=False, split_protocol_path=None, 
                 raise ValueError(f"frozen Plan mismatch: {field}")
         if len(plan.ordered_seed_pool) != campaign["seed_pool_size"]:
             raise ValueError("frozen seed pool size mismatch")
-        if online_policy is not None and plan.ordered_seed_pool != derive_seed_pool(seed_namespace or identity, campaign["seed_pool_size"]):
+        if online_policy is not None and plan.ordered_seed_pool != ordered_seeds:
             raise ValueError("在线续跑种子顺序与冻结 Plan 不符")
         if any(seed in CALIBRATION_SEEDS for seed in plan.ordered_seed_pool):
             raise ValueError("frozen Plan contains calibration seeds")
@@ -303,8 +330,7 @@ def run_campaign(campaign_path=None, *, resume=False, split_protocol_path=None, 
     if clean_head() != head:
         raise ValueError("source revision changed during preflight")
     if not resume:
-        plan = construct_collection_plan(
-            ordered_seed_pool=derive_seed_pool(seed_namespace or identity, campaign["seed_pool_size"]), **fields)
+        plan = construct_collection_plan(ordered_seed_pool=ordered_seeds, **fields)
         plan = publish_plan(plan_path, validate_collection_plan(plan))
     print("USING EXISTING FROZEN COLLECTION PLAN" if resume else "COLLECTION PLAN FROZEN", flush=True)
     print("COLLECTION PREFLIGHT PASS", flush=True)
@@ -329,10 +355,18 @@ def run_campaign(campaign_path=None, *, resume=False, split_protocol_path=None, 
         config = cli._runtime(RUNTIME)
         if sha256_bytes(canonical_json_bytes(config)) != bound["runtime_config_sha256"]:
             raise ValueError("ToM+3WD runtime config differs from the frozen Collection Plan")
+        if parent is not None:
+            from scripts.run_werewolf_baseline import WOLF_PROFILE
+
+            profiles = config["agent_config"]["all_candidates"]
+            default = next(p for p in profiles if p["profile_name"] == parent["default_profile"])
+            # 历史狼席 Profile 的原生设置与默认 Profile 相同；发言方法由待执行策略接管。
+            profiles.append({**default, "profile_name": WOLF_PROFILE})
+        execution_options = {"scenarios": scenarios} if scenarios is not None else {}
         result = execute_three_way_games(plan=plan, destination=destination, policy_factory=policy_factory, method=method,
             runtime_factory=Classic7RuntimeFactory(runtime_config=config, backends=load_named_backends(config, max_retries=0),
                                                    configured_call_limit=int(bound["configured_call_limit"])),
-            stop_file=stop_file, resume=resume)
+            stop_file=stop_file, resume=resume, **execution_options)
         state = result.ledger_state
         stopped = stop_file is not None and len(state.claims) < len(plan.ordered_seed_pool) and not state.target_reached
         print(json.dumps({"path": str(result.collection_directory), "plan_digest": plan.plan_digest,

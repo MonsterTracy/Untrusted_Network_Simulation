@@ -27,7 +27,7 @@ from werewolf.interventions.online.records import validate_probe_lifecycle_recor
 
 
 def execute_three_way_games(*, plan, destination, runtime_factory, policy_factory, method,
-                            stop_file=None, resume=False):
+                            stop_file=None, resume=False, scenarios=None):
     """在固定种子上执行唯一的 ToM+3WD 策略并保留所有尝试。"""
     from werewolf.canonical_collection.attempt_ledger import CollectionSeedPoolExhausted, validate_attempt_ledger
     from werewolf.canonical_collection.collector import CollectionResult, _utc_now, collect
@@ -46,7 +46,13 @@ def execute_three_way_games(*, plan, destination, runtime_factory, policy_factor
         write_once(method_path, method_record)
 
     def with_policy(*, plan, claim):
-        runtime = runtime_factory(plan=plan, claim=claim)
+        assignment = {}
+        if scenarios is not None:
+            scene = scenarios[claim.ordinal]
+            if scene["seed"] != claim.seed:
+                raise ValueError("Canonical claim 与历史场景种子或顺序不符")
+            assignment = {"roles": scene["roles"], "seat_profiles": scene["seat_profiles"]}
+        runtime = runtime_factory(plan=plan, claim=claim, **assignment)
         evidence = dest / 'restricted' / 'speech-evidence' / claim.attempt_id
 
         def record(row):

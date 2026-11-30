@@ -311,6 +311,33 @@ def test_online_cli_passes_exact_delta_to_single_official_method(monkeypatch):
     assert factory.func is ThreeWaySpeechPolicy and sources['method'] == 'tom_3wd'
 
 
+def test_epoch35_online_cli_passes_frozen_thresholds_and_historical_parent(monkeypatch):
+    from scripts import evaluate_observer_dtrs_speech_consequences as replay
+    from werewolf.observer_dtrs import matrix_planner, speech_consequences
+
+    thresholds = ((.12, .83), (.2, .72))
+    monkeypatch.setattr(replay, "load_epoch35_probability_model",
+                        Mock(return_value=("new-e1", {"probability_manifest_digest": "e1"})))
+    monkeypatch.setattr(matrix_planner, "epoch35_teammate", Mock(return_value="new-head"))
+    monkeypatch.setattr(matrix_planner, "epoch35_thresholds", Mock(return_value=thresholds))
+    monkeypatch.setattr(speech_consequences, "Epoch35SpeechConsequencePredictor",
+                        Mock(return_value=SimpleNamespace(identity={"capsule_digest": "epoch-capsule"})))
+    campaign = Mock(return_value=0)
+    monkeypatch.setattr(collect_games, "run_campaign", campaign)
+    args = ["online-matrix", "--epoch35", "--arm", "3wd", "--campaign", "campaign.json",
+            "--baseline-plan", "werewolf-baseline/formal/scenarios.json",
+            "--capsule", "epoch35", "--capsule-digest", "epoch-capsule", "--probability-digest", "e1",
+            "--teammate-digest", "mate", "--six-risk-digest", "risk"]
+    assert study.main(args) == 0
+    kwargs = campaign.call_args.kwargs
+    assert str(kwargs["baseline_plan"]) == "werewolf-baseline/formal/scenarios.json"
+    assert kwargs["seed_namespace"] is None
+    factory, method = kwargs["online_policy"]
+    assert factory.keywords["matrix_thresholds"] == thresholds
+    assert (method["dual_thresholds"], method["single_thresholds"]) == thresholds
+    assert method["arm"] == "3wd" and method["six_risk_manifest_digest"] == "risk"
+
+
 def test_fixed_campaign_keeps_all_attempts_and_failure_evidence(tmp_path, monkeypatch):
     from werewolf import backends
     from werewolf.canonical_collection import production_runtime

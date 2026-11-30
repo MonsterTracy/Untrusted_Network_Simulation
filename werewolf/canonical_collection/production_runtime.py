@@ -140,6 +140,7 @@ class Classic7RuntimeFactory:
         plan: CollectionPlan,
         claim: AttemptClaim,
         roles=None,
+        seat_profiles=None,
         record_requests=False,
     ) -> _RecordedRuntime:
         game_id = (
@@ -156,6 +157,7 @@ class Classic7RuntimeFactory:
             log_save_path=None,
             random_seed=claim.seed,
             backends=wrapped_backends,
+            **({"seat_profiles": seat_profiles} if seat_profiles is not None else {}),
             **({"roles": roles} if roles is not None else {}),
         )
         belief_collector = PlayingAgentBeliefObservationCollector(

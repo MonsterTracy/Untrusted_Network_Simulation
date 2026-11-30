@@ -58,6 +58,33 @@ def frozen_inputs(teammate_path, risk_path, *, e1_digest):
     return teammate, head
 
 
+def epoch35_teammate(path, *, expected_digest, e1_digest, capsule_digest):
+    archive = open_artifact_envelope(path, expected_artifact_type=TEAMMATE_TYPE, expected_schema_version=TEAMMATE_TYPE)
+    if (archive.manifest_digest != expected_digest or archive.manifest["e1_manifest_digest"] != e1_digest
+            or archive.manifest["capsule_digest"] != capsule_digest):
+        raise ValueError("Epoch 35 条件头与冻结 E1 或 Capsule 来源不符")
+    head = json.loads(read_artifact_file(archive, "models.json"))["tom_conditioned"]
+    if tuple(head["features"]) != probability.FEATURES[:10]:
+        raise ValueError("Epoch 35 条件头特征不符")
+    return head
+
+
+def epoch35_thresholds(path, *, expected_digest, e1_digest, teammate_digest, capsule_digest):
+    archive = open_artifact_envelope(path, expected_artifact_type=RISK_TYPE, expected_schema_version=RISK_TYPE)
+    m = archive.manifest
+    if (archive.manifest_digest != expected_digest or m["e1_manifest_digest"] != e1_digest
+            or m["teammate_manifest_digest"] != teammate_digest or m["capsule_digest"] != capsule_digest):
+        raise ValueError("Epoch 35 风险规则与冻结概率来源不符")
+    result = json.loads(read_artifact_file(archive, "results.json"))
+    dual, single = result["selection"]["thresholds"], result["single_wolf"]["thresholds"]
+    if dual is None or single is None:
+        raise ValueError("Epoch 35 双狼或单狼三支规则不可行")
+    conflict = "both_negative_team_positive_commitment_conflict"
+    if any(result[scope]["shared_six_risk"][conflict]["records"] for scope in ("oof", "fold4")):
+        raise ValueError("Epoch 35 阈值出现 Self NEG、Mate NEG、Team POS 冲突，待科研审阅")
+    return tuple((point["beta"], point["alpha"]) for point in (dual, single))
+
+
 def report_panel(features, base, head):
     """四态细分保留 E1 自身及团队边际。单狼仅保留自身。"""
     if features[0][0].wolf_count == 1:
@@ -79,11 +106,12 @@ def post_diagnostics(features, observers, head):
     return {"V_s": self_safe, "V_m": mate_safe, "V_count": None if mate_safe is None else (self_safe + mate_safe) / 2}
 
 
-def permissions(panel, *, double, arm):
+def permissions(panel, *, double, arm, thresholds=None):
     """MAP 直接由四态 argmax 得到，不消费三支区域或许可。"""
     if arm not in ARMS:
         raise ValueError("未知矩阵实验臂")
-    beta, alpha = DUAL_THRESHOLDS if double else SINGLE_THRESHOLDS
+    dual, single = thresholds if thresholds is not None else (DUAL_THRESHOLDS, SINGLE_THRESHOLDS)
+    beta, alpha = dual if double else single
     objects = OBJECTS if double else OBJECTS[:1]
     permitted = set()
     for seat, row in panel.items():

@@ -392,7 +392,13 @@ def main(argv=None):
     conditioned.add_argument("--seed-namespace", required=True, help="两臂使用同一名称派生相同的有序种子")
     online_matrix = commands.add_parser("online-matrix", help="运行稀疏矩阵发言策略")
     online_matrix.add_argument("--arm", choices=matrix.ARMS, required=True)
-    online_matrix.add_argument("--seed-namespace", required=True)
+    matrix_population = online_matrix.add_mutually_exclusive_group(required=True)
+    matrix_population.add_argument("--seed-namespace")
+    matrix_population.add_argument("--baseline-plan", type=Path, help="继承历史表 6 的完整有序场景")
+    online_matrix.add_argument("--epoch35", action="store_true")
+    online_matrix.add_argument("--probability-digest")
+    online_matrix.add_argument("--teammate-digest")
+    online_matrix.add_argument("--six-risk-digest")
     online_matrix.add_argument("--stop-file", type=Path, help="文件出现后结案当前局，在下一个种子认领前退出")
     online_matrix.add_argument("--resume", action="store_true", help="旧进程退出后，仅续跑原 Plan 尚未认领的种子")
     matrix_diagnostic = commands.add_parser("diagnose-matrix", help="无 LLM 的固定 PRE 任务空间诊断")
@@ -428,6 +434,34 @@ def main(argv=None):
         command.add_argument("--campaign", type=Path, required=True, help="使用现有 Classic7 campaign JSON")
         command.add_argument("--storage-profile", type=Path, help="默认使用现有服务器科研数据目录")
     args = parser.parse_args(argv)
+
+    if args.mode == "online-matrix" and args.epoch35:
+        from scripts import collect_games
+
+        if args.arm != "3wd" or not all((args.probability_digest, args.teammate_digest, args.six_risk_digest)):
+            parser.error("Epoch 35 online migration requires Matrix-3WD and all three calibrated Artifact digests")
+        model, source = replay.load_epoch35_probability_model(
+            args.probability_artifact, expected_digest=args.probability_digest, capsule_digest=args.capsule_digest)
+        head = matrix.epoch35_teammate(args.teammate_artifact, expected_digest=args.teammate_digest,
+                                      e1_digest=args.probability_digest, capsule_digest=args.capsule_digest)
+        dual, single = matrix.epoch35_thresholds(
+            args.six_risk_artifact, expected_digest=args.six_risk_digest, e1_digest=args.probability_digest,
+            teammate_digest=args.teammate_digest, capsule_digest=args.capsule_digest)
+        torch.set_num_threads(1)
+        predictor = speech_consequences.Epoch35SpeechConsequencePredictor(
+            args.capsule, expected_manifest_digest=args.capsule_digest)
+        method = {"method": matrix.METHOD, "arm": args.arm, "seed_namespace": args.seed_namespace,
+                  "probability_source": source, "final_tom": predictor.identity,
+                  "teammate_manifest_digest": args.teammate_digest, "six_risk_manifest_digest": args.six_risk_digest,
+                  "dual_thresholds": dual, "single_thresholds": single}
+        factory = partial(CognitionConditionedSpeechPolicy, arm=args.arm, matrix_head=head, matrix_thresholds=(dual, single),
+                          model=model, rule=None, predictor=predictor)
+        return collect_games.run_campaign(args.campaign, storage_profile=args.storage_profile, online_policy=(factory, method),
+                                          seed_namespace=args.seed_namespace, baseline_plan=args.baseline_plan,
+                                          stop_file=args.stop_file, resume=args.resume)
+    if args.mode == "online-matrix" and any(
+            (args.baseline_plan, args.probability_digest, args.teammate_digest, args.six_risk_digest)):
+        parser.error("historical plan and recalibrated Artifact digests require --epoch35")
 
     if args.mode == "matrix-candidates":
         from scripts import observer_dtrs_matrix_candidates as fixed
