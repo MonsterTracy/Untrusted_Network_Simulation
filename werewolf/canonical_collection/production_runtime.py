@@ -152,7 +152,7 @@ class Classic7RuntimeFactory:
             record_requests=record_requests,
         )
         wrapped_backends = audited_backends(self._backends, audit)
-        env, agents, roles, _profiles = build_runtime(
+        env, agents, assigned_roles, assigned_profiles = build_runtime(
             deepcopy(self._raw_config),
             log_save_path=None,
             random_seed=claim.seed,
@@ -160,6 +160,9 @@ class Classic7RuntimeFactory:
             **({"seat_profiles": seat_profiles} if seat_profiles is not None else {}),
             **({"roles": roles} if roles is not None else {}),
         )
+        if seat_profiles is not None and (roles is None or tuple(assigned_roles) != tuple(roles)
+                                          or tuple(assigned_profiles) != tuple(seat_profiles)):
+            raise ValueError("Runtime 显式角色或席位 Profile 与父场景不符")
         belief_collector = PlayingAgentBeliefObservationCollector(
             plan=plan,
             reporter=PlayingAgentBeliefReporter(audit_hook=audit),
@@ -177,7 +180,7 @@ class Classic7RuntimeFactory:
         return _RecordedRuntime(
             env=env,
             agents=agents,
-            roles=roles,
+            roles=assigned_roles,
             recorder=recorder,
             call_audit=audit,
             replay_executor=replay,

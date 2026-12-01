@@ -395,6 +395,7 @@ def main(argv=None):
     matrix_population = online_matrix.add_mutually_exclusive_group(required=True)
     matrix_population.add_argument("--seed-namespace")
     matrix_population.add_argument("--baseline-plan", type=Path, help="继承历史表 6 的完整有序场景")
+    online_matrix.add_argument("--rerun-original", action="store_true", help="仅重运行 Epoch 35 正式实验的 51 个指定场景")
     online_matrix.add_argument("--epoch35", action="store_true")
     online_matrix.add_argument("--probability-digest")
     online_matrix.add_argument("--teammate-digest")
@@ -435,6 +436,8 @@ def main(argv=None):
         command.add_argument("--storage-profile", type=Path, help="默认使用现有服务器科研数据目录")
     args = parser.parse_args(argv)
 
+    if args.mode == "online-matrix" and args.rerun_original and not (args.epoch35 and args.baseline_plan):
+        parser.error("--rerun-original requires --epoch35 and --baseline-plan")
     if args.mode == "online-matrix" and args.epoch35:
         from scripts import collect_games
 
@@ -456,9 +459,10 @@ def main(argv=None):
                   "dual_thresholds": dual, "single_thresholds": single}
         factory = partial(CognitionConditionedSpeechPolicy, arm=args.arm, matrix_head=head, matrix_thresholds=(dual, single),
                           model=model, rule=None, predictor=predictor)
+        rerun_options = {"rerun_original": True} if args.rerun_original else {}
         return collect_games.run_campaign(args.campaign, storage_profile=args.storage_profile, online_policy=(factory, method),
                                           seed_namespace=args.seed_namespace, baseline_plan=args.baseline_plan,
-                                          stop_file=args.stop_file, resume=args.resume)
+                                          stop_file=args.stop_file, resume=args.resume, **rerun_options)
     if args.mode == "online-matrix" and any(
             (args.baseline_plan, args.probability_digest, args.teammate_digest, args.six_risk_digest)):
         parser.error("historical plan and recalibrated Artifact digests require --epoch35")

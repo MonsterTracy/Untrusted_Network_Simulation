@@ -263,7 +263,8 @@ def historical_scenarios(path):
 
 
 def run_campaign(campaign_path=None, *, resume=False, split_protocol_path=None, split_protocol_digest=None,
-                 storage_profile=None, online_policy=None, seed_namespace=None, stop_file=None, baseline_plan=None):
+                 storage_profile=None, online_policy=None, seed_namespace=None, stop_file=None, baseline_plan=None,
+                 rerun_original=False):
     storage_profile = STORAGE if storage_profile is None else Path(storage_profile)
     root = cli._storage_root(storage_profile)
     campaign_path = campaign_path or root / "operator/collection_campaign.json"
@@ -272,14 +273,23 @@ def run_campaign(campaign_path=None, *, resume=False, split_protocol_path=None, 
         raise ValueError("在线策略逐个尝试固定种子；seed_pool_size 须等于 target_games")
     if seed_namespace is not None and (online_policy is None or not seed_namespace.strip()):
         raise ValueError("共享种子名称仅用于新的在线策略对照")
-    parent, scenarios = None, None
+    parent, scenarios, original = None, None, None
+    if rerun_original and (baseline_plan is None or online_policy is None):
+        raise ValueError("指定场景重运行需要历史父计划和现有在线策略")
     if baseline_plan is not None:
         if online_policy is None or seed_namespace is not None:
             raise ValueError("历史场景只支持在线策略，且已自带固定种子顺序")
         parent = historical_scenarios(cli._artifact_path(root, baseline_plan))
         scenarios = parent["scenarios"]
+        if rerun_original:
+            from scripts import observer_dtrs_matrix_rerun as rerun
+
+            if campaign["collection_id"] != rerun.RERUN or campaign["seed_pool_size"] != rerun.N_RERUN:
+                raise ValueError("重运行必须使用独立 Campaign 及 51 个固定尝试")
+            original, selected = rerun.original_selection(root, parent)
+            scenarios = tuple(selected.values())
         if len(scenarios) != campaign["seed_pool_size"]:
-            raise ValueError("Campaign 必须覆盖历史计划的全部场景")
+            raise ValueError("Campaign 必须覆盖全部指定历史场景")
     if stop_file is not None:
         stop_file = cli._artifact_path(root, stop_file)
     identity = campaign["collection_id"]
@@ -314,7 +324,11 @@ def run_campaign(campaign_path=None, *, resume=False, split_protocol_path=None, 
     if parent is not None:
         provenance["historical_scenario_plan_digest"] = parent["plan_sha256"]
         provenance["seed_rule_identity"] = "frozen_table6_scenario_order"
+    if original is not None:
+        provenance[rerun.SOURCE_BINDING] = original.plan.plan_digest
     fields = plan_fields(campaign, head, provenance, split_protocol=split_protocol)
+    if original is not None:
+        rerun.check_runtime(original, method, fields["environment_provenance"])
     if resume:
         for field, expected in fields.items():
             actual = dict(plan.environment_provenance) if field == "environment_provenance" else getattr(plan, field)
