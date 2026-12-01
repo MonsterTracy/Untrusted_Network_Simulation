@@ -99,13 +99,62 @@ def test_rerun_checks_frozen_method_and_runtime():
     provenance = {key: "same" for key in fields}
     orig = collection(rerun.ORIGINAL, [], provenance)
     orig.method["final_tom"] = {"loader_source": {"checkout_revision": "old"}, "capsule_digest": "capsule"}
-    method = {**orig.method, "final_tom": {"loader_source": {"checkout_revision": "new"}, "capsule_digest": "capsule"}}
-    rerun.check_runtime(orig, method, provenance)
+    method = {**orig.method, "optimize": True,
+              "final_tom": {"loader_source": {"checkout_revision": "new"}, "capsule_digest": "capsule"}}
+    source = rerun.RERUN_METHOD_SOURCE_REVISION
+    rerun.check_runtime(orig, method, provenance, source_revision=source)
     with pytest.raises(ValueError, match="serve_config_sha256"):
-        rerun.check_runtime(orig, method, {**provenance, "serve_config_sha256": "changed"})
+        rerun.check_runtime(orig, method, {**provenance, "serve_config_sha256": "changed"}, source_revision=source)
+    with pytest.raises(ValueError, match="werewolf/canonical_collection/production_runtime.py"):
+        rerun.check_runtime(orig, method, provenance, source_revision=rerun.ORIGINAL_REVISION)
     method["final_tom"]["capsule_digest"] = "changed"
-    with pytest.raises(ValueError, match="冻结 ToM"):
-        rerun.check_runtime(orig, method, provenance)
+    with pytest.raises(ValueError, match=r"method\.final_tom\.capsule_digest 原值='capsule', 新值='changed'"):
+        rerun.check_runtime(orig, method, provenance, source_revision=source)
+
+
+@pytest.fixture
+def archived_and_live_method():
+    orig = collection(rerun.ORIGINAL, [], {"configured_call_limit": "1000"})
+    orig.method.update(method="matrix_social_intervention", seed_namespace=None,
+                       final_tom={"loader_source": {"checkout_revision": rerun.ORIGINAL_REVISION},
+                                  "model_sha256": "weight-sha", "runtime": {"torch_threads": 1}},
+                       probability_source={"probability_manifest_digest": "e1"},
+                       teammate_manifest_digest="mate", six_risk_manifest_digest="risk",
+                       dual_thresholds=[0.1529267257237033, 0.850886023813622],
+                       single_thresholds=[0.11817947012877471, 0.5129796420414998])
+    live = {**orig.method, "optimize": True, "final_tom": {**orig.method["final_tom"],
+            "loader_source": {"checkout_revision": "next"}},
+            "dual_thresholds": tuple(orig.method["dual_thresholds"]),
+            "single_thresholds": tuple(orig.method["single_thresholds"])}
+    return orig, live
+
+
+def test_rerun_accepts_live_thresholds_against_archived_method(archived_and_live_method):
+    orig, live = archived_and_live_method
+    rerun.check_runtime(orig, live, {"configured_call_limit": "1000", rerun.SOURCE_BINDING: rerun.ORIGINAL},
+                       source_revision=rerun.RERUN_METHOD_SOURCE_REVISION)
+
+
+@pytest.mark.parametrize("path,value", [
+    ("arm", "map-2wd"), ("optimize", False), ("dual_thresholds", (0.2, 0.8)),
+    ("single_thresholds", (0.2, 0.8)), ("final_tom.model_sha256", "different"),
+    ("final_tom.runtime.torch_threads", 2), ("probability_source.probability_manifest_digest", "different"),
+    ("teammate_manifest_digest", "different"), ("six_risk_manifest_digest", "different"),
+])
+def test_live_method_parameter_changes_are_rejected(archived_and_live_method, path, value):
+    from copy import deepcopy
+
+    orig, live = archived_and_live_method
+    live = deepcopy(live)
+    target = live
+    *parents, field = path.split(".")
+    for part in parents:
+        target = target[part]
+    target[field] = value
+    with pytest.raises(ValueError) as error:
+        rerun.check_runtime(orig, live, {"configured_call_limit": "1000"},
+                           source_revision=rerun.RERUN_METHOD_SOURCE_REVISION)
+    assert f"method.{path} 原值=" in str(error.value)
 
 
 def test_campaign_passes_the_same_selected_scenes_to_plan_and_runtime(tmp_path, monkeypatch):

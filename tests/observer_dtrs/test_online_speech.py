@@ -311,7 +311,8 @@ def test_online_cli_passes_exact_delta_to_single_official_method(monkeypatch):
     assert factory.func is ThreeWaySpeechPolicy and sources['method'] == 'tom_3wd'
 
 
-def test_epoch35_online_cli_passes_frozen_thresholds_and_historical_parent(monkeypatch):
+@pytest.mark.parametrize("rerun_original", (False, True))
+def test_epoch35_online_cli_passes_frozen_thresholds_and_historical_parent(monkeypatch, rerun_original):
     from scripts import evaluate_observer_dtrs_speech_consequences as replay
     from werewolf.observer_dtrs import matrix_planner, speech_consequences
 
@@ -328,6 +329,8 @@ def test_epoch35_online_cli_passes_frozen_thresholds_and_historical_parent(monke
             "--baseline-plan", "werewolf-baseline/formal/scenarios.json",
             "--capsule", "epoch35", "--capsule-digest", "epoch-capsule", "--probability-digest", "e1",
             "--teammate-digest", "mate", "--six-risk-digest", "risk"]
+    if rerun_original:
+        args.append("--rerun-original")
     assert study.main(args) == 0
     kwargs = campaign.call_args.kwargs
     assert str(kwargs["baseline_plan"]) == "werewolf-baseline/formal/scenarios.json"
@@ -336,6 +339,11 @@ def test_epoch35_online_cli_passes_frozen_thresholds_and_historical_parent(monke
     assert factory.keywords["matrix_thresholds"] == thresholds
     assert (method["dual_thresholds"], method["single_thresholds"]) == thresholds
     assert method["arm"] == "3wd" and method["six_risk_manifest_digest"] == "risk"
+    assert factory.keywords["optimize"] is True
+    if rerun_original:
+        assert kwargs["rerun_original"] and method["optimize"] is True
+    else:
+        assert "rerun_original" not in kwargs and "optimize" not in method
 
 
 def test_fixed_campaign_keeps_all_attempts_and_failure_evidence(tmp_path, monkeypatch):

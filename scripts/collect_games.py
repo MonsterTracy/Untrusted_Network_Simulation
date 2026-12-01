@@ -328,7 +328,7 @@ def run_campaign(campaign_path=None, *, resume=False, split_protocol_path=None, 
         provenance[rerun.SOURCE_BINDING] = original.plan.plan_digest
     fields = plan_fields(campaign, head, provenance, split_protocol=split_protocol)
     if original is not None:
-        rerun.check_runtime(original, method, fields["environment_provenance"])
+        rerun.check_runtime(original, method, fields["environment_provenance"], source_revision=head)
     if resume:
         for field, expected in fields.items():
             actual = dict(plan.environment_provenance) if field == "environment_provenance" else getattr(plan, field)

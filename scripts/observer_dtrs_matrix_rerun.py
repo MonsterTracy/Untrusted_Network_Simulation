@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import json
 from pathlib import Path
+import subprocess
 
 from scripts import collect_games
 from werewolf import cli
@@ -13,12 +14,18 @@ from werewolf.artifact_io import canonical_json_bytes, read_artifact_file, sha25
 from werewolf.canonical_collection import attempt_ledger, game_bundle
 from werewolf.canonical_collection.production_runtime import classic7_full_game_replay_executor
 from werewolf.canonical_collection.public_history import PLAYER_IDS
-from werewolf.game_runtime import count_game_votes, gameplay_ratio, summarize_game_votes
+from werewolf.game_runtime import _GAMEPLAY_SOURCE_FILES, count_game_votes, gameplay_ratio, summarize_game_votes
 
 ORIGINAL = "matrix-3wd-epoch35"
 RERUN = f"{ORIGINAL}-rerun"
 ORIGINAL_PLAN_DIGEST = "5501e78bfc743d0e8a5e265f07fe646f77d2b6f82ece849ae3599d30f6a76e6d"
 ORIGINAL_REVISION = "b352d17d11ecfb20eed3b53326c0159e8a4ac190"
+# 已审阅的重运行提交包含 Runtime 角色与 Profile 一致性检查。
+RERUN_METHOD_SOURCE_REVISION = "d92a389b013ea64097fc3a107d784267cb05fff1"
+METHOD_SOURCES = (*_GAMEPLAY_SOURCE_FILES, "werewolf/observer_dtrs", "werewolf/speech",
+                  "werewolf/strategy/counterfactual_tom.py", "werewolf/tom/qwen3_large.py",
+                  "werewolf/tom/backbone_model.py", "werewolf/tom/evaluation.py",
+                  "werewolf/interventions/gameplay_server.py")
 SOURCE_BINDING = "rerun_original_plan_digest"
 N_RERUN = 51
 SUCCESS = attempt_ledger.TerminalOutcome.CANONICAL_SUCCESS
@@ -102,21 +109,46 @@ def original_selection(root, parent):
     return original, chosen
 
 
-def check_runtime(original, method, provenance):
+def identity_differences(original, rerun, path):
+    if isinstance(original, dict) and isinstance(rerun, dict):
+        for key in sorted(original.keys() | rerun.keys()):
+            field = f"{path}.{key}"
+            if key not in original:
+                yield f"{field} 原值=<缺失>, 新值={rerun[key]!r}"
+            elif key not in rerun:
+                yield f"{field} 原值={original[key]!r}, 新值=<缺失>"
+            else:
+                yield from identity_differences(original[key], rerun[key], field)
+    elif canonical_json_bytes(original) != canonical_json_bytes(rerun):
+        # 元组与数组写入同一套冻结 JSON 表示，数值与顺序仍逐值核对。
+        yield f"{path} 原值={original!r}, 新值={rerun!r}"
+
+
+def check_runtime(original, method, provenance, *, source_revision):
     """允许操作入口提交变化，要求游戏、LLM 与 ToM 运行合同一致。"""
     def comparable(record):
-        tom = record["final_tom"]
+        tom = record.get("final_tom")
+        if not isinstance(tom, dict) or not isinstance(tom.get("loader_source"), dict):
+            return record
         loader = {k: v for k, v in tom["loader_source"].items() if k != "checkout_revision"}
         return {**record, "final_tom": {**tom, "loader_source": loader}}
 
-    if comparable(method) != comparable(original.method):
-        raise ValueError("重运行的 Matrix-3WD 或冻结 ToM 运行身份与正式实验不同")
-    expected = dict(original.plan.environment_provenance)
-    fields = ("configured_call_limit", "runtime_config_sha256", "serve_config_sha256", "model_manifest_sha256",
-              "hf_revision", "served_model_name", "model_path")
-    mismatches = [k for k in fields if provenance.get(k) != expected[k]]
+    # 原正式 CLI 使用已锚定的策略默认值 optimize=True，旧记录没有单独保存该字段。
+    expected_method = {"optimize": True, **comparable(original.method)}
+    mismatches = list(identity_differences(expected_method, comparable(method), "method"))
+    instance_fields = {"speech_method_sha256", "seed_pool_size", "target_success_count", SOURCE_BINDING}
+    old_env = {k: v for k, v in dict(original.plan.environment_provenance).items() if k not in instance_fields}
+    new_env = {k: v for k, v in provenance.items() if k not in instance_fields}
+    mismatches.extend(identity_differences(old_env, new_env, "environment_provenance"))
     if mismatches:
-        raise ValueError(f"重运行的原生运行合同不同：{mismatches}")
+        raise ValueError("重运行科研方法身份不同：" + "；".join(mismatches))
+    changed = subprocess.check_output(
+        ["git", "--no-optional-locks", "diff", "--name-only", "--no-renames",
+         RERUN_METHOD_SOURCE_REVISION, source_revision, "--", *METHOD_SOURCES],
+        cwd=collect_games.REPOSITORY, text=True,
+    ).splitlines()
+    if changed:
+        raise ValueError(f"重运行科研源码不同（{RERUN_METHOD_SOURCE_REVISION} → {source_revision}）：{changed}")
 
 
 def status(root):
@@ -138,7 +170,8 @@ def combined_summary(parent, original, chosen, rerun, replay):
             or len(rerun.ledger.terminals) != len(chosen)
             or dict(rerun.plan.environment_provenance).get(SOURCE_BINDING) != original.plan.plan_digest):
         raise ValueError("重运行须以指定顺序完成全部 51 场，合并人口不能跳过失败或未结案场景")
-    check_runtime(original, rerun.method, dict(rerun.plan.environment_provenance))
+    check_runtime(original, rerun.method, dict(rerun.plan.environment_provenance),
+                  source_revision=rerun.plan.source_revision)
     sources = {}
     for collection in (original, rerun):
         sources[collection.plan.collection_id] = {t.seed: t for t in collection.ledger.terminals}

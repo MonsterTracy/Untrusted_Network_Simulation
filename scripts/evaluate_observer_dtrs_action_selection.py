@@ -457,8 +457,10 @@ def main(argv=None):
                   "probability_source": source, "final_tom": predictor.identity,
                   "teammate_manifest_digest": args.teammate_digest, "six_risk_manifest_digest": args.six_risk_digest,
                   "dual_thresholds": dual, "single_thresholds": single}
+        if args.rerun_original:
+            method["optimize"] = True
         factory = partial(CognitionConditionedSpeechPolicy, arm=args.arm, matrix_head=head, matrix_thresholds=(dual, single),
-                          model=model, rule=None, predictor=predictor)
+                          model=model, rule=None, predictor=predictor, optimize=method.get("optimize", True))
         rerun_options = {"rerun_original": True} if args.rerun_original else {}
         return collect_games.run_campaign(args.campaign, storage_profile=args.storage_profile, online_policy=(factory, method),
                                           seed_namespace=args.seed_namespace, baseline_plan=args.baseline_plan,
