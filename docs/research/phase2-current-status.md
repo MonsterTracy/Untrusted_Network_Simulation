@@ -8,7 +8,7 @@
 
 ## 旧 1,500 局 Phase-2 证据
 
-服务器上的 Mapper Development、M3 Final Mapper 及 Smoke V1–V3 已归入 `/data/yuxiao/Untrusted_Network_Simulation/archive/retired-methods/phase2/paper-studies/`。Terminal 与 Probe 的 Qualification、Pilot、ITT 和工作记录仍在原位置，继续按各自冻结身份引用。
+服务器上的 Mapper Development、M3 Final Mapper、Smoke V1–V3，以及 Terminal 和 Probe 的 Qualification、Pilot、ITT、Estimator 和工作记录，均已归入 `/data/yuxiao/Untrusted_Network_Simulation/archive/retired-methods/phase2/paper-studies/`。对应的 Plan 已归入 `/data/yuxiao/Untrusted_Network_Simulation/archive/retired-methods/phase2/plans/`，继续按各自冻结身份引用。
 
 下文的旧 Phase-2 运行与预检入口用于复现。先按服务器 `archive/research-asset-paths.md` 恢复所需原路径，再使用原 Source 和运行参数。Mapper Development 依赖旧 Publication 以及所选 Backbone 或 Experiment A 的 OOF；Smoke 依赖旧 Publication、OOF 及对应 Mapper。复现 Terminal 或 Probe 还须按其 `run_inputs.json` 恢复旧 Final Fit、M3、Smoke V3 和原 Plan，并保留原 Ledger、失败及资格记录。当前 5,800 局链路见 [正式资料导航](../research-overview.md#current-research-assets)。
 
