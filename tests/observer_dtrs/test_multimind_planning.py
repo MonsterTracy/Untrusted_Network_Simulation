@@ -7,7 +7,7 @@ import random
 import pytest
 import torch
 
-from tests.observer_dtrs.test_mcts_planning import ManualWitness, P
+from tests.tom.test_counterfactual_consumer import P, PublicWitness
 from werewolf.canonical_collection import (
     V1_SPEECH_PARSER_VERSION, V1_SPEECH_PROMPT_VERSION, V1AnnotationStatus,
     V1PerceptionAttempt, V1SpeechAction, construct_v1_speech_annotation,
@@ -16,6 +16,45 @@ from werewolf.canonical_collection import (
 from werewolf.strategy import multimind_planning as planner
 from werewolf.tom.dataset import ExperimentCapacity
 from werewolf.tom.multimind import MultiMindReasoner, encode_candidate, encode_history
+
+
+class ManualWitness(PublicWitness):
+    """只复用公共事件/PRE构造器，所有V1明确为手工夹具，不运行旧夹具Parser。"""
+    def __init__(self, phase='discussion', dead=(), last=False):
+        self.events, self.annotations = [], []
+        self.alive = tuple(p for p in P if p not in dead)
+        self.event('phase_change', day=0, phase='night')
+        self.event('death_announcement', dead_players=list(dead))
+        self.event('phase_change', day=1, phase='discussion')
+        if phase == 'pk_discussion':
+            for player in self.alive:
+                self.event('turn_start', speaker=player)
+                self.speech(player, 'no_commitment', None, '人工公开中性发言')
+            other = next(p for p in self.alive if p != P[0])
+            self.event('phase_change', day=1, phase='vote')
+            self.event('vote_result', votes=[{'voter': p, 'target': other if p == P[0]
+                       else P[0] if p == other else None} for p in self.alive])
+            self.event('exile_result', exiled_players=[])
+            self.event('phase_change', day=1, phase='pk_discussion')
+            prior = (other,) if last else ()
+        else:
+            prior = self.alive[1:] if last else ()
+        for player in prior:
+            self.event('turn_start', speaker=player)
+            self.speech(player, 'no_commitment', None, '人工公开中性发言')
+        self.event('turn_start', speaker=P[0])
+
+    def speech(self, speaker, action, target, text):
+        self.event('public_speech', speaker=speaker, raw_text=text)
+        attempt = V1PerceptionAttempt(
+            attempt_index=1, call_id=f'manual-{len(self.events)}',
+            backend_id='manual-fixture-not-executed', model_id='manual-fixture-not-executed',
+            prompt_version=V1_SPEECH_PROMPT_VERSION, parser_version=V1_SPEECH_PARSER_VERSION,
+            status=V1AnnotationStatus.OK, raw_response='MANUAL_FIXTURE',
+            error_category=None, error_message=None)
+        self.annotations.append(construct_v1_speech_annotation(
+            freeze_public_event_history(self.events), status=V1AnnotationStatus.OK,
+            actions=(V1SpeechAction(speaker, action, target),), attempts=(attempt,)))
 
 
 ROLE_CLAIMS = ("point_as_werewolf", "point_as_villager", "point_as_seer", "point_as_witch")

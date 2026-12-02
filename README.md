@@ -180,7 +180,7 @@ resident client also verifies qualification evidence and execution scope.
 | Historical ToM and DTRS | [OOF and Final Fit](docs/qwen3-final-fit.md), [D2 protocol](docs/research/observer-dtrs-v1-d2a-protocol.md) and [archive recovery](docs/research-overview.md#historical-research-assets) document the populations, Sources and paths for reproducing those studies. |
 | Phase-2 research | [Phase-2 navigation](docs/research/phase2-current-status.md) identifies the archived Mapper and Smoke inputs and the original Terminal and Probe evidence. Pilot day-end outcomes and full-game outcomes are distinct. |
 | Historical research and statistics | [Backbone contrasts](scripts/paper_backbone_contrasts.py), Terminal/Probe ITT and paired Gameplay analyses retain their own Sources, populations and endpoints; use their linked research protocols. |
-| Artificial fixtures and demonstrations | [Synthetic speech comparison](scripts/compare_observer_dtrs_synthetic.py); see its [controlled scope](docs/research/observer-dtrs-contextual-speech-prototype.md). These are not formal effect or win-rate experiments. |
+| Historical speech prototypes | The [contextual speech comparison report](docs/research/observer-dtrs-contextual-speech-prototype.md) records the synthetic experiments. The pre-retirement Git tag `archive/pre-research-retirement-20261202` retains the source. |
 | Visualization and display | [Matrix display guide](docs/tom-game-matrices-cli.md) and [single-game visualization guide](docs/tom-single-game-visualization.md) consume existing exports; they do not run model inference. |
 
 Some `scripts` files are callable libraries, not CLIs. The

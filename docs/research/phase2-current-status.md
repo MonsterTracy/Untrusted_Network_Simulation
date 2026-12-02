@@ -27,7 +27,7 @@
 
 [Action Audit](../../werewolf/interventions/action_audit.py)证明结构化意图有效性，[Language Audit](../../werewolf/interventions/language/audit.py)记录语言尝试与验证，[Backend Audit](../../werewolf/interventions/online/backend_audit.py)绑定实际调用及既有预算；三者不是重复的成功标记。
 
-Strategy和Game Runtime归属整理已完成；MCTS保留为人工响应树受控原型，不作为当前论文主线策略规划方法。统一Final-D2的拟合、发布、回读与尚未执行的Final-Q Development迁移评价，见[科研总览](../research-overview.md#4-各研究阶段的当前状态)。这些状态不授予新的Phase-2策略效果或完整游戏胜率结论。
+Strategy 和 Game Runtime 归属整理已完成。人工响应树 UCT 已退出 Mainline，源码保存在 `archive/pre-research-retirement-20261202`。旧 Final-D2 的拟合历史及其 Final-Q 迁移评价状态见[科研总览](../research-overview.md#4-各研究阶段的当前状态)。
 
 原 30 个 Phase-2 模块已迁入 `werewolf/interventions/`。共享模块、Terminal Estimator 和 Gameplay 位于包根目录，Mapper、Language 和 Online 位于各自的子包。静态预检入口为 `python -m werewolf.interventions.online.preflight`。
 

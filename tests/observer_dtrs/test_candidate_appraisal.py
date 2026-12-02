@@ -1,7 +1,7 @@
 """Artificial cognitive risk/independent preference tests; no real model/data."""
 from dataclasses import replace
 from fractions import Fraction as F
-import json,random
+import random
 from pathlib import Path
 import numpy as np
 import pytest
@@ -199,6 +199,23 @@ def test_public_refs_stale_pre_duplicate_reason_and_candidate_tamper_rejected():
     with pytest.raises(TypeError):review(pre,evidence,bound,values,mode='three_way')
 
 
+def test_public_reference_binds_origin_but_does_not_prove_candidate_claim():
+    pre = witness().pre()
+    evidence = process_cognition(pre, panel=panel(pre))
+    candidates = generate_candidates(pre)
+    annotation = pre.v1_annotations[-1]
+    assert annotation.actions[0].object == P[0]
+    plan = SpeechPlan(A.ACCUSE_WOLF, P[3])
+    basis = CandidateBasis('origin-only', plan, B.PUBLIC_ONLY,
+        public_references=(PublicReference(annotation.event_id, annotation.annotation_digest),))
+    catalog = bind_bases(pre, candidates=candidates, bases=(basis,))
+    result = appraise_candidates(pre, evidence, catalog, mode=G.THREE_WAY)
+    entry = result.audit['candidates'][candidates.index(plan)]['basis_reviews'][0]
+    assert entry['admitted'] and entry['reason'] == 'PUBLIC_ONLY_NO_COGNITIVE_GATE'
+    assert result.status == 'ACTION_VALUE_UNAVAILABLE'
+    assert catalog.to_record()['meaning'].startswith('predeclared_argument_schema_not_verified')
+
+
 @pytest.mark.parametrize('score',[True,float('nan'),float('inf'),'1'])
 def test_malformed_artificial_value_source_not_used_as_risk_or_fallback(score):
     pre,_,catalog,_=setup()
@@ -276,59 +293,3 @@ def test_degenerate_costs_keep_original_argmin_no_threshold_shortcut(loss):
         a=review(pre,evidence,bound,values,G.THREE_WAY)
         b=review(pre,evidence,bound,values,G.CONTINUOUS_EQUIVALENCE)
         assert a.selected_basis_id==b.selected_basis_id
-
-
-def test_predeclaration_catalog_does_not_depend_on_probability_or_final_selection():
-    from scripts.compare_observer_dtrs_appraisal import catalogs_for_pre
-    pre,evidence,catalog,values=setup()
-    from werewolf.observer_dtrs.speech_evidence import select_observer
-    selected=select_observer(pre,P[:2])
-    a=catalogs_for_pre(pre,catalog.candidates,selected)
-    other=process_cognition(pre,panel=panel(pre,F(1)))
-    review(pre,other,a['cyclic_cognitive'],values)
-    b=catalogs_for_pre(pre,catalog.candidates,selected)
-    assert {n:c.digest for n,c in a.items()}=={n:c.digest for n,c in b.items()}
-
-
-def test_complete_controlled_comparison_has_budget_pairing_and_equivalence():
-    from scripts.compare_observer_dtrs_appraisal import compare_scene,scenarios,synthetic_model,summarize,CATALOGS,MODES,COSTS
-    protocol,model=synthetic_model()
-    rows=[r for scene in scenarios() for r in compare_scene(scene,protocol,model)]
-    result=summarize(rows)
-    assert result['rows']==30*len(CATALOGS)*len(MODES)*len(COSTS)==1200
-    for c in result['contrasts']:
-        if c['left'][1]==G.THREE_WAY.value and c['right'][1]==G.CONTINUOUS_EQUIVALENCE.value:
-            assert c['selected_plan_changes']==c['selected_basis_changes']==c['assessable_count_changes']==0
-        if c['catalog'] in ('public_only','same_action_multiple_bases') and 'S1a' not in (c['left'][1],c['right'][1]):
-            assert c['selected_plan_changes']==0
-        if c['catalog']=='cyclic_cognitive' and 'S1a' not in (c['left'][1],c['right'][1]):
-            assert c['selected_action_type_changes']==0
-            assert c['target_only_changes']==c['selected_plan_changes']
-    with pytest.raises(ValueError,match='cell'):summarize(rows[:-1])
-    with pytest.raises(ValueError,match='cell'):summarize(rows+rows[:1])
-    tamper=[dict(r) for r in rows];tamper[0]['pairing']={**tamper[0]['pairing'],'q_digest':'wrong'}
-    with pytest.raises(ValueError,match='unpaired'):summarize(tamper)
-
-
-def test_comparison_really_binds_before_one_Q_and_one_D2_call(monkeypatch):
-    from scripts import compare_observer_dtrs_appraisal as c
-    protocol,model=c.synthetic_model();events=[];counts={'Q':0,'D2':0,'appraisal':0}
-    original_source=c.source;original_estimate=c.estimate_event;original_appraise=c.appraise_candidates
-    class SourceSpy:
-        def __init__(self,wrapped):self.wrapped=wrapped
-        def probabilities(self,pre):
-            events.append('Q');counts['Q']+=1
-            return self.wrapped.probabilities(pre)
-    def source_spy(*args,**kwargs):return SourceSpy(original_source(*args,**kwargs))
-    def estimate_spy(*args,**kwargs):
-        events.append('D2');counts['D2']+=1
-        return original_estimate(*args,**kwargs)
-    def appraise_spy(*args,**kwargs):
-        events.append('appraisal');counts['appraisal']+=1
-        return original_appraise(*args,**kwargs)
-    monkeypatch.setattr(c,'source',source_spy);monkeypatch.setattr(c,'estimate_event',estimate_spy)
-    monkeypatch.setattr(c,'appraise_candidates',appraise_spy)
-    rows=c.compare_scene(c.scenarios()[0],protocol,model,capture_bindings=lambda _:events.append('bound'))
-    assert events[:3]==['bound','Q','D2']
-    assert counts=={'Q':1,'D2':1,'appraisal':32} and len(rows)==40
-    assert len({r['pairing']['action_value_digest'] for r in rows})==1

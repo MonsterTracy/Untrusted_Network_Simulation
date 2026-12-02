@@ -12,7 +12,7 @@ This map locates current implementations and operator entrypoints. See the
 | Canonical Collection | [canonical_collection](../werewolf/canonical_collection/), [Publication](../werewolf/development_publication.py), [V2 Publication](../werewolf/development_publication_v2.py) and [artifact_io](../werewolf/artifact_io/) own generated data, provenance and immutable evidence. |
 | Observer-ToM | [tom](../werewolf/tom/) owns observer suspicion prediction; [tom_llm](../werewolf/tom_llm/) owns the corresponding general-model Baseline comparison. |
 | Observer-DTRS | [observer_dtrs](../werewolf/observer_dtrs/) owns conditional event estimation, cognitive risks and three-way judgments. Its evidence does not itself define language-action utility. |
-| Strategy | [strategy](../werewolf/strategy/) owns reusable candidate and planning research implementations. The retained MCTS prototype is not the current paper's strategy method. |
+| Strategy | [strategy](../werewolf/strategy/) owns reusable candidate generation, counterfactual ToM and MultiMind speech planning. |
 | Speech | [Constrained speech](../werewolf/speech/constrained.py) checks public eligibility. [Realization](../werewolf/speech/realization.py) verifies one V1 speech action. The [commit workflow](../werewolf/speech/commit_workflow.py) uses the [canonical speech binding](../werewolf/speech/verified_commit.py) and the existing recorder transaction. |
 | Phase-2 | [interventions](../werewolf/interventions/) owns shared actions and evidence, [Mapper](../werewolf/interventions/mapper/), [Language](../werewolf/interventions/language/), [Online](../werewolf/interventions/online/), and Terminal statistics. Gameplay and shared modules sit at the package root. See the [Phase-2 navigation](research/phase2-current-status.md) for execution entrypoints and Source inventories. |
 | Evaluation | [ToM reporting](../werewolf/tom/reporting.py), [Baseline analysis](../werewolf/tom_llm/baseline_analysis.py), [Terminal statistics](../werewolf/interventions/terminal_estimator.py) and [Gameplay results](../werewolf/interventions/gameplay.py) retain their distinct populations and endpoints. |
@@ -20,9 +20,8 @@ This map locates current implementations and operator entrypoints. See the
 
 ## Operator and research entrypoints
 
-Under `scripts/`, 50 Python files have executable entry guards, four provide
-callable or compatibility code, and two initialize packages. The Shell launcher
-is counted separately. These counts describe source files. The single installed
+Under `scripts/`, executable research and operator commands sit alongside the
+callable support files listed below and the Shell launcher. The single installed
 console entry is `uns=werewolf.cli:main`. The module command
 `python -m werewolf.cli` uses the same implementation.
 
@@ -33,8 +32,8 @@ console entry is `uns=werewolf.cli:main`. The module command
 | Historical ToM and DTRS tools | [Final Fit](qwen3-final-fit.md), [Capsule compilation](../scripts/build_final_tom_capsule.py), [D2 split management](../scripts/manage_observer_dtrs_d2.py) and [nested validation](../scripts/run_observer_dtrs_validation.py) preserve their original source and input contracts. See [archive recovery](research-overview.md#historical-research-assets) before using retired inputs. |
 | Phase-2 research and reproduction | [Mapper study](../scripts/run_phase2_mapper_study.py), [Mapper final fit](../scripts/run_phase2_mapper_final_fit.py), [language Smoke](../scripts/run_phase2_language_smoke.py), [Online campaign](../scripts/phase2_online_campaign.py) and [Gameplay campaign](../scripts/phase2_gameplay_campaign.py) retain source and artifact requirements. The [Phase-2 navigation](research/phase2-current-status.md) identifies archived inputs and the separate Pilot and Gameplay endpoints. |
 | Historical statistics | [OOF metrics](../scripts/paper_tom_metrics.py), [Backbone contrasts](../scripts/paper_backbone_contrasts.py), [Experiment A analysis](../scripts/experiment_a_mapper_contrasts.py), [Terminal ITT](../scripts/phase2_terminal_itt_analysis.py), [Probe ITT](../scripts/phase2_probe_itt_analysis.py) and [Gameplay analysis](../scripts/analyze_tom_gameplay_ablation.py) read distinct evidence and do not imply interchangeable populations or outcomes. |
-| Controlled research demonstrations | [Synthetic comparison](../scripts/compare_observer_dtrs_synthetic.py), [S1a comparison](../scripts/compare_observer_dtrs_s1a.py), [candidate appraisal](../scripts/compare_observer_dtrs_appraisal.py) and controlled check tools use artificial inputs. See the [research scope](research/observer-dtrs-contextual-speech-prototype.md); these are not formal strategy-effect evidence. |
-| Development diagnostics | [Contextual DTRS demo](../scripts/diagnostics/dtrs_contextual_demo.py) prints decisions for built-in synthetic cases. [Phase-2 pilot support](../scripts/diagnostics/phase2_pilot_support.py) summarizes an existing dataset JSON. Both print to stdout and can be run as modules in `scripts.diagnostics`. |
+| Retired research prototypes | The controlled UCT, planning snapshot, native-action evidence linkage and synthetic speech comparisons are available at Git tag `archive/pre-research-retirement-20261202`. See the [synthetic speech comparison report](research/observer-dtrs-contextual-speech-prototype.md) for its original input and evidence scope. |
+| Development diagnostics | [Phase-2 pilot support](../scripts/diagnostics/phase2_pilot_support.py) summarizes an existing dataset JSON and prints the result to stdout. |
 | Result display | [Matrix tables](../scripts/show_tom_game_matrices.py) and [single-game visualization](../scripts/visualize_tom_single_game.py) consume existing exports through the shared [review reader](../werewolf/tom/single_game_review.py). The [table guide](tom-game-matrices-cli.md) and [visualization guide](tom-single-game-visualization.md) explain which evidence each command can display. |
 | Historical transport adapter | [remote_tom_worker.py](../scripts/remote_tom_worker.py) checks a fixed detached planner Source and its adapter bytes before loading. The [Remote-ToM protocol](research/phase4bi-remote-tom-protocol.md) describes this historical deployment design, not a current-HEAD quick start. |
 

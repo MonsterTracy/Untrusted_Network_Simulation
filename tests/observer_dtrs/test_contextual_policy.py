@@ -246,16 +246,3 @@ def test_entry_imports_no_restricted_supervision_and_runs_no_service():
         "assert not set(('werewolf.observer_dtrs.labels', 'werewolf.observer_dtrs.dataset_offline', " + \
         "'werewolf.observer_dtrs.estimation_offline', 'werewolf.interventions.gameplay_server')) & set(sys.modules)"
     subprocess.run([sys.executable, "-B", "-c", code], cwd=root, check=True)
-
-
-def test_synthetic_command_is_real_entrypoint_without_formal_inputs():
-    root = Path(__file__).resolve().parents[2]
-    run = subprocess.run([sys.executable, "-B", "-m", "scripts.diagnostics.dtrs_contextual_demo"],
-                         cwd=root, capture_output=True, text=True, check=True)
-    output = json.loads(run.stdout)
-    assert output["scope"] == "synthetic_only_not_formal_or_gameplay"
-    examples = output["examples"]
-    assert [r["decision"]["region"] for r in examples] == ["NEG", "BND", "POS"]
-    assert [r["speech_intent"]["action"] for r in examples] == ["NO_COMMITMENT", "NO_COMMITMENT", "SELF_DEFEND"]
-    assert examples[1]["mapping_reason"] == "BND_NO_CURRENT_DAY_CLAIM"
-    assert all(r["scope"] == "research_prototype_only" for r in examples)

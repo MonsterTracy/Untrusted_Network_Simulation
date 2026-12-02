@@ -9,10 +9,12 @@ import pytest
 
 from werewolf.strategy.speech_planning import PlanningAction as A, generate_candidates
 from tests.observer_dtrs.conftest import prefix_for, speech_events
+from tests.observer_dtrs.test_contextual_policy import fitted
 from tests.observer_dtrs.test_speech_runtime import (
     EVIDENCE, POLICY, REFERENCE, runtime, source, witness,
 )
 from tests.tom.test_counterfactual_consumer import PublicWitness, P
+from tests.tom.test_speech_realization import ActorBackend, ParserBackend
 from werewolf.canonical_collection import construct_authoritative_pre_prefix, freeze_public_event_history
 from werewolf.observer_dtrs.context import contexts_for_pre
 from werewolf.observer_dtrs.decision import Region, TiePolicy, candidate_losses, decide, thresholds
@@ -187,15 +189,15 @@ def test_supervision_counterfactual_is_not_an_input_and_pure_calls_preserve_rng(
 
 @pytest.mark.parametrize('phase', ['discussion', 'pk_discussion'])
 def test_both_modes_keep_identical_original_actor_parser_and_commit_path(phase):
-    from scripts.compare_observer_dtrs_synthetic import ControlledActor, ControlledParser, synthetic_model
     from werewolf.agents.gpt_agent import GPTAgent
     from werewolf.observer_dtrs.speech_runtime import Comparison, execute_pending_speech
-    protocol, model = synthetic_model()
+    protocol, model = fitted()
     outputs = []
     for mode in SelectionMode:
         env, recorder, _ = runtime(phase)
         pre = recorder._pending.prefix
-        actor_backend, parser_backend = ControlledActor(), ControlledParser()
+        actor_backend = ActorBackend('我认为player1不是狼人。')
+        parser_backend = ParserBackend('player1 | point_as_non_werewolf | player1')
         env.speech_perceiver.backend = parser_backend
         actor = GPTAgent(backend=actor_backend, model_name='artificial-grammar')
         before = len(recorder.submitted_gameplay_actions)
@@ -209,46 +211,6 @@ def test_both_modes_keep_identical_original_actor_parser_and_commit_path(phase):
         assert result.audit['cognitive_processing']['panel_coverage'] == 'EXPLICIT_SUBSET'
         assert result.audit['candidate_selection']['mode'] == mode.value
         assert not any(key in json.dumps(actor_backend.calls) for key in ('model_digest', 'cognitive_processing', 'risks_exact'))
-        outputs.append((actor_backend.calls, actor_backend.speeches, parser_backend.responses,
+        outputs.append((actor_backend.calls, parser_backend.calls,
                         env.public_events, env.speech_annotations[-1].to_record()))
     assert outputs[0] == outputs[1]
-
-
-def test_paired_factorial_comparison_has_complete_fixed_budget_and_reports_no_difference():
-    from scripts.compare_observer_dtrs_s1a import compare_scene, scenarios, summarize, synthetic_model
-    protocol, model = synthetic_model()
-    rows = [row for scene in scenarios() for row in compare_scene(scene, protocol, model)]
-    summary = summarize(rows)
-    assert summary['rows'] == 120 and summary['pairing_ok']
-    assert [(c['region_flips'], c['intent_changes']) for c in summary['contrasts']] == [(0, 0), (0, 0), (3, 1), (3, 1)]
-    with pytest.raises(ValueError, match='coverage'):
-        summarize(rows[:-1])
-    with pytest.raises(ValueError, match='coverage'):
-        summarize(rows+rows[:1])
-    rows[0] = {**rows[0], 'pairing': {**rows[0]['pairing'], 'model_digest': '2'*64}}
-    with pytest.raises(ValueError, match='unpaired'):
-        summarize(rows)
-
-
-def test_controlled_cli_seals_complete_grid_and_refuses_to_overwrite(tmp_path):
-    import hashlib
-    from pathlib import Path
-    import subprocess
-    import sys
-    output = tmp_path.resolve()/'selection-only'
-    cmd = [sys.executable, '-B', '-m', 'scripts.compare_observer_dtrs_s1a', '--output', str(output)]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout)['rows'] == 120
-    manifest = json.loads((output/'manifest.json').read_text())
-    for name, record in manifest['files'].items():
-        data = (output/name).read_bytes()
-        assert len(data) == record['bytes'] and hashlib.sha256(data).hexdigest() == record['sha256']
-    before = {p.name: p.read_bytes() for p in output.iterdir()}
-    repeat = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
-    assert repeat.returncode != 0 and 'FileExistsError' in repeat.stderr
-    assert {p.name: p.read_bytes() for p in output.iterdir()} == before
-    repo = Path(__file__).resolve().parents[2]
-    bad = subprocess.run([*cmd[:-1], str(repo/'must-not-create-s1a-output')],
-                         capture_output=True, text=True, timeout=45)
-    assert bad.returncode != 0 and not (repo/'must-not-create-s1a-output').exists()
