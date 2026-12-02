@@ -1,6 +1,5 @@
 """Synthetic selected-M3 final fit and pure runtime inference checks."""
 
-from dataclasses import replace
 from hashlib import sha256
 import inspect
 import json
@@ -12,17 +11,14 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from scripts import run_phase2_mapper_final_fit as runner
-from scripts import run_phase2_mapper_study as development
 from werewolf.interventions import offline
 from werewolf.interventions.mapper import final_fit as final
 from werewolf.interventions.mapper import runtime
 from werewolf.artifact_io import (
-    canonical_json_bytes, canonical_jsonl_bytes, publish_artifact, sha256_bytes,
-    verify_artifact,
+    canonical_json_bytes, publish_artifact, sha256_bytes,
 )
 from werewolf.canonical_collection.public_history import PLAYER_IDS
-from werewolf.interventions.mapper.model import MODEL_SPECS, OOFProvenance, fit_full_development
+from werewolf.interventions.mapper.model import OOFProvenance, fit_full_development
 
 
 def rows():
@@ -49,51 +45,28 @@ def oof_provenance():
 
 def patch_synthetic_counts(monkeypatch):
     examples = rows()
-    for name, count in (("EXPECTED_GAMES", 5), ("EXPECTED_PRE", 5),
-                        ("EXPECTED_CANDIDATES", 20), ("EXPECTED_POST_DAYS", 5),
-                        ("EXPECTED_SKIPPED_NO_CANDIDATE_PK_PRE", 0)):
-        monkeypatch.setattr(offline, name, count)
-    positives = sum(row.theta_ac for row in examples)
-    monkeypatch.setattr(final, "EXPECTED_POSITIVES", positives)
-    monkeypatch.setattr(runtime, "EXPECTED_POSITIVES", positives)
-    monkeypatch.setattr(development, "EXPECTED_POSITIVES", positives)
+    monkeypatch.setattr(offline, "EXPECTED_GAMES", len({row.game_id for row in examples}))
+    monkeypatch.setattr(offline, "EXPECTED_CANDIDATES", len(examples))
+    monkeypatch.setattr(runtime, "EXPECTED_POSITIVES", sum(row.theta_ac for row in examples))
     return examples
 
 
-def synthetic_study(tmp_path, monkeypatch, *, selected=None, positive_offset=0):
-    examples = patch_synthetic_counts(monkeypatch)
-    selection = {"primary_model": selected or final.SELECTED_SPEC.name,
-                 "stopped_at": None, "development_supported_alternatives": []}
-    population = {"games": 5, "candidate_pre": 5, "candidate_rows": 20,
-        "theta_positive_rows": sum(row.theta_ac for row in examples) + positive_offset,
-        "post_day_states": 5, "skipped_no_candidate_pk_pre": 0}
-    adjacent = [{"complex_model": MODEL_SPECS[i].name,
-                 "simple_model": MODEL_SPECS[i - 1].name,
-                 "role": "adjacent", "development_supported": True}
-                for i in range(1, 4)]
-    prediction_rows = [{"game_id": row.game_id, "boundary_id": row.boundary_id,
-        "acting_wolf": row.acting_wolf, "phase": row.phase,
-        "candidate_j": row.candidate_j, "theta_ac": row.theta_ac}
-        for row in examples]
-    study = publish_artifact(tmp_path / "selected-study", manifest_fields={
-        "artifact_type": "phase2_mapper_development_study",
-        "schema_version": final.STUDY_VERSION,
-        "source": {"commit": final.STUDY_SOURCE_COMMIT},
-        "selection": selection, "population": population,
-        "protocol": {"feature_contract_version": final.mapper.FEATURE_CONTRACT_VERSION,
-            "model_specs": [spec.record() for spec in MODEL_SPECS],
-            "offline_contract_source_sha256": sha256_bytes(Path(offline.__file__).read_bytes()),
-            "mapper_source_sha256": sha256_bytes(Path(final.mapper.__file__).read_bytes()),
-            "selection_source_sha256": sha256_bytes(Path(final.selection.__file__).read_bytes())},
-        "inputs": {"publication_digest": offline.PUBLICATION_DIGEST,
-                   "role_sidecar_digest": offline.ROLE_SIDECAR_DIGEST,
-                   "fold_manifest_digest": offline.FOLD_MANIFEST_DIGEST,
-                   "oof": {"evaluation_seal_digest": offline.OOF_SEAL_DIGEST}},
-    }, files={"selection.json": canonical_json_bytes(selection),
-              "bootstrap.json": canonical_json_bytes({"pairs": adjacent}),
-              f"cross_fitted_predictions/{final.SELECTED_SPEC.name}.jsonl":
-                  canonical_jsonl_bytes(prediction_rows)})
-    return study, examples
+def publish_mapper_fixture(path, fitted, examples):
+    model = fitted.manifest
+    return publish_artifact(path, manifest_fields={
+        "artifact_type": "phase2_full_development_oof_mapper", "schema_version": final.FINAL_VERSION,
+        "semantics": "full-development mapper trained on OOF-Q features",
+        "probability_name": "p_tilde", "calibration": "none",
+        "selected_development_study": {"manifest_digest": final.STUDY_DIGEST},
+        "inputs": {"qwen3_oof_evaluation_seal_digest": offline.OOF_SEAL_DIGEST},
+        "training": {"game_digest": model["training_game_digest"], "candidate_rows": len(examples),
+                     "theta_positive_rows": sum(row.theta_ac for row in examples)},
+        "source": source_record(),
+        "model": {"model_digest": model["model_digest"], "spec": model["model_spec"],
+                  "feature_contract_version": model["feature_contract_version"],
+                  "feature_order": model["preprocessing"]["columns"],
+                  **{key: model[key] for key in ("preprocessing", "coefficient", "intercept")}},
+    }, files={"model.json": canonical_json_bytes(model)})
 
 
 def uniform_q():
@@ -108,117 +81,6 @@ def source_record():
         "werewolf/interventions/mapper/model.py": sha256_bytes(Path(final.mapper.__file__).read_bytes()),
         "werewolf/interventions/mapper/runtime.py": sha256_bytes(Path(runtime.__file__).read_bytes()),
     }}
-
-
-def test_selected_study_digest_mismatch_fails(monkeypatch, tmp_path):
-    study, _ = synthetic_study(tmp_path, monkeypatch)
-    with pytest.raises(final.FinalMapperError, match="digest"):
-        final.verify_selected_study(study.path)
-
-
-def test_selected_model_mismatch_fails(monkeypatch, tmp_path):
-    study, _ = synthetic_study(tmp_path, monkeypatch, selected=MODEL_SPECS[2].name)
-    monkeypatch.setattr(final, "STUDY_DIGEST", study.manifest_digest)
-    with pytest.raises(final.FinalMapperError, match="selection"):
-        final.verify_selected_study(study.path)
-
-
-def test_selected_population_mismatch_fails(monkeypatch, tmp_path):
-    study, _ = synthetic_study(tmp_path, monkeypatch, positive_offset=1)
-    monkeypatch.setattr(final, "STUDY_DIGEST", study.manifest_digest)
-    with pytest.raises(final.FinalMapperError, match="population"):
-        final.verify_selected_study(study.path)
-
-
-def test_frozen_study_candidate_identity_and_label_must_match(monkeypatch, tmp_path):
-    study, examples = synthetic_study(tmp_path, monkeypatch)
-    assert final.validate_study_candidate_population(study, examples) == \
-        final.candidate_identity_digest(examples)
-    changed = (replace(examples[0], theta_ac=not examples[0].theta_ac), *examples[1:])
-    with pytest.raises(final.FinalMapperError, match="differs"):
-        final.validate_study_candidate_population(study, changed)
-
-
-def test_full_fit_and_model_serialization_are_deterministic(monkeypatch, tmp_path):
-    study, examples = synthetic_study(tmp_path, monkeypatch)
-    monkeypatch.setattr(final, "STUDY_DIGEST", study.manifest_digest)
-    provenance = oof_provenance()
-    first = fit_full_development(examples, final.SELECTED_SPEC, provenance)
-    second = fit_full_development(examples, final.SELECTED_SPEC, provenance)
-    assert first.manifest == second.manifest
-    assert first.preprocessor.columns() == second.preprocessor.columns()
-    assert len(first.preprocessor.columns()) == 16
-    assert first.preprocessor.knots == second.preprocessor.knots
-    assert len(first.manifest["training_game_ids"]) == 5
-    assert first.manifest["training_candidate_count"] == 20
-    assert first.manifest["training_scope"] == "full_development"
-    assert first.manifest["model_spec"] == final.SELECTED_SPEC.record()
-    source = source_record()
-    identity = final.candidate_identity_digest(examples)
-    artifact1 = final.publish_full_mapper(tmp_path / "final-a", fitted=first,
-        rows=examples, study=study, source=source, candidate_digest=identity)
-    artifact2 = final.publish_full_mapper(tmp_path / "final-b", fitted=second,
-        rows=examples, study=study, source=source, candidate_digest=identity)
-    assert artifact1.manifest_digest == artifact2.manifest_digest
-    assert (artifact1.path / "model.json").read_bytes() == (artifact2.path / "model.json").read_bytes()
-    assert artifact1.manifest["training"]["candidate_identity_digest"] == identity
-    assert artifact1.manifest["training"]["theta_positive_rows"] == sum(
-        row.theta_ac for row in examples)
-    assert artifact1.manifest["model"]["feature_order"] == list(first.preprocessor.columns())
-    assert artifact1.manifest["model"]["preprocessing"]["knots"] == \
-        json.loads((artifact1.path / "model.json").read_text())["preprocessing"]["knots"]
-    assert artifact1.manifest["calibration"] == "none"
-    assert artifact1.manifest["probability_name"] == "p_tilde"
-    verify_artifact(artifact1.path,
-        expected_artifact_type="phase2_full_development_oof_mapper",
-        expected_schema_version=final.FINAL_VERSION)
-
-
-def test_runner_passes_all_21638_rows_without_final_q_feature_path(monkeypatch):
-    sentinel = tuple(range(21638))
-    study = SimpleNamespace(manifest_digest=final.STUDY_DIGEST, path=Path("/tmp/study"),
-                            manifest={"inputs": {"oof": oof_provenance().record()}})
-    monkeypatch.setattr(runner, "preflight", lambda profile: (Path("/tmp/final"), {}, study))
-    monkeypatch.setattr(runner.OOFProvenance, "from_evaluation_root",
-                        classmethod(lambda cls, root: oof_provenance()))
-    monkeypatch.setattr(runner.offline, "build_development_layer",
-                        lambda publication, evaluation: SimpleNamespace(candidates=sentinel))
-    monkeypatch.setattr(runner.development, "validate_population", lambda layer, oof: None)
-    monkeypatch.setattr(runner.final, "validate_study_candidate_population",
-                        lambda selected_study, candidate_rows: "a" * 64)
-
-    def capture_fit(candidate_rows, spec, oof):
-        assert candidate_rows is sentinel and len(candidate_rows) == 21638
-        assert spec is final.SELECTED_SPEC
-        return SimpleNamespace(manifest={"oof_q": oof.record()})
-
-    monkeypatch.setattr(runner, "fit_full_development", capture_fit)
-    monkeypatch.setattr(runner.final, "publish_full_mapper", lambda *args, **kwargs: kwargs)
-    output = runner.run_final_fit("unused-profile")
-    assert output["rows"] is sentinel
-    assert output["candidate_digest"] == "a" * 64
-
-
-def test_final_preflight_is_read_only_and_rejects_existing_destination(monkeypatch, tmp_path):
-    study, _ = synthetic_study(tmp_path, monkeypatch)
-    monkeypatch.setattr(final, "STUDY_DIGEST", study.manifest_digest)
-    monkeypatch.setattr(final, "STUDY_PATH", study.path)
-    monkeypatch.setattr(runner, "attest_final_source",
-                        lambda: {"commit": "b" * 40, "source_sha256": {}})
-    monkeypatch.setattr(runner.offline, "build_development_layer",
-                        lambda *_args: pytest.fail("preflight read the full publication"))
-    root = tmp_path / "storage"
-    root.mkdir()
-    profile = tmp_path / "profile.json"
-    profile.write_text(json.dumps({"artifact_root": str(root)}))
-    destination, source, selected = runner.preflight(profile)
-    assert source["commit"] == "b" * 40
-    assert selected.manifest_digest == study.manifest_digest
-    assert not destination.exists()
-    destination.parent.mkdir(parents=True)
-    destination.mkdir()
-    with pytest.raises(final.FinalMapperError, match="already exists"):
-        runner.preflight(profile)
 
 
 def test_runtime_q_schema_validation():
@@ -311,13 +173,9 @@ def test_runtime_pk_entropy_conditions_on_public_competition():
 
 
 def test_runtime_feature_parity_and_uncalibrated_p_tilde(monkeypatch, tmp_path):
-    study, examples = synthetic_study(tmp_path, monkeypatch)
-    monkeypatch.setattr(final, "STUDY_DIGEST", study.manifest_digest)
+    examples = patch_synthetic_counts(monkeypatch)
     fitted = fit_full_development(examples, final.SELECTED_SPEC, oof_provenance())
-    artifact = final.publish_full_mapper(tmp_path / "final", fitted=fitted,
-        rows=examples, study=study, source=source_record(),
-        candidate_digest=final.candidate_identity_digest(examples))
-    monkeypatch.setattr(runtime, "STUDY_DIGEST", study.manifest_digest)
+    artifact = publish_mapper_fixture(tmp_path / "final", fitted, examples)
     monkeypatch.setattr(final.mapper, "_fit_mapper",
                         lambda *_args, **_kwargs: pytest.fail("runtime refit a mapper"))
     loaded = runtime.load_runtime_mapper_for_development(artifact.path,
@@ -385,12 +243,9 @@ def _source_blob(root, revision, relative):
     ("model", "invalid frozen feature order"),
 ])
 def test_mapper_loader_checks_current_source_and_frozen_model_lineage(monkeypatch, tmp_path, fault, error):
-    study, examples = synthetic_study(tmp_path, monkeypatch)
-    monkeypatch.setattr(final, "STUDY_DIGEST", study.manifest_digest)
-    monkeypatch.setattr(runtime, "STUDY_DIGEST", study.manifest_digest)
+    examples = patch_synthetic_counts(monkeypatch)
     fitted = fit_full_development(examples, final.SELECTED_SPEC, oof_provenance())
-    original = final.publish_full_mapper(tmp_path / "exact", fitted=fitted, rows=examples, study=study,
-        source=source_record(), candidate_digest=final.candidate_identity_digest(examples))
+    original = publish_mapper_fixture(tmp_path / "exact", fitted, examples)
     manifest = {k: v for k, v in original.manifest.items() if k not in ("manifest_digest", "file_table")}
     files = {n: (original.path / n).read_bytes() for n in original.manifest["file_table"]}
     if fault == "historical":

@@ -265,14 +265,6 @@ def test_evidence_sink_required_and_failure_blocks_language(runtime, monkeypatch
     assert f.writes[-1][0] == "preparation-failure"
 
 
-def test_randomized_campaign_entry_does_not_admit_router(runtime, monkeypatch, tmp_path):
-    f = router_fixture(runtime, monkeypatch, tmp_path, ProbeStrategy.IMMEDIATE_REDIRECT)
-    runtime.require_online_gameplay_hook()
-    with pytest.raises(TypeError, match="not randomized pilot preflight"):
-        runtime.run_online_game(f.env, (), (), recorder=f.recorder,
-                               call_audit=f.call_audit, pilot=f.pilot, preflight=None)
-
-
 @pytest.mark.parametrize("eligible", [False, True])
 def test_actual_production_eval_installs_router_hook_and_baseline_vote(runtime, monkeypatch, tmp_path, eligible):
     f = router_fixture(runtime, monkeypatch, tmp_path, ProbeStrategy.IMMEDIATE_REDIRECT)

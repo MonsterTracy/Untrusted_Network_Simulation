@@ -230,37 +230,23 @@ def test_capsule_interface_never_retries_uncertain_request(capsule_client,monkey
     assert len(calls)==1 and c._owner.cleanup['pid_exit_confirmed']
 
 
-@pytest.mark.parametrize('lane',['gameplay','phase2'])
-def test_real_server_Q_interface_branch_never_builds_gameplay(capsule_client,tmp_path,monkeypatch,capsys,lane):
-    from types import SimpleNamespace
+def test_real_server_Q_interface_branch_never_builds_gameplay(capsule_client, tmp_path, monkeypatch):
     from werewolf.observer_dtrs.final_tom_wire import ROOT
     from werewolf.interventions import gameplay_server as gameplay
-    from werewolf.interventions.online import server as phase2
     make,model=capsule_client
     def forbidden(*args,**kwargs):pytest.fail('full campaign must not be entered')
     monkeypatch.setattr(gameplay,'server_inputs',forbidden)
-    monkeypatch.setattr(phase2,'load_server_inputs',forbidden)
     with make() as c:
-        p=prefix_for(game_id=lane)
-        if lane=='gameplay':
-            with pytest.raises(ValueError, match='controlled capsule check requires'):
-                gameplay.execute_server(
-                    None, repo=tmp_path, work=tmp_path / 'unused', destination=tmp_path / 'unused-pub',
-                    runtime_check_only=True, predictor=c, public_pre=p)
-            r=gameplay.execute_server(None,repo=ROOT,work=tmp_path/'unused',destination=tmp_path/'unused-pub',
-                runtime_check_only=True,predictor=c,public_pre=p)
-            with pytest.raises(ValueError):
-                gameplay.execute_server(None,repo=ROOT,work=tmp_path/'unused',destination=tmp_path/'unused-pub',
-                    allow_gpu=True,predictor=c,public_pre=p)
-        else:
-            args = SimpleNamespace(repo=tmp_path, preflight_only=True, resume=False)
-            with pytest.raises(ValueError, match='controlled capsule check requires'):
-                phase2.execute_server_campaign(args, predictor=c, public_pre=p)
-            args.repo = ROOT
-            assert phase2.execute_server_campaign(args,predictor=c,public_pre=p)==0
-            r=json.loads(capsys.readouterr().out)['q_interface']
-            args.preflight_only=False
-            with pytest.raises(ValueError):phase2.execute_server_campaign(args,predictor=c,public_pre=p)
+        p = prefix_for(game_id='gameplay')
+        with pytest.raises(ValueError, match='controlled capsule check requires'):
+            gameplay.execute_server(
+                None, repo=tmp_path, work=tmp_path / 'unused', destination=tmp_path / 'unused-pub',
+                runtime_check_only=True, predictor=c, public_pre=p)
+        r=gameplay.execute_server(None,repo=ROOT,work=tmp_path/'unused',destination=tmp_path/'unused-pub',
+            runtime_check_only=True,predictor=c,public_pre=p)
+        with pytest.raises(ValueError):
+            gameplay.execute_server(None,repo=ROOT,work=tmp_path/'unused',destination=tmp_path/'unused-pub',
+                allow_gpu=True,predictor=c,public_pre=p)
         assert r['status']=='CONTROLLED_Q_INTERFACE_PASS'
         assert r['online_gameplay_ready'] is False and r['full_campaign_preflight_passed'] is False
         assert 'CAPSULE_ONLINE_SCOPE_NOT_QUALIFIED' in r['blockers']

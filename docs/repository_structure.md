@@ -14,7 +14,7 @@ This map locates current implementations and operator entrypoints. See the
 | Observer-DTRS | [observer_dtrs](../werewolf/observer_dtrs/) owns conditional event estimation, cognitive risks and three-way judgments. Its evidence does not itself define language-action utility. |
 | Strategy | [strategy](../werewolf/strategy/) owns reusable candidate generation, counterfactual ToM and MultiMind speech planning. |
 | Speech | [Constrained speech](../werewolf/speech/constrained.py) checks public eligibility. [Realization](../werewolf/speech/realization.py) verifies one V1 speech action. The [commit workflow](../werewolf/speech/commit_workflow.py) uses the [canonical speech binding](../werewolf/speech/verified_commit.py) and the existing recorder transaction. |
-| Phase-2 | [interventions](../werewolf/interventions/) owns shared actions and evidence, [Mapper](../werewolf/interventions/mapper/), [Language](../werewolf/interventions/language/), [Online](../werewolf/interventions/online/), and Terminal statistics. Gameplay and shared modules sit at the package root. See the [Phase-2 navigation](research/phase2-current-status.md) for execution entrypoints and Source inventories. |
+| Phase-2 | [interventions](../werewolf/interventions/) owns shared actions and evidence, [Mapper](../werewolf/interventions/mapper/), [Language](../werewolf/interventions/language/), and [shared runtime and evidence checks](../werewolf/interventions/online/). Gameplay and shared modules sit at the package root. See the [Phase-2 navigation](research/phase2-current-status.md) for execution entrypoints and Source inventories. |
 | Evaluation | [ToM reporting](../werewolf/tom/reporting.py), [Baseline analysis](../werewolf/tom_llm/baseline_analysis.py), and [Gameplay results](../werewolf/interventions/gameplay.py) retain their distinct populations and endpoints. |
 | scripts | [scripts](../scripts/) supplies operator and analysis commands, experiment setup and the study-specific support modules listed below. |
 
@@ -30,7 +30,7 @@ console entry is `uns=werewolf.cli:main`. The module command
 | Collection and service operation | [collect_games.py](../scripts/collect_games.py) freezes inputs and coordinates the existing `uns collect` path. [Read-only inspection](../scripts/inspect_canonical_collection_readonly.py) examines collection metadata. [start_vllm.sh](../scripts/start_vllm.sh) activates the registered serving environment and execs the deployment YAML; its server paths are not portable installation defaults. See [data operations](research/data-acquisition-preprocessing.md) and [deployment](server-execution.md#local-qwen-service). |
 | Current ToM assets | The [5,800-game Release and Epoch 35](research-overview.md#current-research-assets) navigation identifies the published model, Independent Test evaluation and paired Gameplay. |
 | Historical ToM and DTRS tools | [Final Fit](qwen3-final-fit.md) and [D2/D3 studies](research-overview.md#historical-research-assets) use their archived sources. [Capsule compilation](../scripts/build_final_tom_capsule.py) retains the applicable model and input contracts. See [archive recovery](research-overview.md#historical-research-assets) before using retired inputs. |
-| Phase-2 research and reproduction | [Mapper study](../scripts/run_phase2_mapper_study.py), [Mapper final fit](../scripts/run_phase2_mapper_final_fit.py), [language Smoke](../scripts/run_phase2_language_smoke.py), [Online campaign](../scripts/phase2_online_campaign.py) and [Gameplay campaign](../scripts/phase2_gameplay_campaign.py) retain source and artifact requirements. The [Phase-2 navigation](research/phase2-current-status.md) identifies archived inputs and the separate Pilot and Gameplay endpoints. |
+| Phase-2 research and reproduction | Mapper training and standalone Pilot campaigns use their frozen Git Sources. The [Gameplay campaign](../scripts/phase2_gameplay_campaign.py) retains source and artifact checks, including the [Smoke source](../scripts/run_phase2_language_smoke.py). The [Phase-2 navigation](research/phase2-current-status.md) identifies archived inputs and the separate Pilot and Gameplay endpoints. |
 | Historical statistics | [Historical OOF Reference](../werewolf/tom_llm/reference.py) and [Gameplay analysis](../scripts/analyze_tom_gameplay_ablation.py) read distinct evidence and do not imply interchangeable populations or outcomes. |
 | Retired research prototypes | The controlled UCT, planning snapshot, native-action evidence linkage and synthetic speech comparisons are available at Git tag `archive/pre-research-retirement-20261202`. See the [synthetic speech comparison report](research/observer-dtrs-contextual-speech-prototype.md) for its original input and evidence scope. |
 | Development diagnostics | [Phase-2 pilot support](../scripts/diagnostics/phase2_pilot_support.py) summarizes an existing dataset JSON and prints the result to stdout. |
@@ -43,8 +43,8 @@ Non-CLI files under `scripts/` have the following current import roles.
 | --- | --- |
 | [__init__.py](../scripts/__init__.py) | Installable operator-package boundary; importing it starts no runtime. |
 | [diagnostics/__init__.py](../scripts/diagnostics/__init__.py) | Package marker for the local diagnostic commands. |
-| [phase2_integration_seam.py](../scripts/phase2_integration_seam.py) | Thin exports listed in the Pilot Source inventory. [language/execution.py](../werewolf/interventions/language/execution.py) owns speech preparation and calls the verifier. |
 | [remote_tom_protocol.py](../scripts/remote_tom_protocol.py), [remote_tom_provider.py](../scripts/remote_tom_provider.py) | Shared wire validation and injected Gameplay-side provider; neither is a model-service launcher. |
+| [paper_backbone_contrasts.py](../scripts/paper_backbone_contrasts.py) | Reads sealed OOF inputs for the historical Baseline Reference. |
 | [tom_gameplay_ablation.py](../scripts/tom_gameplay_ablation.py) | Callable experiment integration used by the existing paired collection/smoke operators; preserves their original scientific contract. |
 
 ## Installation and checkout scope
@@ -62,10 +62,7 @@ Formal tools require their actual pinned inputs and execution Source. Historical
 documents retain their own dates and do not authorize a new run on current HEAD.
 
 `find_packages()` currently includes `scripts` and some `tests` packages as well
-as `werewolf`, including Strategy. The three artificial comparison scripts above
-reuse `tests.observer_dtrs.test_speech_runtime` fixtures and are explicitly
-repository/development tools. Excluding tests from packaging without addressing
-those consumers would change their behavior; no such packaging change is made.
+as `werewolf`, including Strategy.
 Root `run_random` remains declared in `py_modules` for its thin exports and
 Source inventories. No standalone wheel support is established by this map.
 

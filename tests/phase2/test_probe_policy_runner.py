@@ -282,9 +282,11 @@ def test_structural_mismatch_stops_without_fallback(runtime, monkeypatch, tmp_pa
 
 
 def test_real_production_callable_signature_accepts_same_hook(runtime):
-    runtime.require_online_gameplay_hook()
     import inspect
-    assert inspect.signature(runtime.run_canonical_game).parameters["online_pilot"].kind is inspect.Parameter.KEYWORD_ONLY
+
+    signature = inspect.signature(runtime.run_canonical_game)
+    assert signature.parameters["online_pilot"].kind is inspect.Parameter.KEYWORD_ONLY
+    signature.bind(None, (), (), canonical_recorder=None, call_audit=None, online_pilot=None)
 
 
 def test_probe_path_has_no_terminal_risk_lambda_or_router_import(runtime):

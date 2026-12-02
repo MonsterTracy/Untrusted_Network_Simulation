@@ -152,7 +152,7 @@ def execute_report_event_games(*, plan, reference_collection, assignment_seed,
 
 def verify_router(ledger, allocation, history, bundle):
     """Re-use the frozen lifecycle and canonical language proof validators."""
-    from werewolf.interventions.online.server import ServerRuntimeFactory
+    from werewolf.interventions.online.server import _probe_pre, _verify_probe_stage
     game_plan = collection_plan_from_record(ledger.plan["game_plan"])
     from werewolf.canonical_collection.attempt_ledger import _claim_from_record
     claim = _claim_from_record(history[0]["payload"]["claim"], game_plan)
@@ -209,13 +209,13 @@ def verify_router(ledger, allocation, history, bundle):
                 writeahead["T1" if event == "T1_ATTEMPTED" else "T3"] = {
                     c["call_id"] for c in canonical["backend_calls"]}
             if record["continuation"]["opportunity"] is not None:
-                ServerRuntimeFactory._probe_pre(game_id, record["continuation"]["opportunity"], canonical)
+                _probe_pre(game_id, record["continuation"]["opportunity"], canonical)
             for name, stage in record["stages"].items():
                 if stage is not None:
-                    ServerRuntimeFactory._verify_probe_stage(game_id, digest(assignment), stage, canonical,
+                    _verify_probe_stage(game_id, digest(assignment), stage, canonical,
                         invalid_at_pre=event == f"{name}_LANGUAGE_INVALID")
             if record["observations"]:
-                prefix, public = ServerRuntimeFactory._probe_pre(game_id, assignment["opportunity"], canonical)
+                prefix, public = _probe_pre(game_id, assignment["opportunity"], canonical)
                 actual = [e for e in public.to_records()[len(prefix.public_event_history.events) + 1:]
                           if e["event_type"] == "public_speech"]
                 if any(o != {"event_id": e["event_id"], "event_type": "public_speech", "speaker": e["speaker"], "text": e["raw_text"]}
@@ -245,7 +245,7 @@ def verify_router(ledger, allocation, history, bundle):
         if stage is not None:
             if name not in writeahead or any(c["canonical_call_id"] in writeahead[name] for c in stage["backend_calls"]):
                 raise ValueError("language call precedes stage writeahead")
-            ServerRuntimeFactory._verify_probe_stage(game_id, digest(assignment), stage, full)
+            _verify_probe_stage(game_id, digest(assignment), stage, full)
     return {"triggered": True, "t1_committed": "T1_COMMITTED" in previous,
             "t3_committed": "T3_COMMITTED" in previous}
 

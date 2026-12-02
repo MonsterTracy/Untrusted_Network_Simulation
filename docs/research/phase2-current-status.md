@@ -10,7 +10,7 @@
 
 服务器上的 Mapper Development、M3 Final Mapper、Smoke V1–V3，以及 Terminal 和 Probe 的 Qualification、Pilot、ITT、Estimator 和工作记录，均已归入 `/data/yuxiao/Untrusted_Network_Simulation/archive/retired-methods/phase2/paper-studies/`。对应的 Plan 已归入 `/data/yuxiao/Untrusted_Network_Simulation/archive/retired-methods/phase2/plans/`，继续按各自冻结身份引用。
 
-下文的旧 Phase-2 运行与预检入口用于复现。先按服务器 `archive/research-asset-paths.md` 恢复所需原路径，再使用原 Source 和运行参数。Mapper Development 依赖旧 Publication 以及所选 Backbone 或 Experiment A 的 OOF；Smoke 依赖旧 Publication、OOF 及对应 Mapper。复现 Terminal 或 Probe 还须按其 `run_inputs.json` 恢复旧 Final Fit、M3、Smoke V3 和原 Plan，并保留原 Ledger、失败及资格记录。当前 5,800 局链路见 [正式资料导航](../research-overview.md#current-research-assets)。
+复现旧 Phase-2 运行时，先按服务器 `archive/research-asset-paths.md` 恢复所需原路径，再使用原 Source 和运行参数。Mapper Development 依赖旧 Publication 以及所选 Backbone 或 Experiment A 的 OOF；Smoke 依赖旧 Publication、OOF 及对应 Mapper。复现 Terminal 或 Probe 还须按其 `run_inputs.json` 恢复旧 Final Fit、M3、Smoke V3 和原 Plan，并保留原 Ledger、失败及资格记录。当前 5,800 局链路见 [正式资料导航](../research-overview.md#current-research-assets)。
 
 ## 2026-11-16 职责与结构导航补充
 
@@ -20,7 +20,7 @@
 | --- | --- | --- |
 | Action与Decision Opportunity | [actions](../../werewolf/interventions/actions.py)、[decision_opportunity](../../werewolf/interventions/decision_opportunity.py)、[treatment](../../werewolf/interventions/treatment.py)、[intervention](../../werewolf/interventions/intervention.py) | 当前合法PRE、候选证据、预定行动分配及提交前状态核对；不是通用策略寻优器。 |
 | Language、Verifier与Canonical Commit | [language](../../werewolf/interventions/language/semantics.py)、[verified_speech](../../werewolf/interventions/language/verified_speech.py)、[execution](../../werewolf/interventions/language/execution.py)、[canonical_commit](../../werewolf/interventions/language/canonical_commit.py) | Actor实现预定行动，独立Perceiver/Verifier检查表达，再绑定原Recorder事务；不另造游戏循环。 |
-| Mapper离线与运行时 | [offline](../../werewolf/interventions/offline.py)、[q_representation](../../werewolf/interventions/mapper/q_representation.py)、[mapper](../../werewolf/interventions/mapper/model.py)、[selection](../../werewolf/interventions/mapper/selection.py)、[final](../../werewolf/interventions/mapper/final_fit.py)、[runtime](../../werewolf/interventions/mapper/runtime.py) | 离线人口和特征、Study 与选参、模型来源校验及 score 推断。score 估计社会状态。 |
+| Mapper离线与运行时 | [offline](../../werewolf/interventions/offline.py)、[q_representation](../../werewolf/interventions/mapper/q_representation.py)、[mapper](../../werewolf/interventions/mapper/model.py)、[runtime](../../werewolf/interventions/mapper/runtime.py) | 离线人口和特征、封存模型来源校验及社会状态 score 推断。旧 Study 与选参按原 Source 追溯。 |
 | Terminal、Probe与固定Router | [online_plan](../../werewolf/interventions/online/plan.py)、[online_runner](../../werewolf/interventions/online/runner.py)、[gameplay](../../werewolf/interventions/gameplay.py) | 既有随机分配、PROBE→REDIRECT和Immediate Redirect策略；不代表完整DTRS最优规划或MCTS集成。 |
 | 运行装配与预检 | [online_server](../../werewolf/interventions/online/server.py)、[gameplay_server](../../werewolf/interventions/gameplay_server.py)、[online_preflight](../../werewolf/interventions/online/preflight.py) | 复用Canonical Runtime、模型和语言后端，核对具体执行来源与能力；预检和源码存在不等于正式实验通过。 |
 | Ledger、记录与评价 | [online_ledger](../../werewolf/interventions/online/ledger.py)、[online_records](../../werewolf/interventions/online/records.py)、[pilot_records](../../werewolf/interventions/online/pilot_records.py)、[pilot_dataset](../../werewolf/interventions/online/pilot_dataset.py)、[outcome](../../werewolf/interventions/outcome.py) | Pilot保留日终后果与ITT人口，GameplayLedger保留完整GAME_RESULT。两种终点和恢复合同不同，不能因接口相似而合并。 |
@@ -29,9 +29,9 @@
 
 Strategy 和 Game Runtime 归属整理已完成。人工响应树 UCT 已退出 Mainline，源码保存在 `archive/pre-research-retirement-20261202`。旧 Final-D2 的拟合历史及其 Final-Q 迁移评价状态见[科研总览](../research-overview.md#4-各研究阶段的当前状态)。
 
-原 30 个 Phase-2 模块已迁入 `werewolf/interventions/`。共享模块、Terminal Estimator 和 Gameplay 位于包根目录，Mapper、Language 和 Online 位于各自的子包。静态预检入口为 `python -m werewolf.interventions.online.preflight`。
+现行 Gameplay、动作及记录合同位于正式包，Mapper、Language 和 Online 位于各自子包。旧 Pilot 命令、终端统计及 Mapper 拟合使用各自冻结 Source。
 
-- [Online Campaign](../../scripts/phase2_online_campaign.py) 负责编排命令。[online/plan.py](../../werewolf/interventions/online/plan.py) 构造计划，[online/preflight.py](../../werewolf/interventions/online/preflight.py) 提供共享输入与来源核验，[online/server.py](../../werewolf/interventions/online/server.py) 装配运行时。Online 的 `SOURCE_FILES` 位于预检模块，包含 [Phase-2 历史导出](../../scripts/phase2_integration_seam.py)。实际 Runner 从 [language/execution.py](../../werewolf/interventions/language/execution.py) 导入发言准备函数。
+- [online/plan.py](../../werewolf/interventions/online/plan.py) 保留计划和策略合同，[online/preflight.py](../../werewolf/interventions/online/preflight.py) 保留 Gameplay 资格读取与预验，[online/server.py](../../werewolf/interventions/online/server.py) 保留 Smoke 源码和 Probe 证据校验。旧 Online Pilot 独立执行入口已退出 Mainline。
 - [Gameplay Campaign](../../scripts/phase2_gameplay_campaign.py) 负责命令与参数，[gameplay.py](../../werewolf/interventions/gameplay.py) 管理计划、Ledger 和发布。其 `freeze_source()` 从已跟踪的文件中冻结正式运行所需源码、配置和合同。
 - [历史 Language Smoke](../../scripts/run_phase2_language_smoke.py) 负责样本准备、执行和发布，由 [verified_speech.py](../../werewolf/interventions/language/verified_speech.py) 提供可复用的语言实现与验证。恢复原输入路径后，`--preflight` 可读取经可信摘要核验的 Mapper，并校验选例和输入。冻结 Smoke 运行使用脚本中的 `SOURCE_FILES` 记录执行来源。
 - Terminal Estimator、Terminal ITT 和 Probe ITT 的统计入口已退出 Mainline。复核旧结果时使用各自冻结 Source 及上文归档路径。共享[严格 JSON 解析](../../werewolf/artifact_io/strict_json.py)仍用于当前记录。

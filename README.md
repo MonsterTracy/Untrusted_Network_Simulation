@@ -50,13 +50,13 @@ line; `main` remains the stable-release branch. See the
 |---|---|
 | Game Runtime | Classic7 environment, agents, backends and the authoritative game loop: [game_runtime.py](werewolf/game_runtime.py), [environment](werewolf/envs/), [agents](werewolf/agents/), [backends](werewolf/backends/) |
 | Canonical Data | Collection/evidence audit, whole-game split, V1/V2 publication and release: [Data lifecycle](docs/research/data-acquisition-preprocessing.md) |
-| Observer-conditioned ToM | Public-only non-self suspicion modeling, training/recovery, OOF and sealed Final Fit lifecycles: [ToM contract](docs/tom_contract.md), [Qwen3 Final Fit](docs/qwen3-final-fit.md) |
+| Observer-conditioned ToM | Public-only non-self suspicion modeling, Large training and recovery, Epoch 35 inference and Independent Test evaluation: [current assets](docs/research-overview.md#current-research-assets), [ToM contract](docs/tom_contract.md) |
 | ToM LLM Baselines | Qwen3/Yi/Mistral via `uns tom-llm`: one shared set-task execution path, full-input CPU budget, owned service, durable recovery and sealed paired reports: [operations and current limits](docs/operations/tom-llm-unified.md), [YAML example](configs/paper/tom-llm-operations.example.yaml) |
-| Observer-DTRS D1–D4 | PRE features and conditional event estimation, `LossSpec`, conditional risks, derived thresholds and POS/BND/NEG; Capsule/Broker/Resident Service/Shadow/QUAL engineering: [D2](docs/research/observer-dtrs-v1-d2a-protocol.md), [D3](docs/research/observer-dtrs-v1-d3a-protocol.md), [D4](docs/research/observer-dtrs-v1-d4c2b2-resident-service.md) |
-| Strategy | Reusable candidate plans, counterfactual continuations and research scoring: [werewolf/strategy](werewolf/strategy/). The finite-response-tree UCT prototype is retained research, not the current paper's planning method. |
-| Phase-2 | Action/opportunity contracts, Mapper, verified language, canonical commit and Terminal/Probe/fixed-Router experiments: [module navigation and evidence limits](docs/research/phase2-current-status.md) |
-| Contextual speech research | Opt-in contextual losses and strategy intents through existing Actor/Parser/verified speech, with three-condition synthetic comparisons: [prototype and evidence limits](docs/research/observer-dtrs-contextual-speech-prototype.md) |
-| Experiment A | Paired Qwen3 temporal conditions, continuous/competition-top1 Q and fixed-M3 development contrasts: [temporal contract](docs/adr/0005-isolate-direct-day-phase-features-in-temporal-ablation.md), [paired preparation](werewolf/tom/backbone_study.py), [mapper runner](scripts/run_phase2_mapper_study.py), [statistical consumer](scripts/experiment_a_mapper_contrasts.py) |
+| Observer-DTRS D1–D4 | PRE features, conditional events, risks and POS/BND/NEG. Capsule, Broker and Resident Service provide legal PRE inference. See [historical D1–D4 studies and archived execution paths](docs/research-overview.md#historical-research-assets). |
+| Strategy | Reusable candidate plans, counterfactual continuations and research scoring. See [strategy source](werewolf/strategy/). |
+| Phase-2 | Action and opportunity contracts, frozen Mapper inference, verified language, Canonical Commit and Gameplay orchestration. See [current modules and archived Terminal/Probe studies](docs/research/phase2-current-status.md). |
+| Historical contextual speech research | Three-condition synthetic comparisons and their original evidence scope are recorded in the [prototype report](docs/research/observer-dtrs-contextual-speech-prototype.md). |
+| Experiment A | Paired Qwen3 temporal conditions, continuous/competition-top1 Q and fixed-M3 development contrasts: [temporal contract](docs/adr/0005-isolate-direct-day-phase-features-in-temporal-ablation.md), [archived research and source](docs/research-overview.md#historical-research-assets) |
 | Evaluation and entrypoints | ToM/Baseline metrics, ITT and full-game outcomes answer different research questions. The [module and entrypoint map](docs/repository_structure.md) locates operator commands and shared implementations. |
 
 Strategy and Game Runtime ownership consolidation is complete. Unified Final-D2
@@ -70,8 +70,7 @@ These are source capabilities, not a claim that a frozen real model or formal
 experiment is admitted on this checkout. Runtime/source, data partition and
 artifact guards still apply. Synthetic CPU/controlled-generator tests establish
 contracts and transport behavior, not LLM quality, information gain or win-rate
-improvement. The speech prototype is not a frozen experiment or default game
-policy. Experiment A retains Execution Source
+improvement. Experiment A retains Execution Source
 `39f4ea25906808bf1ed28b05fdfb63865cc3ffb3` and Analysis Source
 `13ca742d7d98e41d5f68e5cb98ad5901f017115c` for the original study.
 
@@ -81,9 +80,8 @@ It reuses existing assets and environments; download and installation are not
 implemented. CPU/Mock tests do not establish completion of the 10,714-request
 formal run. See [the operations guide](docs/operations/tom-llm-unified.md).
 
-Mapper/Experiment A tools and their tests additionally use the `mapper` optional
-dependency group in [setup.py](setup.py). The default CLI and collection flow
-below remain unchanged.
+Mapper inference and the applicable tests use the `mapper` optional dependency
+group in [setup.py](setup.py).
 
 ## Canonical data and Phase-1 ToM path
 

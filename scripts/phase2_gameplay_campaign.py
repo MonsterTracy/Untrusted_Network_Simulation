@@ -20,6 +20,14 @@ from werewolf.interventions.gameplay_server import execute_server, verify_router
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILES = {p: ROOT / f"configs/phase2/router-gameplay-{p}-v1.json" for p in NAMES}
+CUBLAS = ":4096:8"
+
+
+def frozen_environment():
+    value = os.environ.get("CUBLAS_WORKSPACE_CONFIG")
+    if value is not None and value != CUBLAS:
+        raise ValueError("CUBLAS_WORKSPACE_CONFIG must be :4096:8")
+    os.environ["CUBLAS_WORKSPACE_CONFIG"] = CUBLAS
 
 
 def check_paths(*paths):
@@ -176,7 +184,6 @@ def main(argv=None):
                                              expected_plan=plan)
             result = {"valid": True, "manifest_digest": artifact.manifest_digest}
         else:
-            from scripts.phase2_online_campaign import frozen_environment
             frozen_environment()
             result = execute_server(plan, repo=ROOT, work=paths["work"], destination=paths["destination"],
                                     preflight_only=args.command == "preflight",

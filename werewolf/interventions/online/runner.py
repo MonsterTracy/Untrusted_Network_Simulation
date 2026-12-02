@@ -1,20 +1,16 @@
 """Explicit opt-in terminal/Probe pilots and Router policies; no checkpoint replay.
 
-Production orchestration shared by the server CLI and scripted tests.
-Default gameplay does not import or enable this module.
+Router 重用显式干预 Hook。默认游戏不会启用此 Hook。
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-import inspect
-from pathlib import Path
-import os
+from dataclasses import replace
 
 from werewolf.game_runtime import eval as run_canonical_game
 from werewolf.interventions.language.execution import prepare_phase2_intervention_speech
 from werewolf.artifact_io import (
-    canonical_json_bytes, canonical_jsonl_bytes, publish_artifact, sha256_bytes,
+    canonical_json_bytes, sha256_bytes,
 )
 from werewolf.interventions.actions import Action, context_from_pre
 from werewolf.interventions.online.backend_audit import Phase2BackendCallAuditV1
@@ -40,20 +36,13 @@ from werewolf.interventions.offline import phase_context
 from werewolf.interventions.outcome import (
     extract_phase2_day_outcome, reference_tables_digest,
 )
-from werewolf.interventions.online.pilot_dataset import (
-    Phase2OnlineConsequenceDatasetV1, analyze_phase2_online_support_record,
-    build_phase2_consequence_dataset, build_phase2_online_dataset_from_ledger,
-)
 from werewolf.speech.validation import normalize_player
 from werewolf.interventions.online.pilot_records import PublicProbeObservationV1
 from werewolf.interventions.treatment import build_phase2_treatment
 
 
-ARTIFACT_NAME = "paper-phase2-online-terminal-pilot-v1"
 QUALIFICATION_NAME = "paper-phase2-online-terminal-qualification-v1"
 ARTIFACT_VERSION = "phase2_online_terminal_pilot_v1"
-PROBE_ARTIFACT_NAME = "paper-phase2-online-probe-pilot-v1"
-PROBE_QUALIFICATION_NAME = "paper-phase2-online-probe-qualification-v3"
 
 
 def predictor_source_digest(predictor):
@@ -501,197 +490,3 @@ class OnlineTerminalPilotRunnerV1:
                     self.record_evidence("game-result", self.records[game_id])
                 self.ledger.persist_game_result(game_id, winner)
         self._active_game_id = None
-
-
-def require_online_gameplay_hook() -> None:
-    """Validate the actual production callable without starting a game."""
-    signature = inspect.signature(run_canonical_game)
-    hook = signature.parameters.get("online_pilot")
-    if hook is None or hook.kind is not inspect.Parameter.KEYWORD_ONLY:
-        raise TypeError("production gameplay requires an explicit online_pilot PRE hook")
-    signature.bind(None, (), (), canonical_recorder=None, call_audit=None,
-                   online_pilot=None)
-
-
-def run_online_game(env, agents, roles, *, recorder, call_audit,
-                    pilot: OnlineTerminalPilotRunnerV1, preflight):
-    """The canonical loop is unchanged unless this explicit hook is supplied."""
-    if not isinstance(pilot, OnlineTerminalPilotRunnerV1):
-        raise TypeError("explicit online Pilot-T runner required")
-    if isinstance(pilot.plan, Phase2RouterPolicyV1):
-        raise TypeError("Router policy requires its own experiment admission, not randomized pilot preflight")
-    from werewolf.interventions.online.preflight import PilotPreflightV1
-    if (not isinstance(preflight, PilotPreflightV1)
-            or preflight.online_randomized_pilot_ready is not True
-            or preflight.publication_only
-            or not isinstance(pilot.ledger, OnlinePilotAssignmentLedgerV1)
-            or preflight.online_plan_digest != pilot.plan.digest()
-            or preflight.source_commit_pin != pilot.ledger.source_commit
-            or preflight.reference_tables_digest_pin != pilot.reference_artifact_digest
-            or preflight.runtime_token !=
-               (id(env), id(recorder), id(call_audit), id(pilot.backend),
-                id(pilot.predictor), id(pilot.mapper), id(pilot.reference_tables),
-                id(pilot.ledger))):
-        raise ValueError("online Pilot-T preflight does not bind this plan/runtime")
-    require_online_gameplay_hook()
-    pilot.start_game(recorder.game_id)
-    return run_canonical_game(env, agents, roles, canonical_recorder=recorder,
-                              call_audit=call_audit, online_pilot=pilot)
-
-
-@dataclass(frozen=True)
-class OnlinePilotRuntimeBundleV1:
-    """Server-supplied canonical game runtime; construction must make no model call."""
-
-    env: object
-    agents: tuple
-    roles: tuple
-    recorder: object
-    call_audit: object
-    pilot: OnlineTerminalPilotRunnerV1
-    preflight: object
-
-
-def run_online_campaign(game_ids: tuple[str, ...], runtime_factory, *,
-                        ledger: OnlinePilotAssignmentLedgerV1) -> dict:
-    """Use new game IDs until the frozen assignment target or safety cap.
-
-    The caller pre-registers game IDs and supplies a fresh canonical runtime
-    and passed preflight per game. An exception stops the campaign with the
-    durable journal intact; no game is replayed and no arm is reassigned.
-    """
-    if (not isinstance(ledger, OnlinePilotAssignmentLedgerV1)
-            or not callable(runtime_factory)
-            or not isinstance(game_ids, tuple)
-            or any(not isinstance(game_id, str) or not game_id for game_id in game_ids)
-            or len(set(game_ids)) != len(game_ids)):
-        raise ValueError("campaign requires unique pre-registered game IDs")
-    for game_id in game_ids:
-        if ledger.status() != "RUNNING":
-            break
-        if game_id in ledger.snapshot()["games"]:
-            continue  # prior attempt is not replayable without a simulator checkpoint
-        bundle = runtime_factory(game_id)
-        if (not isinstance(bundle, OnlinePilotRuntimeBundleV1)
-                or bundle.recorder.game_id != game_id
-                or bundle.pilot.ledger is not ledger
-                or bundle.pilot.plan.digest() != ledger.plan.digest()):
-            raise ValueError("server runtime does not bind this campaign/game")
-        run_online_game(bundle.env, bundle.agents, bundle.roles,
-                        recorder=bundle.recorder, call_audit=bundle.call_audit,
-                        pilot=bundle.pilot, preflight=bundle.preflight)
-    snapshot = ledger.snapshot()
-    return {"campaign_purpose": ledger.plan.campaign_purpose,
-            "target_assignment_count": ledger.plan.target_assignment_count,
-            "games_attempted": snapshot["games_attempted"],
-            "assignment_count": snapshot["assignment_count"],
-            "status": ledger.status(), "sealable": ledger.sealable()}
-
-
-def build_online_dataset(pilot: OnlineTerminalPilotRunnerV1, *,
-                         source_commit: str,
-                         execution_verifier, allow_synthetic=False):
-    if pilot.ledger is not None:
-        if source_commit != pilot.ledger.source_commit:
-            raise ValueError("dataset source differs from assignment ledger")
-        return build_phase2_online_dataset_from_ledger(
-            pilot.ledger, execution_verifier=execution_verifier,
-            allow_synthetic=allow_synthetic)
-    return build_phase2_consequence_dataset(
-        source_commit=source_commit,
-        online_pilot_plan_digest=pilot.plan.digest(),
-        online_records=tuple(pilot.records.values()),
-        games_seen=len(pilot.state.games_seen),
-        eligible_opportunities=pilot.state.eligible_opportunities,
-        execution_verifier=execution_verifier, allow_synthetic=allow_synthetic)
-
-
-def publish_online_pilot(destination: Path, *, pilot, dataset, preflight,
-                         server_run_provenance: dict | None = None) -> str:
-    """Future server-only immutable publication; never called by default."""
-    from werewolf.interventions.online.preflight import PilotPreflightV1
-    if os.path.lexists(destination):
-        raise FileExistsError("online pilot destination must be absent")
-    is_probe = isinstance(pilot.plan, Phase2OnlineProbePilotPlanV1)
-    expected_name = ((PROBE_QUALIFICATION_NAME if pilot.plan.campaign_purpose == "qualification"
-                      else PROBE_ARTIFACT_NAME) if is_probe else
-                     (QUALIFICATION_NAME if pilot.plan.campaign_purpose == "qualification"
-                      else ARTIFACT_NAME))
-    if destination.name != expected_name:
-        raise ValueError("qualification and formal pilot require distinct artifact names")
-    if is_probe:
-        pins = server_run_provenance
-        protocol = Path(__file__).resolve().parents[3] / "docs/research/phase2-probe-policy-protocol-v1.md"
-        if (not isinstance(pins, dict)
-                or pins.get("probe_policy_protocol_sha256") != sha256_bytes(protocol.read_bytes())
-                or any(not isinstance(pins.get(key), str) or len(pins[key]) != 64
-                       or any(c not in "0123456789abcdef" for c in pins[key]) for key in (
-                           "probe_policy_protocol_sha256", "probe_campaign_profile_digest"))):
-            raise ValueError("Probe publication requires bound protocol/profile provenance")
-    if not isinstance(preflight, PilotPreflightV1) or not preflight.ready:
-        raise ValueError("formal online pilot requires a passed frozen preflight")
-    source_provenance = preflight.source_provenance
-    smoke_v3_manifest_digest = preflight.smoke_v3_manifest_digest
-    if (not isinstance(dataset, Phase2OnlineConsequenceDatasetV1)
-            or not isinstance(pilot.ledger, OnlinePilotAssignmentLedgerV1)
-            or pilot.ledger.status() != "READY_TO_SEAL"
-            or not pilot.ledger.sealable()
-            or dataset.manifest.get("ledger_digest") !=
-               pilot.ledger.snapshot()["events"][-1]["digest"]
-            or dataset.manifest["assignment_count"] != pilot.plan.target_assignment_count
-            or dataset.manifest.get("target_assignment_count") !=
-               pilot.plan.target_assignment_count
-            or dataset.manifest.get("campaign_purpose") != pilot.plan.campaign_purpose
-            or dataset.manifest.get("estimator_eligible") !=
-               (not is_probe and pilot.plan.campaign_purpose == "pilot")
-            or pilot.plan.selection_status != "FROZEN"
-            or preflight.online_plan_digest != pilot.plan.digest()
-            or preflight.source_commit_pin != dataset.manifest["source_commit"]
-            or preflight.reference_tables_digest_pin != pilot.reference_artifact_digest
-            or preflight.destination != str(destination)
-            or preflight.runtime_token is None
-            or preflight.runtime_token[3:] !=
-               (id(pilot.backend), id(pilot.predictor), id(pilot.mapper),
-                id(pilot.reference_tables), id(pilot.ledger))
-            or dataset.manifest["synthetic_audit_only"]
-            or dataset.manifest["pilot_plan_digest"] != pilot.plan.digest()
-            or not isinstance(source_provenance, dict)
-            or set(source_provenance) != {"commit", "branch", "tracked_worktree_clean",
-                                         "staged_tracked_changes", "source_sha256"}
-            or source_provenance.get("commit") != dataset.manifest["source_commit"]
-            or source_provenance.get("tracked_worktree_clean") is not True
-            or source_provenance.get("staged_tracked_changes") is not False
-            or not isinstance(smoke_v3_manifest_digest, str)
-            or len(smoke_v3_manifest_digest) != 64):
-        raise ValueError("formal online pilot requires frozen plan and real execution proof")
-    support = analyze_phase2_online_support_record(dataset.to_record())
-    report = (("# Online Probe policy support\n\n" if is_probe else "# Online Pilot-T support\n\n")
-              + "Assignment, execution, and consequence counts are descriptive. "
-              "No lambda or policy effect is fitted.\n")
-    artifact = publish_artifact(destination, manifest_fields={
-        "artifact_type": "phase2_online_probe_pilot" if is_probe else "phase2_online_terminal_pilot",
-        "schema_version": "phase2_online_probe_pilot_v1" if is_probe else ARTIFACT_VERSION,
-        "study_name": expected_name,
-        "campaign_purpose": pilot.plan.campaign_purpose,
-        "target_assignment_count": pilot.plan.target_assignment_count,
-        "completion_status": "COMPLETE",
-        "ledger_digest": dataset.manifest["ledger_digest"],
-        "pilot_plan_digest": pilot.plan.digest(),
-        "source_provenance": source_provenance,
-        "smoke_v3_manifest_digest": smoke_v3_manifest_digest,
-        "mapper_artifact_digest": pilot.mapper.artifact_digest,
-        "q_source_digest": predictor_source_digest(pilot.predictor),
-        "reference_artifact_digest": pilot.reference_artifact_digest,
-        **({"server_run_provenance": server_run_provenance}
-           if server_run_provenance is not None else {}),
-    }, files={
-        "pilot_plan.json": canonical_json_bytes(pilot.plan.to_record()),
-        "assignments.jsonl": canonical_jsonl_bytes(dataset.assignments),
-        "executions.jsonl": canonical_jsonl_bytes(dataset.executions),
-        "consequences.jsonl": canonical_jsonl_bytes(dataset.consequences),
-        "backend_calls.jsonl": canonical_jsonl_bytes(dataset.backend_calls),
-        **({"strategy_stages.jsonl": canonical_jsonl_bytes(dataset.strategy_stages)} if is_probe else {}),
-        "metrics/support.json": canonical_json_bytes(support),
-        "report.md": report.encode("utf-8"),
-    })
-    return artifact.manifest_digest

@@ -5,10 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from werewolf.interventions.online import plan as online_plan, preflight
-from tests.canonical_collection.test_attempt_ledger import _plan
-from tests.phase2.test_probe_campaign_integration import assembly
-from werewolf.artifact_io import canonical_json_bytes
+from scripts import collect_games as collection
+from werewolf.interventions.online import plan as online_plan
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -23,7 +21,7 @@ EXCLUSION_DIGESTS = {
 
 
 def test_v3_freezes_new_identity_seed_budget_paths_and_prior_plan_digests():
-    profile = online_plan.read_profile(policy="probe", qualification=True)
+    profile = online_plan.read_json(ROOT / "configs/phase2/online-probe-qualification-v3.json")
     v2 = online_plan.read_json(ROOT / "configs/phase2/online-probe-qualification-v2.json")
     assert profile["pilot_id"] == "paper-phase2-online-probe-qualification-v3"
     payload = (profile["pilot_id"] + ":assignment").encode("utf-8")
@@ -38,9 +36,6 @@ def test_v3_freezes_new_identity_seed_budget_paths_and_prior_plan_digests():
         assert profile[field] == v2[field].replace("qualification-v2", "qualification-v3")
     assert {Path(item["path"]).name: item["plan_digest"]
             for item in profile["excluded_game_plans"]} == EXCLUSION_DIGESTS
-    plan = online_plan.pilot_plan(profile).to_record()
-    assert plan["immediate_redirect_probability"] == plan["probe_then_redirect_probability"] == 0.5
-    assert plan["max_assignments_per_game"] == 1
 
 
 @pytest.mark.parametrize(("version", "expected_digest"), (
@@ -52,8 +47,7 @@ def test_historical_qualification_profiles_remain_byte_identical(version, expect
     assert hashlib.sha256(path.read_bytes()).hexdigest() == expected_digest
 
 
-def test_v3_is_disjoint_from_all_prior_planned_pools_using_production_derivation(assembly):
-    collection, _ = assembly
+def test_v3_is_disjoint_from_all_prior_planned_pools_using_production_derivation():
     pools = {}
     for version in ("v1", "v2", "v3"):
         profile = online_plan.read_json(ROOT / f"configs/phase2/online-probe-qualification-{version}.json")
@@ -72,8 +66,8 @@ def test_v3_is_disjoint_from_all_prior_planned_pools_using_production_derivation
 
 
 def test_formal_freezes_v3_provenance_and_operational_cap():
-    formal = online_plan.read_profile(policy="probe")
-    v3 = online_plan.read_profile(policy="probe", qualification=True)
+    formal = online_plan.read_json(ROOT / "configs/phase2/online-probe-formal-v1.json")
+    v3 = online_plan.read_json(ROOT / "configs/phase2/online-probe-qualification-v3.json")
     assert formal["target_assignment_count"] == 200
     assert formal["assignment_seed"] == 6449283966833280907
     assert formal["max_games_attempted"] == formal["target_assignment_count"] * (
@@ -87,13 +81,10 @@ def test_formal_freezes_v3_provenance_and_operational_cap():
     }
     assert {Path(item["path"]).name: item["plan_digest"]
             for item in formal["excluded_game_plans"]} == EXCLUSION_DIGESTS
-    plan = online_plan.pilot_plan(formal)
-    assert plan.target_assignment_count == 200 and plan.max_games_attempted == 800
 
 
-def test_formal_full_frozen_pool_is_disjoint_from_terminal_and_v1_v2_v3(assembly):
-    collection, _ = assembly
-    formal = online_plan.read_profile(policy="probe")
+def test_formal_full_frozen_pool_is_disjoint_from_terminal_and_v1_v2_v3():
+    formal = online_plan.read_json(ROOT / "configs/phase2/online-probe-formal-v1.json")
     pool = set(collection.derive_seed_pool(formal["pilot_id"], formal["max_games_attempted"]))
     assert len(pool) == 800
     for relative in ("online-terminal-pilot-formal-v1.json",
@@ -103,50 +94,3 @@ def test_formal_full_frozen_pool_is_disjoint_from_terminal_and_v1_v2_v3(assembly
         old = online_plan.read_json(ROOT / "configs/phase2" / relative)
         old_pool = set(collection.derive_seed_pool(old["pilot_id"], old["max_games_attempted"]))
         assert pool.isdisjoint(old_pool), relative
-
-
-@pytest.fixture
-def loaded_exclusions(tmp_path, monkeypatch, assembly):
-    """Synthetic complete canonical pools; real remote Terminal plan is unavailable."""
-    profile = online_plan.read_profile(policy="probe", qualification=True)
-    repo = tmp_path / "repo"
-    protocol = repo / "docs/research/phase2-probe-policy-protocol-v1.md"
-    protocol.parent.mkdir(parents=True)
-    protocol.write_bytes((ROOT / "docs/research/phase2-probe-policy-protocol-v1.md").read_bytes())
-    for version in ("v1", "v2"):
-        relative = f"configs/phase2/online-probe-qualification-{version}.json"
-        destination = repo / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes((ROOT / relative).read_bytes())
-    identities = ("paper-phase2-online-terminal-pilot-v1",
-                  "paper-phase2-online-probe-qualification-v1",
-                  "paper-phase2-online-probe-qualification-v2")
-    profile["excluded_game_plans"] = []
-    for index, identity in enumerate(identities, 1):
-        old = _plan(collection_id=identity, ordered_seed_pool=tuple(range(index * 1000 + 1, index * 1000 + 81)),
-                    target_canonical_success_count=20)
-        path = tmp_path / f"excluded-{index}.json"
-        path.write_bytes(canonical_json_bytes(old.to_record()))
-        profile["excluded_game_plans"].append({"path": str(path), "plan_digest": old.plan_digest})
-    bound = {"paths": {field: str(tmp_path / ("qualified-" + field))
-                       for field in ("plan", "game_plan", "work_directory", "destination")}}
-    monkeypatch.setattr(online_plan, "REPO", repo)
-    monkeypatch.setattr(preflight, "qualification_inputs", lambda: ({}, bound, None))
-    # Isolate existing Terminal/development/calibration evidence admission only;
-    # excluded canonical parsing, digest verification, and full-pool overlap stay real.
-    monkeypatch.setattr(online_plan, "seed_overlaps", lambda *args: {
-        "qualification": 0, "development": 0, "calibration": 0})
-    excluded = preflight.probe_inputs(profile)[-1]
-    assert tuple(game.collection_id for game in excluded) == identities
-    assert all(len(game.ordered_seed_pool) == 80 for game in excluded)
-    return excluded
-
-
-@pytest.mark.parametrize("pool_index", (0, 1, 2))
-def test_loaded_full_terminal_v1_v2_pools_reject_their_last_planned_seed(loaded_exclusions, pool_index):
-    old = loaded_exclusions[pool_index]
-    game = _plan(collection_id="paper-phase2-online-probe-qualification-v3",
-                 ordered_seed_pool=(old.ordered_seed_pool[-1], *range(5001, 5080)),
-                 target_canonical_success_count=20)
-    with pytest.raises(ValueError, match="seed overlap; no skip/reroll"):
-        online_plan.checked_seed_overlaps(game, {}, {}, loaded_exclusions)

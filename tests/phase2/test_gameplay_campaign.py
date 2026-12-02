@@ -416,23 +416,6 @@ def test_server_preflight_does_not_construct_runtime_or_mutate_ledger(tmp_path, 
     assert not (tmp_path / "pub").exists()
 
 
-def canonical_verifier_module(monkeypatch):
-    """Load the unchanged real proof methods without optional server assembly."""
-    from werewolf.canonical_collection.game_bundle import _prefix_from_record, _backend_call_from_record
-    from werewolf.canonical_collection.public_history import freeze_public_event_history
-    from werewolf.interventions.online.plan import probe_opportunity_from_record
-    root = Path(__file__).resolve().parents[2]
-    tree = ast.parse((root / "werewolf/interventions/online/server.py").read_text())
-    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "ServerRuntimeFactory")
-    cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in ("_probe_pre", "_verify_probe_stage")]
-    module = ModuleType("werewolf.interventions.online.server")
-    module.__dict__.update(_prefix_from_record=_prefix_from_record, _backend_call_from_record=_backend_call_from_record,
-        freeze_public_event_history=freeze_public_event_history, probe_opportunity_from_record=probe_opportunity_from_record,
-        canonical_json_bytes=canonical_json_bytes, sha256_bytes=server.sha256_bytes)
-    exec(compile(ast.Module(body=[cls], type_ignores=[]), str(root / "werewolf/interventions/online/server.py"), "exec"), module.__dict__)
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-
-
 @pytest.mark.parametrize(("strategy", "success"), [
     ("IMMEDIATE_REDIRECT", True), ("IMMEDIATE_REDIRECT", False), ("PROBE_THEN_REDIRECT", False), ("PROBE_THEN_REDIRECT", True),
 ])
@@ -451,7 +434,6 @@ def test_durable_router_proofs_preserve_invalid_and_cancelled_assignments(tmp_pa
     from werewolf.canonical_collection.trajectory_evidence import (
         BackendCallPurpose, BackendCallStatus, construct_backend_call_evidence,
     )
-    canonical_verifier_module(monkeypatch)
     ledger = GameplayLedger(tmp_path / "work", plan())
     ledger.initialize()
     # Pick the existing allocation with this strategy, while retaining frozen start order.
@@ -576,7 +558,6 @@ def test_production_loop_to_real_bundle_and_publication_includes_both_noeligible
     """Actual eval body and Router, scripted one-step env, real bundle I/O."""
     from tests.phase2.test_outcome_and_execution import values
     from werewolf.interventions.outcome import reference_tables_digest
-    canonical_verifier_module(monkeypatch)
     ledger = GameplayLedger(tmp_path / "work", plan())
     constructed, ballots = [], []
     def factory(*, plan, claim):

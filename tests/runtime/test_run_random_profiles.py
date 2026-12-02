@@ -142,10 +142,9 @@ assert 'run_random' not in sys.modules
 
     def test_source_inventories_cover_the_runtime_implementation(self):
         """显式Source清单必须绑定迁移后的实现，不能只记录根转发文件。"""
-        from werewolf.interventions.online.preflight import SOURCE_FILES
+        from werewolf import game_runtime
 
-        name = 'werewolf/game_runtime.py'
-        self.assertIn(name, SOURCE_FILES)
+        self.assertIn('werewolf/game_runtime.py', game_runtime._GAMEPLAY_SOURCE_FILES)
 
     def test_seed_preserves_roles_profiles_and_next_random_draw(self):
         """固定迁移前观察到的角色、Profile和后续RNG状态，防止改变随机调用顺序。"""

@@ -8,8 +8,6 @@ import numpy as np
 import pytest
 
 from tests.phase2.test_mapper import rows as mapper_rows, provenance as historical_provenance
-from tests.phase2.test_mapper_study import configure_synthetic
-from scripts import run_phase2_mapper_study as study
 from werewolf.artifact_io import canonical_jsonl_bytes, publish_artifact
 from werewolf.canonical_collection.public_history import PLAYER_IDS as P
 from werewolf.interventions import offline
@@ -237,30 +235,3 @@ def test_fixed_m3_h_zero_and_historical_identity():
         fitted.predict_held_out(mixed_rows, oof)
     with pytest.raises(mapper.MapperProtocolError, match="held-out"):
         fitted.predict_held_out(held_out, a0)
-
-
-def test_existing_runner_publishes_fixed_m3_condition_artifact_without_bootstrap(monkeypatch, tmp_path):
-    profile, old_layer, _ = configure_synthetic(monkeypatch, tmp_path)
-    oof = paired_provenance(representation="hard_top1")
-    layer = NS(**{**vars(old_layer), "candidates": tuple(replace(r,
-        evidence_identity_digest=oof.identity_digest, z=replace(r.z, h=0.)) for r in old_layer.candidates)})
-    monkeypatch.setattr(study, "attest_source", lambda **_kwargs: {
-        "commit": "a" * 40, "branch": "research/main-experiments",
-        "source_sha256": {path: "b" * 64 for path in study.SOURCE_FILES}})
-    monkeypatch.setattr(study.OOFProvenance, "from_evaluation_root", classmethod(lambda cls, _root, **_kwargs: oof))
-    monkeypatch.setattr(study.offline, "build_development_layer", lambda *_args, **_kwargs: layer)
-    monkeypatch.setattr(study, "bootstrap_compare", lambda *_a, **_k: pytest.fail("Experiment A ran bootstrap"))
-    monkeypatch.setattr(study, "select_from_comparison", lambda *_a: pytest.fail("Experiment A selected a model"))
-    artifact = study.run_study(profile, evaluation_root=tmp_path / "synthetic-oof",
-        paired_experiment_digest=PAIR, expected_seal_digest=oof.evaluation_seal_digest, q_representation="hard_top1")
-    assert artifact.manifest["schema_version"] == study.EXPERIMENT_A_VERSION
-    assert artifact.manifest["experiment_a"] == oof.experiment_a
-    assert artifact.manifest["selection"]["method"] == "prespecified_fixed_M3"
-    assert artifact.manifest["selection"]["primary_model"] == mapper.MODEL_SPECS[3].name
-    assert len(artifact.manifest["fit_model_digests"]) == 5
-    assert not (artifact.path / "bootstrap.json").exists()
-    assert artifact.path.name.endswith("-a2")
-    assert "fixed M3" in (artifact.path / "report.md").read_text()
-    for representation, temporal in (("hard_top1", "explicit_day_phase"), ("continuous", "implicit")):
-        with pytest.raises(study.MapperStudyError, match="frozen"):
-            study.run_study(profile, q_representation=representation, temporal_condition=temporal)
