@@ -414,7 +414,7 @@ def test_capacity_and_invalid_pre_fail_without_forward(artificial, monkeypatch):
                 m.predict(prefix_for())
 
 
-def test_same_legal_input_ignores_external_supervision_and_d2_identity(artificial, tmp_path, monkeypatch):
+def test_same_legal_input_ignores_external_supervision(artificial, tmp_path, monkeypatch):
     m = load(artificial['capsule']);p = prefix_for()
     targets = tmp_path/'restricted-supervision.json'
     results = []
@@ -429,9 +429,6 @@ def test_same_legal_input_ignores_external_supervision_and_d2_identity(artificia
             results.append(m.predict(p))
     assert results[0] == results[1]
     assert 'supervision' not in m.identity and 'support' not in m.identity
-    from werewolf.observer_dtrs.online_model import TomIdentity
-    with pytest.raises((TypeError, ValueError)):
-        TomIdentity(**m.identity)  # no silent conversion to OOF/f199 or fixture deployment identity
 
 
 @pytest.mark.parametrize('case', ['missing', 'extra', 'shape', 'dtype', 'nonfinite', 'not_trainable'])

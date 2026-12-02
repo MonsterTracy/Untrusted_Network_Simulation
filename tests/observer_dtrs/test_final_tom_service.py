@@ -386,17 +386,16 @@ print('PASS_OWNER_IMPORT_ISOLATION')
 
 
 @pytest.mark.parametrize('dead', [(), ('player2',)])
-def test_capsule_source_is_not_legacy_shadow_identity_and_controlled_p_bridge(factory, dead):
-    from tests.observer_dtrs.test_shadow import request
+def test_capsule_controlled_probability_bridge(factory, dead):
+    from tests.observer_dtrs.conftest import prefix_for
+    from werewolf.observer_dtrs.context import contexts_for_pre
     from werewolf.observer_dtrs.features import observer_features
-    from werewolf.observer_dtrs.online_model import TomIdentity
     from werewolf.observer_dtrs.d3_protocol import load_protocol
     from werewolf.observer_dtrs.decision import decide
     make, _ = factory;owner = make();assert owner.start()
-    r = request(dead=dead);_, t = owner.submit(r.prefix, request_id='bridge')
+    prefix = prefix_for(dead=dead)
+    _, t = owner.submit(prefix, request_id='bridge')
     out = t.result();assert out.status == 'SUCCEEDED'
-    with pytest.raises((TypeError, ValueError)):
-        TomIdentity(**owner.session)
     # Explicit artificial binding, not a real CAL estimator or legacy package conversion.
     class ArtificialProbability:
         def __init__(self, expected_capsule):
@@ -406,7 +405,7 @@ def test_capsule_source_is_not_legacy_shadow_identity_and_controlled_p_bridge(fa
             return .5
     model = ArtificialProbability(owner.trust.capsule_digest)
     protocol = load_protocol()
-    for context in r.contexts:
+    for context in contexts_for_pre(prefix, ("player1", "player2")):
         features = observer_features(context, out.matrix)
         p = model.predict(features, owner.session['capsule']['capsule_digest'])
         for i in range(45):

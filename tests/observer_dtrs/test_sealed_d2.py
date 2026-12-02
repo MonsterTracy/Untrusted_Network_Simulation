@@ -1,22 +1,92 @@
 """Synthetic sealed artifacts only; no formal model fitting or external data."""
+from collections import Counter
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from fractions import Fraction
 import json
 import shutil
 
 import pytest
 
-from werewolf.artifact_io import ArtifactValidationError, canonical_json_bytes, sha256_bytes
+from werewolf.artifact_io import ArtifactValidationError, canonical_json_bytes, publish_artifact, sha256_bytes
 from werewolf.observer_dtrs.d2_protocol import frozen_protocol
 from werewolf.observer_dtrs.decision import LossSpec, TiePolicy
 from werewolf.observer_dtrs.sealed_d2_offline import (
     SourceAnchors, evaluate_batch, open_sealed_targets, read_controlled_d2, read_formal_d2,
 )
-from werewolf.observer_dtrs.splits import partition_games
+from werewolf.observer_dtrs.features import ObserverFeatures
+from werewolf.observer_dtrs.splits import game_partition, partition_games
 from werewolf.observer_dtrs.statistical_analysis import MODELS, WEIGHTINGS, analyze
-from werewolf.observer_dtrs.validation_artifacts import digest, publish_unit
-from werewolf.observer_dtrs.validation_data import controlled_fixture
+from werewolf.observer_dtrs.validation_artifacts import VERSION, digest
+
+
+def publish_unit(path, kind, identity, record, extra=None):
+    return publish_artifact(path,manifest_fields={'artifact_type':'observer_dtrs_'+kind,
+        'schema_version':VERSION,'identity':identity,'identity_digest':digest(identity)},
+        files={'record.json':canonical_json_bytes(record),**(extra or {})})
+
+
+@dataclass(frozen=True)
+class PredictionInput:
+    sample_id: str
+    game_id: str
+    features: ObserverFeatures
+
+    def record(self):
+        return [self.sample_id, self.game_id, self.features.to_record()]
+
+class ControlledData:
+    """Small explicit fixture, never an alternate formal population or dataset."""
+    scope = 'controlled_fixture'
+
+    def __init__(self, rows, targets, *, protocol):
+        self.rows = tuple(rows)
+        self.target_values = targets
+        if len({r.sample_id for r in rows}) != len(rows) or set(targets) != {r.sample_id for r in rows}:
+            raise ValueError('controlled fixture coverage mismatch')
+        self.sizes = dict(Counter(r.game_id for r in rows))
+        self.protocol = protocol
+        games = sorted(self.sizes)
+        # Game IDs carry source-fold membership in the fixture, independently of Y.
+        self.folds = {g: int(g.split('-')[1]) for g in games}
+        self.origins = {'fixture': 'controlled_not_formal_ToM_or_publication'}
+        self.dataset_digest = sha256_bytes(canonical_json_bytes([[r.record(), targets[r.sample_id]] for r in rows]))
+        folds = []
+        for k in range(5):
+            ids = [g for g in games if self.folds[g] == k]
+            if not ids or len(ids) % 15:
+                raise ValueError('controlled fold needs a positive multiple of 15 games')
+            outer = game_partition(ids, protocol=protocol, tom_fold=k, folds=5)
+            nested = [{'outer_fold': j, 'inner_assignment': game_partition(
+                [g for g in ids if outer[g] != j], protocol=protocol, tom_fold=k, folds=3, parent_outer=j)} for j in range(5)]
+            folds.append({'tom_fold': k, 'outer_assignment': outer, 'nested': nested})
+        self.split = {'folds': folds, 'coverage': {'games': len(games), 'samples': len(rows)},
+                      'scope': self.scope}
+        self.split_digest = sha256_bytes(canonical_json_bytes(self.split))
+
+    def legal(self, games):
+        ids = set(games)
+        return tuple(r for r in self.rows if r.game_id in ids)
+
+    def targets(self, games):
+        return {r.sample_id: self.target_values[r.sample_id] for r in self.legal(games)}
+
+def controlled_fixture(protocol):
+    rows, targets = [], {}
+    for k in range(5):
+        for g in range(15):
+            game = f'fixture-{k}-{g:02}'
+            for j in range(1 + (g % 3)):
+                sid = f'{game}-{j}'
+                nW = 1 + ((g + j) % 2)
+                phase = 'pk_discussion' if (g + j) % 4 == 0 else 'discussion'
+                r = (.1, .3, .6, .9)[(g + j) % 4]
+                f = ObserverFeatures(r if nW == 1 else r / 2, 0 if nW == 1 else r / 2,
+                                     r, None if nW == 1 else 0, phase, nW)
+                rows.append(PredictionInput(sid, game, f))
+                targets[sid] = {'y': int((g + 2 * j + k) % 5 != 0),
+                                'successful_empty': (g + 2 * j + k) % 5 == 1}
+    return ControlledData(rows, targets, protocol=protocol)
 
 
 @pytest.fixture(scope='module')

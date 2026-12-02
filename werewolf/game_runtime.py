@@ -531,7 +531,7 @@ def _act_at_boundary(
 
 def eval(env, agent_list, roles_, *, canonical_recorder=None, call_audit=None,
          planning_mode="original", plan_provider=None, speech_treatment=None, ablation_trace=None,
-         wolf_speech_tom=None, online_pilot=None, observer_shadow=None, f0_slice_control=None,
+         wolf_speech_tom=None, online_pilot=None, f0_slice_control=None,
          gameplay_only=False, max_steps=None, record_requests=False, request_timeout=None,
          source_identity=None, check_gameplay_interrupt=None, multimind_reasoner=None,
          direct_tom_game_id=None, direct_wolf_speech_tom=None):
@@ -560,7 +560,7 @@ def eval(env, agent_list, roles_, *, canonical_recorder=None, call_audit=None,
     if gameplay_only:
         if planning_mode != "original" or any(value is not None for value in (
             canonical_recorder, call_audit, plan_provider, speech_treatment, ablation_trace,
-            wolf_speech_tom, online_pilot, observer_shadow, f0_slice_control,
+            wolf_speech_tom, online_pilot, f0_slice_control,
         )):
             raise ValueError("Gameplay-only cannot use Canonical recording or research hooks")
         if not isinstance(env, WerewolfTextEnvV0) or env.game_count != 0:
@@ -617,10 +617,6 @@ def eval(env, agent_list, roles_, *, canonical_recorder=None, call_audit=None,
             raise ValueError("decision_method is not supported by Canonical Collection")
         if max_steps is not None:
             raise ValueError("max_steps is only supported for Gameplay-only")
-    if observer_shadow is not None:
-        from werewolf.observer_dtrs.shadow_hook import ShadowPREHook
-        if type(observer_shadow) is not ShadowPREHook:
-            raise TypeError("observer Shadow requires an explicit isolated PRE hook")
     if planning_mode not in ('original', 'constrained'):
         raise ValueError("unsupported planning mode")
     if wolf_speech_tom is not None and (not callable(wolf_speech_tom) or planning_mode != 'original'):
@@ -641,7 +637,7 @@ def eval(env, agent_list, roles_, *, canonical_recorder=None, call_audit=None,
     if f0_slice_control is not None:
         from werewolf.observer_dtrs.f0_slice import F0SliceControl
         if (type(f0_slice_control) is not F0SliceControl or planning_mode != 'original'
-                or online_pilot is not None or wolf_speech_tom is not None or observer_shadow is not None):
+                or online_pilot is not None or wolf_speech_tom is not None):
             raise TypeError("F0 slice requires its exclusive original-mode control")
         f0_slice_control.begin_runtime(canonical_recorder)
     try:
@@ -701,17 +697,6 @@ def eval(env, agent_list, roles_, *, canonical_recorder=None, call_audit=None,
                     speech_kind=env.phase if is_speech else None)
                 if is_speech and handoff is None:
                     raise TypeError("public speech requires the collected Speaker PRE Belief Handoff")
-            if observer_shadow is not None and is_speech:
-                try:
-                    # Only the frozen public PRE and this actor's delivered view cross
-                    # the trusted capture boundary. Nothing returns to gameplay.
-                    observer_shadow.capture(
-                        canonical_recorder.public_pre_for_handoff(handoff), observation,
-                        canonical_attempt_id=canonical_recorder.claim.attempt_id)
-                except Exception:
-                    observer_shadow.capture_error(
-                        boundary_id=handoff.boundary_id, prefix_digest=handoff.prefix_digest,
-                        actor=handoff.observer_id)
             if f0_slice_control is not None and is_speech:
                 committed = f0_slice_control.handle_pre(
                     env=env, recorder=canonical_recorder, call_audit=call_audit,

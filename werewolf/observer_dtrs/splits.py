@@ -1,12 +1,6 @@
 """Label-independent whole-game partitions bound to the frozen D2 contract."""
 from collections import Counter
-import json
-
-from werewolf.artifact_io import (
-    canonical_json_bytes, open_artifact_envelope, publish_artifact, read_artifact_file,
-    sha256_bytes, verify_artifact,
-)
-from werewolf.observer_dtrs.dataset import DATASET_TYPE, DATASET_VERSION
+from werewolf.artifact_io import canonical_json_bytes, sha256_bytes
 
 VERSION = "observer_dtrs_d2_whole_game_splits_v1"
 
@@ -68,35 +62,3 @@ def partition_games(record, *, tom_fold, outer_fold, inner_fold=None):
     inner = fold["nested"][outer_fold]["inner_assignment"]
     return (tuple(sorted(g for g, h in inner.items() if h != inner_fold)),
             tuple(sorted(g for g, h in inner.items() if h == inner_fold)))
-
-
-def source_manifest(path, protocol):
-    # Metadata-only: the already-published D1 source remains unchanged and gated.
-    artifact = open_artifact_envelope(path, expected_artifact_type=DATASET_TYPE,
-                                      expected_schema_version=DATASET_VERSION)
-    if artifact.manifest_digest != protocol.record["dataset_digest"]:
-        raise ValueError("D2 dataset trust anchor mismatch")
-    return artifact.manifest
-
-
-def publish_splits(destination, dataset_path, protocol):
-    record = build_splits(source_manifest(dataset_path, protocol), protocol)
-    return publish_artifact(destination, manifest_fields={
-        "artifact_type": "observer_dtrs_d2_splits", "schema_version": VERSION,
-        "protocol_digest": protocol.digest, "dataset_digest": record["dataset_digest"],
-        "coverage": record["coverage"]}, files={"splits.json": canonical_json_bytes(record)})
-
-
-def read_splits(path, *, dataset_manifest, protocol, expected_manifest_digest):
-    artifact = verify_artifact(path, expected_artifact_type="observer_dtrs_d2_splits",
-                               expected_schema_version=VERSION)
-    if (artifact.manifest_digest != expected_manifest_digest
-            or set(artifact.manifest["file_table"]) != {"splits.json"}):
-        raise ValueError("D2 split artifact identity mismatch")
-    expected = build_splits(dataset_manifest, protocol)
-    if (read_artifact_file(artifact, "splits.json") != canonical_json_bytes(expected)
-            or artifact.manifest["protocol_digest"] != protocol.digest
-            or artifact.manifest["dataset_digest"] != expected["dataset_digest"]
-            or artifact.manifest["coverage"] != expected["coverage"]):
-        raise ValueError("D2 split reconstruction mismatch")
-    return expected

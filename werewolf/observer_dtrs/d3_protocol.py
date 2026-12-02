@@ -7,7 +7,7 @@ from pathlib import Path
 from werewolf.artifact_io import canonical_json_bytes
 from werewolf.observer_dtrs.decision import LossSpec, TiePolicy, candidate_losses, thresholds
 from werewolf.observer_dtrs.statistical_analysis import MODELS, WEIGHTINGS
-from werewolf.observer_dtrs.validation_artifacts import digest, source_snapshot
+from werewolf.observer_dtrs.validation_artifacts import digest
 
 CONFIG_PATH = Path(__file__).resolve().parents[2]/'configs/observer_dtrs/d3-execution-v1.json'
 VERSION = 'observer_dtrs_d3_execution_protocol_v1'
@@ -76,36 +76,3 @@ def cost_edges():
                     if valid:
                         edges.append((i,j,axis))
     return tuple(edges)
-
-
-def checked_source(expected_revision):
-    """Keep D2's production guard, and extend tracking checks to the D3 entry/config."""
-    snapshot=source_snapshot(formal=True,expected_revision=expected_revision)
-    import subprocess
-    root=Path(__file__).resolve().parents[2]
-    extra=('scripts/run_observer_dtrs_decisions.py','configs/observer_dtrs/d3-execution-v1.json')
-    tracked=set(subprocess.check_output(['git','ls-files'],cwd=root,text=True).splitlines())
-    dirty=subprocess.check_output(['git','diff','HEAD','--',*extra],cwd=root,text=True)
-    if not set(extra)<=tracked or dirty:
-        raise ValueError('formal D3 entry/config must be committed and unchanged')
-    captured={**snapshot,'D3_execution_files':{p:(root/p).read_text() for p in extra}}
-    if snapshot['head']!=expected_revision:raise ValueError('D3 source OID mismatch')
-    files={**snapshot['files'],**captured['D3_execution_files']}
-    if any('\n' in p or '\r' in p or Path(p).is_absolute() or '..' in Path(p).parts for p in files):
-        raise ValueError('unsafe D3 source path')
-    names=sorted(files)
-    query=''.join(f'{expected_revision}:{p}\n' for p in names).encode()
-    raw=subprocess.check_output(['git','cat-file','--batch'],cwd=root,input=query)
-    offset=0
-    for name in names:
-        end=raw.find(b'\n',offset)
-        header=raw[offset:end].split()
-        if end<0 or len(header)!=3 or header[1]!=b'blob':raise ValueError('missing D3 committed source blob')
-        size=int(header[2]);offset=end+1;payload=raw[offset:offset+size];offset+=size
-        if payload!=files[name].encode() or raw[offset:offset+1]!=b'\n':
-            raise ValueError('captured D3 source differs from committed blob')
-        offset+=1
-    if offset!=len(raw) or subprocess.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip()!=expected_revision:
-        raise ValueError('D3 source HEAD changed during verification')
-    captured['D3_blob_verification']={'revision':expected_revision,'files':len(files),'status':'exact_match'}
-    return captured

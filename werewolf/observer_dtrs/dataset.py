@@ -116,9 +116,7 @@ def _validate_population(rows):
 def open_dataset(path, *, expected_digest=None, game_ids=None) -> ObserverDatasetView:
     """Validate manifest and selected legal games, without opening restricted bytes.
 
-    Explicit nonempty whole-game partitions are supported. Full payload/audit
-    verification requires dataset_offline.verify_dataset; source completeness
-    additionally requires dataset_offline.audit_dataset_sources.
+    现行分析只读取指定整局的合法分区。旧离线数据构建与审计使用冻结 Git Source。
     """
     try:
         return _open(path, expected_digest, game_ids)
