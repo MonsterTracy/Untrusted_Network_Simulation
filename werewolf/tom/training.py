@@ -382,3 +382,31 @@ def verify_checkpoint_set(experiment):
     if record["checkpoints"] != expected:
         raise ValueError("checkpoint-set seal coverage/digest mismatch")
     return record
+
+
+def _capture_checkpoint(model, optimizer):
+    values, scalars = _optimizer_capture(optimizer)
+    rng, rng_scalars = _rng_capture()
+    containers, files = {}, {}
+    for name, tensors in (("model", model_tensor_values(model)), ("optimizer", values), ("rng", rng)):
+        containers[name], files[f"{name}.bin"] = encode_tensor_container(tensors, payload_path=f"{name}.bin")
+    return containers, files, scalars, rng_scalars
+
+
+def _validate_optimizer(model, optimizer, tensors, scalars, step):
+    expected_group = optimizer.state_dict()["param_groups"]
+    if canonical_json_bytes(scalars.get("param_groups")) != canonical_json_bytes(expected_group) or scalars.get("state") != {str(i): {} for i in range(len(list(model.parameters())))}:
+        raise ValueError("checkpoint optimizer protocol/parameter order mismatch")
+    expected = {}
+    for i, parameter in enumerate(model.parameters()):
+        expected.update({f"{i}.step": (1,), f"{i}.exp_avg": tuple(parameter.shape), f"{i}.exp_avg_sq": tuple(parameter.shape)})
+    if set(tensors) != set(expected):
+        raise ValueError("checkpoint optimizer state coverage mismatch")
+    for name, tensor in tensors.items():
+        a = tensor.array
+        if tensor.trainable or a.dtype.str != '<f4' or a.shape != expected[name] or not np.isfinite(a).all():
+            raise ValueError("checkpoint optimizer tensor mismatch")
+        if name.endswith('.step') and a.item() != step:
+            raise ValueError("checkpoint optimizer step mismatch")
+        if name.endswith('.exp_avg_sq') and np.any(a < 0):
+            raise ValueError("checkpoint optimizer variance mismatch")

@@ -38,25 +38,8 @@ def build_parser():
     backbone_predict.add_argument("--temporal-condition", choices=("explicit_day_phase", "implicit"), default="explicit_day_phase")
     backbone_report = commands.add_parser("seal-backbone-tom-evaluation")
     backbone_report.add_argument("--evaluation", type=Path, required=True)
-    backbone = commands.add_parser("prepare-backbone-tom-study")
-    backbone.add_argument("--config", type=Path, required=True)
-    backbone.add_argument("--publication", type=Path, required=True)
-    backbone.add_argument("--destination", type=Path, required=True)
-    backbone.add_argument("--paired-temporal", action="store_true", help="Experiment A: paired Qwen3 explicit/implicit development folds")
     backbone_open = commands.add_parser("open-backbone-tom-study")
     backbone_open.add_argument("--study", type=Path, required=True)
-    qwen3_prepare = commands.add_parser("prepare-qwen3-final-fit")
-    qwen3_prepare.add_argument("--study", type=Path, required=True)
-    qwen3_prepare.add_argument("--study-digest", required=True)
-    qwen3_prepare.add_argument("--publication", type=Path, required=True)
-    qwen3_prepare.add_argument("--destination", type=Path, required=True)
-    qwen3_run = commands.add_parser("run-qwen3-final-fit")
-    qwen3_run.add_argument("--experiment", type=Path, required=True)
-    qwen3_run.add_argument("--resume", action="store_true")
-    qwen3_seal = commands.add_parser("seal-qwen3-final-fit")
-    qwen3_seal.add_argument("--experiment", type=Path, required=True)
-    qwen3_validate = commands.add_parser("validate-qwen3-final-fit")
-    qwen3_validate.add_argument("--experiment", type=Path, required=True)
     collect = commands.add_parser("collect")
     collect.add_argument("--plan", type=Path, required=True)
     collect.add_argument("--runtime-config", type=Path, required=True)
@@ -123,10 +106,6 @@ def build_parser():
     capacity.add_argument("--max-seq-len", type=int, required=True)
     capacity.add_argument("--game-batch-size", type=int, required=True)
     capacity.add_argument("--device", choices=("cpu", "cuda"), required=True)
-    final = commands.add_parser("prepare-final-experiment")
-    final.add_argument("--publication", type=Path, required=True)
-    final.add_argument("--protocol", type=Path, required=True)
-    final.add_argument("--destination", type=Path, required=True)
     fit = commands.add_parser("run-final-fit")
     fit.add_argument("--experiment", type=Path, required=True)
     fit.add_argument("--resume", action="store_true")
@@ -463,27 +442,6 @@ def main(argv=None):
                     publication_id=destination.name).public.manifest_digest
         print(identity)
         return 0
-    if args.command in {"prepare-qwen3-final-fit", "run-qwen3-final-fit",
-                        "seal-qwen3-final-fit", "validate-qwen3-final-fit"}:
-        from werewolf.tom.qwen3_final import open_fit, prepare, run, seal, verify_seal
-        if args.command == "prepare-qwen3-final-fit":
-            fit = prepare(_artifact_path(root, args.publication, "publications"),
-                _artifact_path(root, args.study), args.study_digest,
-                _experiment_path(root, args.destination))
-            identity = fit.digest
-        else:
-            fit = open_fit(_experiment_path(root, args.experiment))
-            _artifact_path(root, fit.manifest["publication_path"])
-            _artifact_path(root, fit.manifest["study_path"])
-            _artifact_path(root, fit.runs_path)
-            if args.command == "run-qwen3-final-fit":
-                identity = run(fit, resume=args.resume).manifest_digest
-            elif args.command == "seal-qwen3-final-fit":
-                identity = seal(fit).manifest_digest
-            else:
-                identity = verify_seal(fit).manifest_digest
-        print(identity)
-        return 0
     if args.command in {"prepare-backbone-tom-evaluation", "evaluate-backbone-tom-fold", "seal-backbone-tom-evaluation"}:
         from werewolf.tom.backbone_evaluation import prepare_evaluation, evaluate_fold, seal_evaluation
         if args.command == "prepare-backbone-tom-evaluation":
@@ -506,17 +464,11 @@ def main(argv=None):
         else:
             print(seal_execution(_artifact_path(root, args.execution)).manifest_digest)
         return 0
-    if args.command in {"prepare-backbone-tom-study", "open-backbone-tom-study"}:
-        from werewolf.tom.backbone_study import prepare_study, open_study
-        if args.command == "prepare-backbone-tom-study":
-            artifact = prepare_study(args.config,
-                _artifact_path(root, args.publication, "publications"),
-                _artifact_path(root, args.destination), paired_temporal=args.paired_temporal)
-        else:
-            artifact = open_study(_artifact_path(root, args.study))
-        print(artifact.manifest_digest)
+    if args.command == "open-backbone-tom-study":
+        from werewolf.tom.backbone_study import open_study
+        print(open_study(_artifact_path(root, args.study)).manifest_digest)
         return 0
-    if args.command in {"prepare-final-experiment", "run-final-fit", "seal-final-models", "publish-final-evaluation", "run-final-evaluation"}:
+    if args.command in {"run-final-fit", "seal-final-models", "publish-final-evaluation", "run-final-evaluation"}:
         return _final_operation(args, root)
     if args.command == "collect":
         args.destination = _artifact_path(root, args.destination, "canonical")
@@ -598,37 +550,31 @@ def main(argv=None):
 
 
 def _final_operation(args, root):
-    from werewolf.tom.final_experiment import open_final_experiment, prepare_final_experiment
+    from werewolf.tom.final_experiment import open_final_experiment
     from werewolf.tom.final_training import train_final_condition, seal_final_models, verify_final_seal
-    from werewolf.tom.experiment import ExperimentConfig, TEMPORAL_CONDITIONS
-    if args.command == "prepare-final-experiment":
-        from werewolf.development_publication import open_publication
-        config = ExperimentConfig(**json.loads(args.protocol.read_bytes()))
-        publication = open_publication(_artifact_path(root, args.publication, "publications"))
-        identity = prepare_final_experiment(publication, config, _experiment_path(root, args.destination)).digest
+    from werewolf.tom.experiment import TEMPORAL_CONDITIONS
+    experiment = open_final_experiment(_experiment_path(root, args.experiment))
+    _artifact_path(root, experiment.manifest["publication_path"])
+    _artifact_path(root, experiment.runs_path)
+    if args.command == "run-final-fit":
+        _require_resume(experiment.runs_path, args.resume)
+        for condition in TEMPORAL_CONDITIONS:
+            train_final_condition(experiment, condition, resume=args.resume)
+        identity = experiment.digest
+    elif args.command == "seal-final-models":
+        identity = seal_final_models(experiment)["record_digest"]
+    elif args.command == "publish-final-evaluation":
+        verify_final_seal(experiment)  # before runtime/replay or collection access
+        from werewolf.development_publication import open_verified_collection
+        from werewolf.canonical_collection.production_runtime import classic7_replay_executor
+        from werewolf.tom.final_evaluation import publish_final_evaluation
+        collection = open_verified_collection(_artifact_path(root, args.collection, "canonical"),
+            replay_executor=classic7_replay_executor(_runtime(args.runtime_config)))
+        destination = _artifact_path(root, args.destination, "publications")
+        identity = publish_final_evaluation(experiment, collection, destination, publication_id=destination.name).manifest_digest
     else:
-        experiment = open_final_experiment(_experiment_path(root, args.experiment))
-        _artifact_path(root, experiment.manifest["publication_path"])
-        _artifact_path(root, experiment.runs_path)
-        if args.command == "run-final-fit":
-            _require_resume(experiment.runs_path, args.resume)
-            for condition in TEMPORAL_CONDITIONS:
-                train_final_condition(experiment, condition, resume=args.resume)
-            identity = experiment.digest
-        elif args.command == "seal-final-models":
-            identity = seal_final_models(experiment)["record_digest"]
-        elif args.command == "publish-final-evaluation":
-            verify_final_seal(experiment)  # before runtime/replay or collection access
-            from werewolf.development_publication import open_verified_collection
-            from werewolf.canonical_collection.production_runtime import classic7_replay_executor
-            from werewolf.tom.final_evaluation import publish_final_evaluation
-            collection = open_verified_collection(_artifact_path(root, args.collection, "canonical"),
-                replay_executor=classic7_replay_executor(_runtime(args.runtime_config)))
-            destination = _artifact_path(root, args.destination, "publications")
-            identity = publish_final_evaluation(experiment, collection, destination, publication_id=destination.name).manifest_digest
-        else:
-            from werewolf.tom.final_evaluation import run_final_evaluation
-            identity = run_final_evaluation(experiment, _artifact_path(root, args.publication, "publications"), resume=args.resume)["record_digest"]
+        from werewolf.tom.final_evaluation import run_final_evaluation
+        identity = run_final_evaluation(experiment, _artifact_path(root, args.publication, "publications"), resume=args.resume)["record_digest"]
     print(identity)
     return 0
 

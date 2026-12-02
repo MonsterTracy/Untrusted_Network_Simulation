@@ -3,28 +3,26 @@
 from dataclasses import dataclass, replace
 import json
 import math
-import multiprocessing
 from pathlib import Path
 import random
-import traceback
 
 import numpy as np
 import torch
 
 from werewolf.artifact_io import (canonical_json_bytes, canonical_jsonl_bytes,
-    publish_artifact, sha256_bytes, verify_artifact)
+    sha256_bytes, verify_artifact)
 from werewolf.artifact_io.tensor_state import decode_tensor_container
 from werewolf.development_publication import open_publication
 from werewolf.tom import backbone_execution, backbone_study, training
 from werewolf.tom.backbone_model import BackboneToM, graph_identity
-from werewolf.tom.dataset import CanonicalToMDataset, ExperimentCapacity, PublicTensors, tensorize_public_pre
+from werewolf.tom.dataset import ExperimentCapacity, PublicTensors, tensorize_public_pre
 from werewolf.tom.experiment import ExperimentConfig, configure_runtime, runtime_provenance
 from werewolf.tom.final_capacity import derived_capacity, validate_final_pre
 from werewolf.tom.experiment import attest_source
 from werewolf.tom.population import select_primary_population
 from werewolf.tom.protocol import ORDER_VERSION, SCHEDULE_VERSION, FIELD_ENCODING, _balanced_schedule, digest_fields
 from werewolf.tom.state import restore_model_tensors
-from werewolf.tom.temporal import TemporalCodeProvider, publish_temporal
+from werewolf.tom.temporal import TemporalCodeProvider
 
 
 VERSION = "classic7_qwen3_all_development_final_v1"
@@ -128,61 +126,6 @@ class FinalFit:
         return schedule
 
 
-def prepare(publication_path, study_path, study_digest, destination):
-    source = attest_source()
-    design, config = _protocol()
-    configure_runtime(config)
-    runtime = runtime_provenance(config)
-    if runtime["implementation_digest"] != source["implementation_digest"]:
-        raise ValueError("Qwen3 final implementation attestation mismatch")
-    snapshot = _snapshot(study_path, study_digest)
-    publication = open_publication(publication_path)
-    if (publication.public_view.publication_id != design["publication_id"]
-            or publication.manifest_digest != snapshot.manifest["protocol_inputs"]["publication_digest"]):
-        raise ValueError("Qwen3 final publication differs from initial study")
-    game_ids = sorted(publication.public_view.game_ids)
-    schedule = _schedule(config, game_ids)
-    capacity = derived_capacity(config.max_seq_len)
-    for game in publication.public_view.games:
-        for prefix in game.authoritative_pre_prefixes:
-            validate_final_pre(prefix, capacity)
-    primary = select_primary_population(publication)
-    initial = _initial(snapshot)
-    destination = Path(destination).resolve()
-    if destination.exists():
-        raise ValueError("Qwen3 final destination already exists")
-    inputs = {"schema_version": VERSION, "architecture": "qwen3", "temporal_condition": CONDITION,
-        "population": "non_wolf_alive", "partition": "all_development", "config": design["reference_protocol"],
-        "graph": graph_identity("qwen3"), "capacity": capacity, "rng_version": RNG_VERSION,
-        "publication_digest": publication.manifest_digest, "study_digest": snapshot.manifest_digest,
-        "initial_state_digest": initial["state_digest"], "source": source, "runtime": runtime,
-        "destination_path": str(destination)}
-    protocol_digest = _hash(inputs)
-    # The temporal artifact is small and bound to this new lifecycle, not the fold's table.
-    temporal_path = destination.parent / f".{destination.name}-temporal-staging"
-    if temporal_path.exists():
-        raise ValueError("Qwen3 final temporal staging already exists")
-    try:
-        temporal = publish_temporal(temporal_path, capacity["derived_day_capacity"], protocol_digest)
-        files = {"schedule.json": canonical_json_bytes(schedule),
-            "primary.json": canonical_json_bytes(primary.rows)}
-        files.update({f"temporal/{p.name}": p.read_bytes() for p in temporal_path.iterdir() if p.is_file()})
-        artifact = publish_artifact(destination, manifest_name=MANIFEST, manifest_fields={
-            "artifact_type": "qwen3_all_development_final", "schema_version": VERSION,
-            "protocol_inputs": inputs, "protocol_digest": protocol_digest,
-            "study_path": str(snapshot.path), "publication_path": str(publication.path),
-            "publication_id": publication.public_view.publication_id, "game_ids": game_ids,
-            "primary_sidecar_digest": primary.metadata["role_sidecar_digest"],
-            "initialization": initial, "temporal_artifact_digest": temporal.manifest_digest,
-            "schedule_digest": _hash(schedule), "optimizer_steps": STEPS}, files=files)
-    finally:
-        if temporal_path.exists():
-            for child in temporal_path.iterdir():
-                child.unlink()
-            temporal_path.rmdir()
-    return open_fit(artifact.path)
-
-
 def open_fit(path):
     artifact = verify_artifact(path, manifest_name=MANIFEST,
         expected_artifact_type="qwen3_all_development_final", expected_schema_version=VERSION)
@@ -272,17 +215,6 @@ def _points(fit):
     return training._recovery_points(STEPS, fit.config.recovery_cadence)
 
 
-def _checkpoint(fit, step, model, optimizer, logs, previous):
-    containers, files, scalars, rng = backbone_execution._capture(model, optimizer)
-    files["loss.jsonl"] = canonical_jsonl_bytes(logs)
-    return publish_artifact(fit.runs_path / "recovery" / str(step), manifest_fields={
-        "artifact_type": "qwen3_final_recovery", "schema_version": RECOVERY_VERSION,
-        "binding": _binding(fit), "optimizer_step": step, "schedule_position": step,
-        "previous_checkpoint_digest": previous, "containers": containers,
-        "optimizer_scalars": scalars, "rng_scalars": rng,
-        "loss_digest": sha256_bytes(files["loss.jsonl"])}, files=files)
-
-
 def _chain(fit, model, optimizer, *, complete=False):
     root = fit.runs_path / "recovery"
     points = _points(fit)
@@ -321,13 +253,13 @@ def _chain(fit, model, optimizer, *, complete=False):
         decoded = {name: decode_tensor_container(container, (artifact.path / f"{name}.bin").read_bytes(),
             payload_path=f"{name}.bin") for name, container in m["containers"].items()}
         restore_model_tensors(model, decoded["model"])
-        backbone_execution._validate_optimizer(model, optimizer, decoded["optimizer"], m["optimizer_scalars"], step)
+        training._validate_optimizer(model, optimizer, decoded["optimizer"], m["optimizer_scalars"], step)
         # Reuse the already audited byte-exact optimizer and RNG restore path.
         optimizer_tensors = {name: replace(value, array=value.array.reshape(())) if name.endswith(".step") else value
             for name, value in decoded["optimizer"].items()}
         training._optimizer_restore(optimizer, optimizer_tensors, m["optimizer_scalars"])
         training._rng_restore(decoded["rng"], m["rng_scalars"])
-        containers, files, scalars, rng = backbone_execution._capture(model, optimizer)
+        containers, files, scalars, rng = training._capture_checkpoint(model, optimizer)
         if (not _same(containers, m["containers"]) or not _same(scalars, m["optimizer_scalars"])
                 or not _same(rng, m["rng_scalars"])
                 or any(data != (artifact.path / name).read_bytes() for name, data in files.items())):
@@ -358,99 +290,6 @@ def verify_terminal(fit):
             {k: v for k, v in terminal.manifest.items() if k not in {"file_table", "manifest_digest"}}, expected):
         raise ValueError("Qwen3 final terminal provenance mismatch")
     return terminal
-
-
-def _train(fit):
-    _source_gate(fit)
-    if (fit.runs_path / "seal").exists() or (fit.runs_path / "terminal").exists():
-        raise ValueError("Qwen3 final run is already terminal or sealed")
-    publication = open_publication(fit.manifest["publication_path"])
-    dataset = CanonicalToMDataset(publication.public_view, fit.manifest["game_ids"],
-                                  ExperimentCapacity(fit.config.max_seq_len))
-    by_game = {g: [sample for sample in dataset if sample.game_id == g] for g in fit.manifest["game_ids"]}
-    masks = json.loads((fit.path / "primary.json").read_bytes())
-    model, optimizer = _model_optimizer(fit)
-    logs, ancestry = _chain(fit, model, optimizer)
-    points = _points(fit)
-    def on_step(step, current):
-        if step in points:
-            _source_gate(fit)
-            checkpoint = _checkpoint(fit, step, model, optimizer, current,
-                                     ancestry[-1]["digest"] if ancestry else None)
-            ancestry.append({"step": step, "digest": checkpoint.manifest_digest})
-    def gate():
-        if (fit.runs_path / "seal").exists():
-            raise ValueError("Qwen3 final seal permanently closes training")
-    training.fit_steps(model, optimizer, by_game, masks, fit.schedule(), device=fit.config.device,
-        learning_rate=fit.config.learning_rate, start=len(logs), logs=logs,
-        gate=gate, on_step=on_step)
-    _source_gate(fit)
-    last = verify_artifact(fit.runs_path / "recovery" / str(STEPS), expected_artifact_type="qwen3_final_recovery",
-                           expected_schema_version=RECOVERY_VERSION)
-    publish_artifact(fit.runs_path / "terminal", manifest_fields={
-        "artifact_type": "qwen3_final_terminal", "schema_version": TERMINAL_VERSION,
-        "binding": _binding(fit), "terminal_step": STEPS, "last_recovery_digest": last.manifest_digest,
-        "model_digest": _hash(last.manifest["containers"]["model"]), "checkpoint_ancestry": ancestry}, files={})
-    return verify_terminal(fit)
-
-
-def _worker(path, digest, connection):
-    try:
-        fit = open_fit(path)
-        if fit.digest != digest:
-            raise ValueError("Qwen3 final fit identity changed")
-        connection.send((True, _train(fit).manifest_digest))
-    except Exception:
-        connection.send((False, traceback.format_exc()))
-    finally:
-        connection.close()
-
-
-def run(fit, *, resume=False):
-    with backbone_execution._lock(fit.runs_path.parent / f"{fit.digest}.lock"):
-        _source_gate(fit)
-        if (fit.runs_path / "terminal").exists() or (fit.runs_path / "seal").exists():
-            raise ValueError("Qwen3 final fit already completed")
-        recovery = fit.runs_path / "recovery"
-        started = recovery.exists()
-        if started and not resume:
-            raise ValueError("existing Qwen3 recovery requires explicit resume")
-        if resume and not started:
-            raise ValueError("no Qwen3 recovery exists to resume")
-        if resume:
-            if not recovery.is_dir() or not any(recovery.iterdir()):
-                raise ValueError("resume requires at least one verified Qwen3 recovery checkpoint")
-            model, optimizer = _model_optimizer(fit)
-            _, ancestry = _chain(fit, model, optimizer)
-            if not ancestry:
-                raise ValueError("resume requires at least one verified Qwen3 recovery checkpoint")
-        context = multiprocessing.get_context("spawn")
-        reader, writer = context.Pipe(duplex=False)
-        process = context.Process(target=_worker, args=(str(fit.path), fit.digest, writer))
-        process.start()
-        writer.close()
-        try:
-            success, result = reader.recv()
-        except EOFError as error:
-            raise RuntimeError("Qwen3 final worker interrupted; resume only from verified recovery") from error
-        finally:
-            reader.close()
-            process.join()
-        if not success:
-            raise ValueError(result)
-        terminal = verify_terminal(fit)
-        if terminal.manifest_digest != result or process.exitcode != 0:
-            raise ValueError("Qwen3 final worker handoff mismatch")
-        return terminal
-
-
-def seal(fit):
-    with backbone_execution._lock(fit.runs_path.parent / f"{fit.digest}.lock"):
-        terminal = verify_terminal(fit)
-        return publish_artifact(fit.runs_path / "seal", manifest_fields={
-            "artifact_type": "qwen3_final_seal", "schema_version": SEAL_VERSION,
-            "binding": _binding(fit), "terminal_digest": terminal.manifest_digest,
-            "terminal_step": STEPS}, files={})
 
 
 def verify_seal(fit):

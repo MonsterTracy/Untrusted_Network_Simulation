@@ -222,7 +222,8 @@ def test_temporal_table_uses_full_derived_capacity(tmp_path, monkeypatch):
 def test_final_cli_rejects_manual_day_and_training_overrides():
     from werewolf.cli import build_parser
     parser = build_parser()
-    base = ["prepare-final-experiment", "--publication", "p", "--protocol", "c", "--destination", "e"]
+    base = ["prepare-final-experiment-v2", "--publication", "p", "--protocol", "c", "--destination", "e",
+            "--publication-digest", "a" * 64, "--split-digest", "b" * 64]
     for flags in (["--max-day", "256"], ["--learning-rate", ".1"], ["--fold", "0"]):
         with pytest.raises(SystemExit):
             parser.parse_args(base + flags)

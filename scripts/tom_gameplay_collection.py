@@ -791,7 +791,7 @@ def main(argv=None):
     lock = nullcontext()
     if epoch35:
         from scripts.run_werewolf_baseline import _read_plan
-        from werewolf.tom.backbone_execution import _lock
+        from werewolf.tom.run_records import lock_run
 
         baseline_path = cli._artifact_path(storage, args.baseline_plan)
         root = cli._artifact_path(storage, args.destination, "gameplay_ablations")
@@ -804,7 +804,7 @@ def main(argv=None):
         if any(path == root or path.is_relative_to(root) or root.is_relative_to(path)
                for path in (baseline_path.parent, checkpoint, temporal)):
             raise ValueError("ablation archive must be separate from its frozen inputs")
-        lock = _lock(root.parent / f"{root.name}.lock")
+        lock = lock_run(root.parent / f"{root.name}.lock")
     else:
         expected = _experiment_record(head, provenance, call_limit)
         root = cli._artifact_path(storage, Path("gameplay_ablations") / EXPERIMENT_ID)

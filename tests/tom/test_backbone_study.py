@@ -144,16 +144,11 @@ def test_prepare_failures_do_not_publish(prepared, monkeypatch, tmp_path):
         assert not (tmp_path / 'rejected-initial').exists()
 
 
-def test_cli_prepare_and_open_own_real_artifacts(prepared, capsys):
+def test_cli_opens_prepared_study(prepared, capsys):
     from werewolf.cli import main
-    root, _, handles, config_path, _, _ = prepared
+    root, artifact, *_ = prepared
     profile = root / 'storage.json'
     profile.write_text(json.dumps({'artifact_root': str(root)}))
-    base = ['--storage-profile', str(profile)]
-    assert main(base + ['prepare-backbone-tom-study', '--config', str(config_path),
-        '--publication', str(handles.public.path), '--destination', 'cli-study']) == 0
-    prepared_digest = capsys.readouterr().out.strip()
-    assert main(base + ['open-backbone-tom-study', '--study', 'cli-study']) == 0
-    assert capsys.readouterr().out.strip() == prepared_digest
-    assert verify_artifact(root / 'cli-study', expected_artifact_type='backbone_tom_study',
-                           expected_schema_version=m.STUDY_VERSION).manifest_digest == prepared_digest
+    assert main(['--storage-profile', str(profile), 'open-backbone-tom-study',
+                 '--study', str(artifact.path)]) == 0
+    assert capsys.readouterr().out.strip() == artifact.manifest_digest

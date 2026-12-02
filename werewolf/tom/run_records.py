@@ -1,5 +1,7 @@
 """Crash-atomic immutable run records (mutable run directories are not artifacts)."""
 
+from contextlib import contextmanager
+import fcntl
 import os
 import tempfile
 from pathlib import Path
@@ -58,3 +60,14 @@ def read_record(path):
     if canonical_json_bytes(record) != data:
         raise ValueError("noncanonical run record bytes")
     return record
+
+
+@contextmanager
+def lock_run(path, *, shared=False):
+    ensure_durable_directory(path.parent)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)

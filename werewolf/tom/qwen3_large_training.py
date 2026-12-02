@@ -14,7 +14,7 @@ from werewolf.artifact_io.tensor_state import decode_tensor_container
 from werewolf.canonical_collection.public_history import PLAYER_IDS
 from werewolf.development_publication_v2 import VerifiedDevelopmentPublicationV2
 from werewolf.tom import training
-from werewolf.tom.backbone_execution import _capture, _validate_optimizer
+from werewolf.tom.training import _capture_checkpoint, _validate_optimizer
 from werewolf.tom.dataset import CanonicalToMDataset, ExperimentCapacity, PublicTensors, rotate
 from werewolf.tom.development_input import open_development_input
 from werewolf.tom.experiment import configure_runtime, read_json, runtime_provenance
@@ -304,7 +304,7 @@ def _save_checkpoint(path, model, optimizer, binding, history, data, protocol, p
     selection = _selection(history, data, protocol)
     if not history or selection["best_epoch"] is None:
         raise ValueError("unvalidated state cannot be a Large checkpoint")
-    containers, files, scalars, rng = _capture(model, optimizer)
+    containers, files, scalars, rng = _capture_checkpoint(model, optimizer)
     files["history.json"] = canonical_json_bytes(history)
     best_digest = None
     if selection["best_epoch"] != len(history):
@@ -350,7 +350,7 @@ def _read_checkpoint(path, expected_digest, model, optimizer, binding, data, pro
                for name, tensor in decoded["optimizer"].items()}
     training._optimizer_restore(optimizer, tensors, m["optimizer_scalars"])
     training._rng_restore(decoded["rng"], m["rng_scalars"])
-    containers, files, scalars, rng = _capture(model, optimizer)
+    containers, files, scalars, rng = _capture_checkpoint(model, optimizer)
     if (canonical_json_bytes(containers) != canonical_json_bytes(m["containers"])
             or canonical_json_bytes(scalars) != canonical_json_bytes(m["optimizer_scalars"])
             or canonical_json_bytes(rng) != canonical_json_bytes(m["rng_scalars"])

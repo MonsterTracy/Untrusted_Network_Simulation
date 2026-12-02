@@ -1,8 +1,6 @@
 """Two-stage backbone provenance, fixed-budget training, recovery and lineage seals."""
 
-from contextlib import contextmanager
 from dataclasses import dataclass, replace
-import fcntl
 import json
 import math
 import multiprocessing
@@ -17,8 +15,7 @@ import torch
 
 from werewolf.artifact_io import (canonical_json_bytes, canonical_jsonl_bytes, sha256_bytes,
     publish_artifact, verify_artifact)
-from werewolf.artifact_io.tensor_state import encode_tensor_container, decode_tensor_container
-from werewolf.artifact_io.canonical import ensure_durable_directory
+from werewolf.artifact_io.tensor_state import decode_tensor_container
 from werewolf.tom.development_input import open_development_input as open_publication
 from werewolf.tom import backbone_study as prepared, training
 from werewolf.tom.backbone_model import ARCHITECTURES, BackboneToM, graph_identity
@@ -26,7 +23,8 @@ from werewolf.tom.dataset import CanonicalToMDataset, ExperimentCapacity
 from werewolf.tom.experiment import ExperimentConfig, configure_runtime, runtime_provenance
 from werewolf.tom.experiment import attest_source
 from werewolf.tom.protocol import digest_fields
-from werewolf.tom.state import model_tensor_values, restore_model_tensors
+from werewolf.tom.run_records import lock_run
+from werewolf.tom.state import restore_model_tensors
 from werewolf.tom.temporal import TemporalCodeProvider
 
 EXECUTION_VERSION = "classic7_backbone_execution_v1"
@@ -298,55 +296,16 @@ def _training_gate(execution):
         raise ValueError("sealed execution permanently closes training/recovery")
 
 
-@contextmanager
-def _lock(path, *, shared=False):
-    ensure_durable_directory(path.parent)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
-        yield
-    finally:
-        os.close(fd)
-
-
-def _capture(model, optimizer):
-    values, scalars = training._optimizer_capture(optimizer)
-    rng, rng_scalars = training._rng_capture()
-    containers, files = {}, {}
-    for name, tensors in (("model", model_tensor_values(model)), ("optimizer", values), ("rng", rng)):
-        containers[name], files[f"{name}.bin"] = encode_tensor_container(tensors, payload_path=f"{name}.bin")
-    return containers, files, scalars, rng_scalars
-
-
 def _checkpoint(execution, architecture, fold, step, model, optimizer, logs, previous):
     _source_gate(execution)
     _training_gate(execution)
-    containers, files, scalar, rng = _capture(model, optimizer)
+    containers, files, scalar, rng = training._capture_checkpoint(model, optimizer)
     files["loss.jsonl"] = canonical_jsonl_bytes(logs)
     return publish_artifact(_lineage(execution, architecture, fold) / "recovery" / str(step), manifest_fields={
         "artifact_type": "backbone_recovery", "schema_version": CHECKPOINT_VERSION,
         "binding": _binding(execution, architecture, fold), "optimizer_step": step, "schedule_position": step,
         "previous_checkpoint_digest": previous, "containers": containers,
         "optimizer_scalars": scalar, "rng_scalars": rng, "loss_digest": sha256_bytes(files["loss.jsonl"])}, files=files)
-
-
-def _validate_optimizer(model, optimizer, tensors, scalars, step):
-    expected_group = optimizer.state_dict()["param_groups"]
-    if not _same(scalars.get("param_groups"), expected_group) or scalars.get("state") != {str(i): {} for i in range(len(list(model.parameters())))}:
-        raise ValueError("checkpoint optimizer protocol/parameter order mismatch")
-    expected = {}
-    for i, parameter in enumerate(model.parameters()):
-        expected.update({f"{i}.step": (1,), f"{i}.exp_avg": tuple(parameter.shape), f"{i}.exp_avg_sq": tuple(parameter.shape)})
-    if set(tensors) != set(expected):
-        raise ValueError("checkpoint optimizer state coverage mismatch")
-    for name, tensor in tensors.items():
-        a = tensor.array
-        if tensor.trainable or a.dtype.str != '<f4' or a.shape != expected[name] or not np.isfinite(a).all():
-            raise ValueError("checkpoint optimizer tensor mismatch")
-        if name.endswith('.step') and a.item() != step:
-            raise ValueError("checkpoint optimizer step mismatch")
-        if name.endswith('.exp_avg_sq') and np.any(a < 0):
-            raise ValueError("checkpoint optimizer variance mismatch")
 
 
 def _read_checkpoint(execution, architecture, fold, point, previous, prefix, model, optimizer):
@@ -376,7 +335,7 @@ def _read_checkpoint(execution, architecture, fold, point, previous, prefix, mod
     decoded = {n: decode_tensor_container(c, (artifact.path / f"{n}.bin").read_bytes(), payload_path=f"{n}.bin")
                for n, c in m["containers"].items()}
     restore_model_tensors(model, decoded['model'])
-    _validate_optimizer(model, optimizer, decoded['optimizer'], m['optimizer_scalars'], point)
+    training._validate_optimizer(model, optimizer, decoded['optimizer'], m['optimizer_scalars'], point)
     # The shared codec encodes native scalar tensors as a one-element array.
     # AdamW step is the sole scalar field; restore its native zero-dimensional shape.
     optimizer_tensors = {n: replace(t, array=t.array.reshape(())) if n.endswith('.step') else t
@@ -387,7 +346,7 @@ def _read_checkpoint(execution, architecture, fold, point, previous, prefix, mod
         raise ValueError("checkpoint RNG device coverage mismatch")
     training._rng_restore(decoded['rng'], m['rng_scalars'])
     # Codec roundtrip must be byte-exact, including optimizer and all RNG streams.
-    containers, files, scalar, rng = _capture(model, optimizer)
+    containers, files, scalar, rng = training._capture_checkpoint(model, optimizer)
     if (not _same(containers, m['containers']) or not _same(scalar, m['optimizer_scalars'])
             or not _same(rng, m['rng_scalars'])
             or any(data != (artifact.path / name).read_bytes() for name, data in files.items())):
@@ -507,7 +466,7 @@ def run_lineage(root, architecture, fold, *, temporal_condition="explicit_day_ph
     execution = open_execution(root).for_condition(temporal_condition)
     _lineage(execution, architecture, fold)
     lock_name = f'{architecture}-{execution.temporal_condition}-{fold}' if execution.paired else f'{architecture}-{fold}'
-    with _lock(execution.root / 'execution.lock', shared=True), _lock(execution.root / 'locks' / f'{lock_name}.lock'):
+    with lock_run(execution.root / 'execution.lock', shared=True), lock_run(execution.root / 'locks' / f'{lock_name}.lock'):
         _training_gate(execution)
         context = multiprocessing.get_context('spawn')
         reader, writer = context.Pipe(duplex=False)
@@ -532,7 +491,7 @@ def run_lineage(root, architecture, fold, *, temporal_condition="explicit_day_ph
 
 def seal_execution(root):
     execution = open_execution(root)
-    with _lock(execution.root / 'execution.lock'):
+    with lock_run(execution.root / 'execution.lock'):
         runs = execution.root / 'runs'
         architectures = prepared._architectures(execution.snapshot.manifest['protocol_inputs']['design'])
         if not runs.is_dir() or {p.name for p in runs.iterdir()} != set(architectures):

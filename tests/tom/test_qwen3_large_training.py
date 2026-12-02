@@ -16,6 +16,7 @@ from tests.tom.test_development_input_v2 import v2
 from tests.tom.test_qwen3_large import example
 from werewolf.artifact_io import ArtifactValidationError, canonical_json_bytes, publish_artifact, verify_artifact
 from werewolf.tom import qwen3_large_training as t
+from werewolf.tom.training import _capture_checkpoint
 from werewolf.tom.dataset import CanonicalToMSample, PublicTensors, rotate
 from werewolf.tom.population import ObserverEligibility
 from werewolf.tom.qwen3_large import Qwen3ToMLarge
@@ -199,7 +200,7 @@ def test_validation_kl_is_game_macro_readonly_and_canonical():
     data, model = SyntheticData(), TinyPublicModel()
     opt = optimizer(model)
     t.train_batch(model, opt, data, [{"game_id": "train-000", "shift": 1}], pre_microbatch_size=1)
-    before = t._capture(model, opt)
+    before = _capture_checkpoint(model, opt)
     data.visits.clear()
     model.calls.clear()
     expected = []
@@ -214,7 +215,7 @@ def test_validation_kl_is_game_macro_readonly_and_canonical():
     model.train()
     model.calls.clear()
     measured = t.validate(model, data, pre_microbatch_size=1)
-    after = t._capture(model, opt)
+    after = _capture_checkpoint(model, opt)
     assert measured == pytest.approx(sum(expected) / len(expected), abs=1e-7)
     assert before[1] == after[1]
     assert canonical_json_bytes(before[2:]) == canonical_json_bytes(after[2:])
@@ -271,7 +272,7 @@ def test_resume_restores_model_optimizer_rng_and_selection(protocol, tmp_path):
     full = TinyPublicModel(dropout=.3)
     full_opt = optimizer(full)
     expected = t._fit_epochs(full, full_opt, data, protocol, identity, tmp_path / "full", until_epoch=4)
-    expected_state = t._capture(full, full_opt)
+    expected_state = _capture_checkpoint(full, full_opt)
     seed_all()
     partial = TinyPublicModel(dropout=.3)
     first = t._fit_epochs(partial, optimizer(partial), data, protocol, identity, tmp_path / "partial", until_epoch=2)
@@ -280,7 +281,7 @@ def test_resume_restores_model_optimizer_rng_and_selection(protocol, tmp_path):
     restored_opt = optimizer(restored)
     actual = t._fit_epochs(restored, restored_opt, data, protocol, identity, tmp_path / "partial", until_epoch=4,
                            resume=(first["last"]["path"], first["last"]["manifest_digest"]))
-    actual_state = t._capture(restored, restored_opt)
+    actual_state = _capture_checkpoint(restored, restored_opt)
     assert actual["history"] == expected["history"]
     assert actual["selection"] == expected["selection"]
     assert actual["best"]["manifest_digest"] == expected["best"]["manifest_digest"]
@@ -406,12 +407,12 @@ def test_actual_large_optimizer_and_checkpoint_roundtrip(example, protocol, tmp_
     model = Qwen3ToMLarge(temporal, initialization_seed=protocol.initialization_seed)
     opt = optimizer(model)
     result = t._fit_epochs(model, opt, data, protocol, binding(data, protocol), tmp_path / "checkpoints", until_epoch=1)
-    before = t._capture(model, opt)
+    before = _capture_checkpoint(model, opt)
     with torch.no_grad():
         next(model.parameters()).add_(1)
     artifact, history = t._read_checkpoint(result["last"]["path"], result["last"]["manifest_digest"],
                                           model, opt, binding(data, protocol), data, protocol)
-    after = t._capture(model, opt)
+    after = _capture_checkpoint(model, opt)
     assert len(history) == artifact.manifest["completed_epoch"] == 1
     assert artifact.manifest["optimizer_step"] == 1
     assert before[1] == after[1]
