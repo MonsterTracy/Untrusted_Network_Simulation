@@ -18,7 +18,7 @@ from werewolf.tom.backbone_execution import _capture, _validate_optimizer
 from werewolf.tom.dataset import CanonicalToMDataset, ExperimentCapacity, PublicTensors, rotate
 from werewolf.tom.development_input import open_development_input
 from werewolf.tom.experiment import configure_runtime, read_json, runtime_provenance
-from werewolf.tom.paper_study import attest_source
+from werewolf.tom.experiment import attest_source
 from werewolf.tom.population import select_primary_population
 from werewolf.tom.protocol import FIELD_ENCODING, development_holdout_split, digest_fields
 from werewolf.tom.qwen3_large import Qwen3ToMLarge, graph_identity

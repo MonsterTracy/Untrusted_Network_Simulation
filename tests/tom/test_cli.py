@@ -7,12 +7,10 @@ def test_scientific_lifecycle_commands_and_isolated_capacity_check():
     commands = parser._subparsers._group_actions[0].choices
     assert set(commands) == {"collect", "publish-development", "prepare-experiment", "run-development-oof", "validate-artifact", "capacity-check", "prepare-final-experiment", "run-final-fit",
         "seal-final-models", "publish-final-evaluation", "run-final-evaluation", "independent-test", "train-multimind",
-        "prepare-paper-study-contract",
         "prepare-backbone-tom-study", "open-backbone-tom-study",
         "prepare-backbone-tom-execution", "run-backbone-tom-study", "seal-backbone-tom-study",
         "prepare-backbone-tom-evaluation", "evaluate-backbone-tom-fold", "seal-backbone-tom-evaluation",
         "prepare-qwen3-final-fit", "run-qwen3-final-fit", "seal-qwen3-final-fit", "validate-qwen3-final-fit",
-        "prepare-paper-tom-study", "run-paper-tom-study", "evaluate-paper-tom-study",
         "prepare-canonical-split-protocol", "publish-canonical-split", "publish-development-v2",
         "audit-canonical-terminals", "release-canonical-development-v2",
         "prepare-experiment-v2", "prepare-final-experiment-v2", "prepare-backbone-tom-study-v2",

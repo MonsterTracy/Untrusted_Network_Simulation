@@ -351,25 +351,6 @@ def test_resumed_worker_rechecks_held_out_before_reusing_terminal(tmp_path, monk
         training._train_worker(str(experiment.path), experiment.digest, 0, 'implicit')
 
 
-def test_paper_gate_keeps_checking_both_families_on_every_call(tmp_path):
-    from types import SimpleNamespace
-    from werewolf.tom import paper_study_execution
-
-    full, agnostic = tmp_path/'full', tmp_path/'agnostic'
-    full.mkdir()
-    agnostic.mkdir()
-    study = SimpleNamespace(seal_path=tmp_path/'study-seal.json',
-        full=SimpleNamespace(runs_path=full), agnostic=SimpleNamespace(runs_path=agnostic))
-    paper_study_execution._training_gate(study)
-    (agnostic/'fold_report.json').write_bytes(b'forbidden')
-    with pytest.raises(ValueError, match='held-out access'):
-        paper_study_execution._training_gate(study)
-    (agnostic/'fold_report.json').unlink()
-    study.seal_path.write_bytes(b'sealed')
-    with pytest.raises(ValueError, match='study seal'):
-        paper_study_execution._training_gate(study)
-
-
 def test_training_gate_preserves_optimizer_rng_and_result_bytes(tmp_path, monkeypatch):
     import shutil
     from werewolf.tom import training

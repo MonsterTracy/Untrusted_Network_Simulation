@@ -57,18 +57,6 @@ def build_parser():
     qwen3_seal.add_argument("--experiment", type=Path, required=True)
     qwen3_validate = commands.add_parser("validate-qwen3-final-fit")
     qwen3_validate.add_argument("--experiment", type=Path, required=True)
-    study = commands.add_parser("prepare-paper-study-contract")
-    study.add_argument("--config", type=Path, required=True)
-    study.add_argument("--destination", type=Path, required=True)
-    paper = commands.add_parser("prepare-paper-tom-study")
-    paper.add_argument("--study-contract", type=Path, required=True)
-    paper.add_argument("--publication", type=Path, required=True)
-    paper.add_argument("--protocol", type=Path, required=True)
-    paper.add_argument("--destination", type=Path, required=True)
-    paper_run = commands.add_parser("run-paper-tom-study")
-    paper_run.add_argument("--study", type=Path, required=True)
-    paper_evaluate = commands.add_parser("evaluate-paper-tom-study")
-    paper_evaluate.add_argument("--study", type=Path, required=True)
     collect = commands.add_parser("collect")
     collect.add_argument("--plan", type=Path, required=True)
     collect.add_argument("--runtime-config", type=Path, required=True)
@@ -526,28 +514,6 @@ def main(argv=None):
                 _artifact_path(root, args.destination), paired_temporal=args.paired_temporal)
         else:
             artifact = open_study(_artifact_path(root, args.study))
-        print(artifact.manifest_digest)
-        return 0
-    if args.command == "evaluate-paper-tom-study":
-        from werewolf.tom.paper_study_evaluation import evaluate_study
-        print(evaluate_study(_artifact_path(root, args.study)).manifest_digest)
-        return 0
-    if args.command in {"prepare-paper-tom-study", "run-paper-tom-study"}:
-        from werewolf.tom.paper_study_execution import prepare_study, run_study
-        if args.command == "prepare-paper-tom-study":
-            from werewolf.development_publication import open_publication
-            from werewolf.tom.experiment import ExperimentConfig
-            publication = open_publication(_artifact_path(root, args.publication, "publications"))
-            config = ExperimentConfig(**json.loads(args.protocol.read_bytes()))
-            study = prepare_study(_artifact_path(root, args.study_contract), publication, config,
-                                  _artifact_path(root, args.destination))
-            print(study.artifact.manifest_digest)
-        else:
-            print(run_study(_artifact_path(root, args.study))["record_digest"])
-        return 0
-    if args.command == "prepare-paper-study-contract":
-        from werewolf.tom.paper_study import prepare_contract
-        artifact = prepare_contract(args.config, _artifact_path(root, args.destination))
         print(artifact.manifest_digest)
         return 0
     if args.command in {"prepare-final-experiment", "run-final-fit", "seal-final-models", "publish-final-evaluation", "run-final-evaluation"}:

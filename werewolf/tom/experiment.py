@@ -4,6 +4,8 @@ import json
 import math
 import os
 import platform
+import re
+import subprocess
 import tempfile
 import importlib.util
 from dataclasses import asdict, dataclass
@@ -98,6 +100,32 @@ def runtime_provenance(config):
             "cublas_workspace_config": os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
             "implementation_digest": implementation_digest,
             "source_revision": config.source_revision}
+
+
+def attest_source():
+    """记录干净 Git 工作区的提交和 ToM 实现字节摘要。"""
+    root = Path(__file__).resolve().parents[2]
+    # 屏蔽可将核验指向其他 Git 仓库或索引的环境变量。
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    def git(*args):
+        try:
+            return subprocess.check_output(["git", "-C", str(root), *args], env=env,
+                                           stderr=subprocess.PIPE, text=True).strip()
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise ValueError("Git source identity unavailable") from error
+    if Path(git("rev-parse", "--show-toplevel")).resolve() != root:
+        raise ValueError("Git repository root mismatch")
+    head = git("rev-parse", "HEAD")
+    if re.fullmatch(r"[0-9a-f]{40}", head) is None:
+        raise ValueError("Git source identity is not a full commit hash")
+    if git("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"):
+        raise ValueError("source attestation requires a clean Git worktree and index")
+    # Same implementation inventory/hash as experiment.runtime_provenance; neither replaces nor weakens it.
+    sources = {p.relative_to(root).as_posix(): sha256_bytes(p.read_bytes())
+               for p in sorted((root / "werewolf").rglob("*.py"))}
+    sources["run_random.py"] = sha256_bytes((root / "run_random.py").read_bytes())
+    git("ls-files", "--error-unmatch", "--", *sources)
+    return {"source_revision": head, "implementation_digest": sha256_bytes(canonical_json_bytes(sources))}
 
 
 def validate_runtime(experiment):

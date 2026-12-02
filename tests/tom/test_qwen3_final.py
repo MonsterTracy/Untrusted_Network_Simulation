@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from tests.tom.test_backbone_execution import fixture as backbone_fixture
-from tests.tom.test_paper_study_execution import rewritten
+from tests.tom.test_experiment import rewritten
 from werewolf.artifact_io import canonical_json_bytes, publish_artifact, sha256_bytes
 from werewolf.development_publication import open_publication
 from werewolf.tom import backbone_execution, qwen3_final as q, training

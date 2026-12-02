@@ -112,7 +112,9 @@ def test_all_production_modules_belong_to_current_cli_import_closure():
     """正式运行模块须从当前 CLI 入口可达。"""
     root = Path(__file__).resolve().parents[2]
     production, reached, _ = _production_import_closure(root)
-    assert production <= reached
+    # 同参数量对照的模型与状态接口独立使用，由模型测试覆盖。
+    comparison_models = {"werewolf.tom.observer_agnostic", "werewolf.tom.observer_agnostic_state"}
+    assert production - reached == comparison_models
 
 
 @pytest.mark.parametrize("script", (

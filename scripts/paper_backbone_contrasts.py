@@ -19,7 +19,7 @@ from werewolf.tom.backbone_execution import EXECUTION_VERSION, SEAL_VERSION, TER
 from werewolf.tom.backbone_model import ARCHITECTURES
 from werewolf.tom.backbone_study import STUDY_VERSION
 from werewolf.tom.evaluation import score_prediction_rows
-from werewolf.tom.paper_study import attest_source
+from werewolf.tom.experiment import attest_source
 from werewolf.tom.protocol import BOOTSTRAP_VERSION
 from werewolf.tom.scoring import game_macro_summary, paired_summary
 

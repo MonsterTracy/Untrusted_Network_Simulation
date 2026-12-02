@@ -20,7 +20,7 @@ from werewolf.tom.backbone_model import BackboneToM, graph_identity
 from werewolf.tom.dataset import CanonicalToMDataset, ExperimentCapacity, PublicTensors, tensorize_public_pre
 from werewolf.tom.experiment import ExperimentConfig, configure_runtime, runtime_provenance
 from werewolf.tom.final_capacity import derived_capacity, validate_final_pre
-from werewolf.tom.paper_study import attest_source
+from werewolf.tom.experiment import attest_source
 from werewolf.tom.population import select_primary_population
 from werewolf.tom.protocol import ORDER_VERSION, SCHEDULE_VERSION, FIELD_ENCODING, _balanced_schedule, digest_fields
 from werewolf.tom.state import restore_model_tensors

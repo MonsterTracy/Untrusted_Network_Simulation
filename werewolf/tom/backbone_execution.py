@@ -24,7 +24,7 @@ from werewolf.tom import backbone_study as prepared, training
 from werewolf.tom.backbone_model import ARCHITECTURES, BackboneToM, graph_identity
 from werewolf.tom.dataset import CanonicalToMDataset, ExperimentCapacity
 from werewolf.tom.experiment import ExperimentConfig, configure_runtime, runtime_provenance
-from werewolf.tom.paper_study import attest_source
+from werewolf.tom.experiment import attest_source
 from werewolf.tom.protocol import digest_fields
 from werewolf.tom.state import model_tensor_values, restore_model_tensors
 from werewolf.tom.temporal import TemporalCodeProvider

@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from tests.development_publication.test_development_publication import _publication
-from tests.tom.test_paper_study_execution import rewritten
+from tests.tom.test_experiment import rewritten
 from werewolf.artifact_io import canonical_json_bytes, verify_artifact
 from werewolf.tom import backbone_study as p, backbone_execution as e, backbone_evaluation as v
 from werewolf.tom.dataset import PublicTensors

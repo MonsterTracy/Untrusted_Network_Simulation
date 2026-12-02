@@ -5,7 +5,7 @@ import json
 import pytest
 
 from tests.development_publication.test_development_publication import _publication
-from tests.tom.test_paper_study_execution import rewritten
+from tests.tom.test_experiment import rewritten
 from werewolf.artifact_io import canonical_json_bytes, publish_artifact, verify_artifact
 from werewolf.tom import backbone_study as m
 from werewolf.tom.backbone_model import ARCHITECTURES, BackboneToM, graph_identity

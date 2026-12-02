@@ -28,7 +28,7 @@ from werewolf.tom.population import PRIMARY_SELECTOR_VERSION, select_final_prima
 from werewolf.tom.evaluation import (
     predict_structured_observers, probability_cell, score_prediction_rows, uniform_prediction_rows,
 )
-from werewolf.tom.paper_study import attest_source
+from werewolf.tom.experiment import attest_source
 from werewolf.tom.reporting import summarize_scores
 from werewolf.tom.protocol import bootstrap_indices, BOOTSTRAP_VERSION
 from werewolf.tom.scoring import paired_summary, SCORING_VERSION

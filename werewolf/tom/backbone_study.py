@@ -13,7 +13,7 @@ from werewolf.tom.development_input import open_development_input
 from werewolf.tom.backbone_model import (ARCHITECTURES, BACKBONE_CONFIGS, BackboneToM,
     graph_identity, initialization_seeds)
 from werewolf.tom.experiment import ExperimentConfig, configure_runtime, runtime_provenance
-from werewolf.tom.paper_study import attest_source
+from werewolf.tom.experiment import attest_source
 from werewolf.tom.population import select_primary_population
 from werewolf.tom.protocol import training_schedule, BOOTSTRAP_VERSION
 from werewolf.tom.state import model_tensor_values, restore_model_tensors

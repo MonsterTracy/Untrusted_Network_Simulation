@@ -81,7 +81,7 @@ Publication 中的观察报告在下游用于训练监督、离线标签或评�
 
 ### 历史资产与复现入口
 
-- 旧 1,500 局 Canonical、Publication、ToM Study、Experiment A、Backbone、Final Fit 和两份旧 Capsule 均已归入 `archive/legacy-1500/`。旧 300 局默认 Campaign 已归入旧 300 V2 元数据档案。复核历史运行时，根据服务器 `archive/research-asset-paths.md` 将对应资产及其依赖恢复至冻结 Reader 要求的原路径，并使用原 Source。
+- 旧 1,500 局 Canonical、Publication、ToM Study、Experiment A、Backbone、Final Fit 和两份旧 Capsule 均已归入 `archive/legacy-1500/`。旧 300 局默认 Campaign 已归入旧 300 V2 元数据档案。复核历史运行时，根据服务器 `archive/research-asset-paths.md` 将对应资产及其依赖恢复至冻结 Reader 要求的原路径，并使用原 Source。旧 ToM Study 的执行和统计入口已退出 Mainline。四组旧训练归档保留终点、日志及 Manifest，已精简中间 Checkpoint 载荷，因而无法从被精简的中间点精确续训。
 - `archive/legacy-1500/mixed-lineage/dtrs/` 下，`final-tom-development-q` 和 `final-tom-test-q` 使用新版 Development 或 Test 人口及旧 Final-ToM。`final-tom-epoch35-development-q` 使用 Epoch 35 和旧 1,500 局人口。两种来源各自的估计、三支决策及后果分析随链归档。旧六损失结果另存于 `archive/retired-methods/dtrs/report-state-six-risk`。
 - 旧 Report-Event 拟合与 Test 评价、Team-Event 分析和使用旧标定的 Matrix 动作选择均按原冻结人口复现。对应入口为 [Report-Event 拟合](../scripts/fit_observer_dtrs_report_event.py)、[Report-Event Test](../scripts/run_observer_dtrs_report_event_test.py)、[Team-Event](../scripts/analyze_observer_dtrs_team_event.py) 和 [动作选择](../scripts/evaluate_observer_dtrs_action_selection.py)。这些入口对应的旧结果仅供历史复核。
 - 旧 1,500 局 Mapper Development、M3 Final Mapper 和 Smoke V1–V3 已归入 `archive/retired-methods/phase2/paper-studies/`。Terminal、Probe 和 ITT 证据仍按各自冻结来源查阅。运行复现所需的原路径及证据关系见 [Phase-2 导航](research/phase2-current-status.md#phase2-historical-custody)。
