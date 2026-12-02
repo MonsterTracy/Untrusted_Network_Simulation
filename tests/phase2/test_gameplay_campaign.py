@@ -20,9 +20,8 @@ from tests.phase2.test_probe_policy_runner import runtime
 from tests.phase2.test_decision_opportunity import Mapper, q_matrix
 from werewolf.artifact_io import canonical_json_bytes, publish_artifact, read_artifact_file
 from werewolf.canonical_collection.attempt_ledger import collection_plan_from_record
-from werewolf.canonical_collection.game_bundle import (
-    DeterministicReplayExecutor, FullGameReplayExecutor, _raw_public_event, publish_canonical_game_bundle,
-)
+from werewolf.canonical_collection.game_bundle import _raw_public_event, publish_canonical_game_bundle
+from werewolf.canonical_collection.runtime import make_classic7_replay_executor
 from werewolf.canonical_collection.trajectory_evidence import construct_private_replay_evidence
 from werewolf.canonical_collection.failure_evidence import construct_canonical_partial_evidence, publish_canonical_partial_evidence
 from werewolf.interventions.gameplay import (
@@ -50,20 +49,6 @@ def no_router(*args):
     return {"triggered": False, "t1_committed": False, "t3_committed": False}
 
 
-def endpoint_factory():
-    """Actual production replay definition, without native-environment imports.
-
-    This component test supplies a scripted terminal environment. The separate
-    native endpoint tests import and execute the real environment on CPU.
-    """
-    path = cli.ROOT / "werewolf/canonical_collection/runtime.py"
-    node = next(n for n in ast.parse(path.read_text()).body
-                if isinstance(n, ast.FunctionDef) and n.name == "make_classic7_replay_executor")
-    scope = {"DeterministicReplayExecutor": DeterministicReplayExecutor, "FullGameReplayExecutor": FullGameReplayExecutor}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
-    return scope["make_classic7_replay_executor"]
-
-
 def endpoint_replay(*, terminal=True, native_done=True):
     """Explicitly synthetic endpoint/trajectory; never native-game evidence."""
     class Env:
@@ -78,8 +63,11 @@ def endpoint_replay(*, terminal=True, native_done=True):
             return {}, [], terminal, self.result
         def is_done(self):
             return [], terminal and native_done, self.result if native_done else {}
-    return endpoint_factory()(identity="synthetic-full-game-endpoint-v1",
-                              environment_factory=lambda seed: Env(), require_full_game=True)
+    return make_classic7_replay_executor(
+        identity="synthetic-full-game-endpoint-v1",
+        environment_factory=lambda seed: Env(),
+        require_full_game=True,
+    )
 
 
 def bundle(ledger, allocation, claim, winner="Werewolf"):

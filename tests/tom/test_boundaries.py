@@ -61,7 +61,13 @@ def test_forbidden_paths_and_semantic_dependency_boundaries():
     assert not (root / "werewolf/models/twd_tom/dataset.py").exists()
     assert not list((root / "script").rglob("*.py"))
     assert not hasattr(game_runtime, "main_cli")
-    assert inspect.signature(game_runtime.eval).parameters["canonical_recorder"].default is inspect.Parameter.empty
+    parameters = inspect.signature(game_runtime.eval).parameters
+    assert parameters["gameplay_only"].default is False
+    for name in ("canonical_recorder", "call_audit"):
+        assert parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
+    for inputs in ({}, {"canonical_recorder": object()}, {"call_audit": object()}):
+        with pytest.raises(TypeError, match="canonical recorder and call audit are required"):
+            game_runtime.eval(None, (), (), **inputs)
     for module in (dataset, model):
         text = inspect.getsource(module)
         assert not any(word in text for word in ("RoleSidecar", "open_role_sidecar", "non_wolf_alive", "all_alive", "private_conditioning"))
