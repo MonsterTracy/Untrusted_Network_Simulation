@@ -221,5 +221,29 @@
       "eos_token_id": 7
     },
     "tokenizer_revision": "2f8753bed95bd4fede3fd64f8305428620b4b212"
+  },
+  "qwen35": {
+    "model": "qwen35-9b",
+    "revision": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+    "tokenizer_revision": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+    "context_length": 8192,
+    "chat_template": {
+      "path": "chat_template.jinja",
+      "kwargs": {
+        "enable_thinking": false
+      }
+    },
+    "termination": {
+      "extra_stop_token_ids": []
+    },
+    "decoding": {
+      "temperature": 0,
+      "top_p": 1,
+      "top_k": -1,
+      "min_p": 0,
+      "n": 1,
+      "max_tokens": 512,
+      "seed": 1729
+    }
   }
 }

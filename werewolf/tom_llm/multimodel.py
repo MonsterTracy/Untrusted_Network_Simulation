@@ -4,11 +4,9 @@ import os
 from pathlib import Path
 import subprocess
 
-from werewolf.artifact_io import publish_artifact, verify_artifact, canonical_jsonl_bytes, sha256_bytes
-from werewolf.tom_llm.common import digest, identity, require, require_digest, strict_json
-from werewolf.tom_llm.task import SET_VERSION, task_binding, validate_task
-
-COHORT_VERSION = 'classic7_multimodel_public_cohort_v1'
+from werewolf.artifact_io import sha256_bytes
+from werewolf.canonical_collection.game_bundle import open_split_game_bundle, read_bundle_pre_prefixes
+from werewolf.tom_llm.common import digest, require
 
 
 def source_identity():
@@ -36,51 +34,12 @@ def source_identity():
             'source_inventory_clean':not bool(status),'source_status_digest':digest(status)}
 
 
-def read_cohort(root, expected_digest):
-    """旧 Cohort 作为不可变科学输入复用，其 Source 不再充当执行资格。"""
-    require_digest(expected_digest)
-    artifact = verify_artifact(root,expected_artifact_type='llm_multimodel_public_cohort',
-                               expected_schema_version=COHORT_VERSION)
-    m = artifact.manifest
-    require(artifact.manifest_digest==expected_digest and set(m['file_table'])=={'requests.jsonl'},
-            'cohort anchor/inventory drift')
-    require(m['task']==task_binding(SET_VERSION),'only the frozen suspicion-set task is executable')
-    selection = verify_artifact(m['selection_root'],expected_artifact_type='llm_game_selection',
-                                expected_schema_version='classic7_llm_game_selection_v1')
-    require(selection.manifest_digest==m['selection']['selection_artifact_manifest_digest'],'Selection anchor drift')
-    selected = strict_json((selection.path/'selection.json').read_bytes())
-    require(selected['game_ids']==m['selection']['game_ids']
-            and selected['selection_digest']==m['selection']['selection_digest'],'Selection payload drift')
-    assignments = [(g,f['fold']) for f in selected['folds'] for g in f['game_ids']]
-    fold_of_game = dict(assignments)
-    require(len(assignments)==len(fold_of_game) and set(fold_of_game)==set(selected['game_ids']),
-            'Selection fold/game coverage drift')
-    tasks = [strict_json(line) for line in (artifact.path/'requests.jsonl').read_bytes().splitlines()]
-    for task in tasks:
-        validate_task(task)
-        require(task.get('schema_version')==SET_VERSION,'mixed cohort task versions')
-        require(task['fold']==fold_of_game.get(task['game_id']),'task/Selection fold mismatch')
-    require(tasks and len({identity(t) for t in tasks})==len(tasks)
-            and digest(tasks)==m['requests_digest']
-            and digest([identity(t) for t in tasks])==m['row_identity_digest'],'cohort coverage drift')
-    require(set(t['game_id'] for t in tasks)==set(m['selection']['game_ids']),'cohort games drift')
-    return artifact,tasks
-
-
-def publish_cohort(destination, tasks, reference, *, selection_root, expected, provenance, prepared_manifest):
-    """只发布独立构造的公开 PRE；不把标签放入请求。"""
-    from werewolf.tom_llm.selection_binding import open_selection_binding
-    from werewolf.tom_llm.multimodel_evaluation import reference_binding,validate_public_coverage
-    selection = open_selection_binding(selection_root,reference.folds,expected=expected,
-        provenance=provenance,prepared_manifest=prepared_manifest)
-    require(selection['publication_digest']==reference.publication_digest
-            and selection['fold_manifest_digest']==reference.fold_manifest_digest,'Selection/Reference mismatch')
-    selected = strict_json((Path(selection_root)/'selection.json').read_bytes())
-    validate_public_coverage(tasks,reference,selected['game_ids'])
-    require(all(t.get('schema_version')==SET_VERSION for t in tasks),'only set tasks may be published')
-    return publish_artifact(destination,manifest_fields={
-        'artifact_type':'llm_multimodel_public_cohort','schema_version':COHORT_VERSION,'engineering_only':True,
-        'task':task_binding(SET_VERSION),'source':source_identity(),'reference':reference_binding(reference),
-        'selection':{**selection,'game_ids':selected['game_ids']},'selection_root':str(Path(selection_root).absolute()),
-        'requests_digest':digest(tasks),'row_identity_digest':digest([identity(t) for t in tasks])},
-        files={'requests.jsonl':canonical_jsonl_bytes(tasks)})
+def public_games(split, collection, selection):
+    """只打开 Selection 覆盖的 Bundle 清单与公开 PRE。"""
+    require(selection["split_digest"] == split.digest, "Selection/Split mismatch")
+    members = {g["game_id"]: g for g in split.members(selection["scope"])}
+    for game_id, bundle_digest in sorted(selection["game_bundles"].items()):
+        member = members.get(game_id)
+        require(member is not None and member["bundle_digest"] == bundle_digest, "Selection/Bundle mismatch")
+        bundle = open_split_game_bundle(collection, split.plan, member)
+        yield bundle, read_bundle_pre_prefixes(bundle)

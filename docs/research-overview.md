@@ -21,9 +21,10 @@
 ```text
 Canonical Collection → Publication / Fold
   ├─ 公共 PRE、观察报告与训练人口 → Observer-ToM
-  │    ├─ OOF Q → 离线评价 / Baseline Reference / DTRS 与 Mapper 研究
+  │    ├─ OOF Q → 离线评价 / DTRS 与 Mapper 研究
   │    └─ Final Fit → 封存预测器 → 在线 PRE 的 Q → Mapper score panel
-  └─ 同一公共 PRE → TomBaseline V1 / V2 → 与冻结 OOF Reference 配对比较
+  └─ 同一公共 PRE → Qwen3.5 Baseline → 公开结果 Seal → 离线监督
+                                    └─ 正式 Test 另绑定 Epoch 35 Prediction Seal
 
 决策与策略研究 ⇢ 预定行动 ⇢ 语言实现与验证 ⇢ Canonical Commit
   ⇢ 原 Gameplay / Vote ⇢ 日终后果或完整 GAME_RESULT ⇢ 对应实验评价
@@ -41,7 +42,7 @@ Publication 中的观察报告在下游用于训练监督、离线标签或评�
 | Canonical Collection | 记录因果合法的公共历史、采集来源并发布可信证据 | [canonical_collection](../werewolf/canonical_collection/)、[artifact_io](../werewolf/artifact_io/) | Collection Plan、Runtime及Recorder证据 | PRE、观察报告、Bundle、Ledger、失败证据 | 可信数据基础设施已实现；具体采集完成以原产物为准 | [采集合同](collection_contract.md)、[数据生命周期](research/data-acquisition-preprocessing.md) |
 | Development Publication | 验证并发布 Development 人口与整局划分，隔离受限角色信息 | [Publication V1](../werewolf/development_publication.py)、[V2](../werewolf/development_publication_v2.py)、[Split](../werewolf/canonical_split.py) | 已验证 Collection、预定划分规则 | 公共 Publication、Fold、受限 Role Sidecar | V1/V2 合同并存；不是两个任意互换的数据入口 | [数据生命周期](research/data-acquisition-preprocessing.md) |
 | Observer-ToM | 建模 observer-specific 非自身怀疑质量 | [werewolf/tom](../werewolf/tom/) | 公共 PRE、观察者、合法训练监督与人口掩码 | OOF Q、Checkpoint、封存 Final Fit 预测器、认知评价 | OOF、Final Fit、独立评价生命周期已实现，各自保留来源 | [ToM 合同](tom_contract.md)、[Qwen3 Final Fit](qwen3-final-fit.md) |
-| TomBaseline | 在共同公共观察任务上比较通用模型与专用 ToM | [werewolf/tom_llm](../werewolf/tom_llm/) | 公共 Task、Selection / Cohort、模型、冻结 Reference | 模型预测、Run / Seal、配对分析 | V1/V2 三模型正式实验及单模型分析均获用户确认完成；联合配对分析尚无完成证据 | [现行操作说明](operations/tom-llm-unified.md)；历史实验仍用原 Source 合同 |
+| TomBaseline | 在共同公共观察任务上比较通用模型与专用 ToM | [werewolf/tom_llm](../werewolf/tom_llm/) | 正式 Canonical Split、公开 PRE、Qwen3.5、离线 Reference | 模型预测、Run / Seal、配对分析 | 新版只开放 Development；历史 V1/V2 保留原证据 | [现行操作说明](operations/tom-llm-unified.md)；历史实验仍用原 Source 合同 |
 | Observer-DTRS | 条件事件估计、显式损失与静态三支风险比较，以及 D4 工程证据链 | [werewolf/observer_dtrs](../werewolf/observer_dtrs/) | PRE、Q、离线事件标签、显式 LossSpec | 条件概率、风险、POS/BND/NEG、部署与审计证据 | 历史D2/D3与新Final-D2候选分开；候选已发布，Final-Q适用性待迁移评价；D4工程与独立CAL/TEST分开 | [D1 事件](research/observer-dtrs-v1-d1a.md)、[D2 结果归档](research/observer-dtrs-v1-d2-results.md)、[D3 方法草案](research/observer-dtrs-v1-d3a-protocol.md)、[D3 受控实现](research/observer-dtrs-v1-d3b.md)、[D4 工程](research/observer-dtrs-v1-d4c2b2-resident-service.md) |
 | Phase-2 Mapper | 从 Q 和合法竞争状态构造 R2，估计社会状态 score | [offline.py](../werewolf/interventions/offline.py)、[mapper/runtime.py](../werewolf/interventions/mapper/runtime.py) | 离线 OOF Q / 标签；运行时 Final Q 与合法状态 | Mapper、p_tilde score panel | 保留冻结 M3 读取及推断，旧 Study 和 Final Fit 执行入口已退出 Mainline | [离线数据合同](research/phase2-offline-data-contract.md)、[当前导航](research/phase2-current-status.md) |
 | Terminal / Probe / Router | 研究终止行动后果、固定序贯策略及游戏级策略比较 | [online/runner.py](../werewolf/interventions/online/runner.py)、[gameplay.py](../werewolf/interventions/gameplay.py) | 冻结预测器、Mapper、合法机会、实验 Plan 与 Ledger | Assignment、日终后果、ITT、完整游戏结果 | Terminal 有正式 ITT 归档；Probe ITT 获用户确认、优势未确证；Router 是固定策略工程实现，尚无正式完整游戏胜率结果证据 | [Terminal 协议](research/phase2-terminal-estimator-protocol-v1.md)、[Probe 协议](research/phase2-probe-policy-protocol-v1.md)、[Router 合同](research/phase2-router-v1-contract.md) |
@@ -54,7 +55,7 @@ Publication 中的观察报告在下游用于训练监督、离线标签或评�
 
 **代码已经实现**只说明功能存在；**正式实验已完成**需要用户确认、正式 Seal 或实验报告等明确来源；**研究仍在进行**表示方法或实验尚在完善；**历史研究**保留原始方法与执行记录，不代表现行操作协议。下文分别标明“用户已确认”与“正式归档”，不把交接确认当作本轮已在仓库核验实际 Artifact。
 
-- **TomBaseline**：用户已确认 Qwen3、Yi、Mistral 在 V1 概率任务及 V2 集合任务上的正式实验与单模型分析均有完成记录。V2 执行 Source 为 `bacc35135fffa527f60b532ee12e3ca2859398fc`，V1 执行 Source 待同步。本轮未独立复核其 Run Seal 或 Analysis Artifact。三模型联合配对分析尚无完成证据，待 Baseline 对话同步；当前开发 HEAD 与轻量执行合同不替换历史实验身份。
+- **TomBaseline**：新版 Development 使用 Epoch 35 绑定的 Validation 抽取 30 局，计划比较 Qwen3.5 的 Raw/Structured 和 Probability/Weight 四种条件。本轮未运行真实 Development 实验；正式 Test 拟复用现有 Epoch 35 Prediction Seal。历史三模型 V1 概率、V2 集合的封存结果按原 Source 追溯。
 - **Observer-ToM**：OOF、Final Fit 与独立 Final Evaluation 是不同生命周期。既有Final-ToM Capsule的单PRE CPU数值对照和Gameplay/Phase-2受控Q接口已有通过记录，继续绑定原Qualification及Scope，不等于完整在线策略资格。已有实现与历史模型来源不自动证明当前Checkout或服务器实例通过新的真实模型验证。
 - **Observer-DTRS**：D1 研究“观察者有效嫌疑支持命中存活狼队”的事件；D2 具有历史 DEV 正式结果归档，并保留原报告的来源核验范围。用户交接确认 D3 的六损失、45 组规范性成本、风险及 POS/BND/NEG 三域判断已有正式历史研究；对应正式 Artifact／完整结果报告的定位待同步，不能把仓库已有方法草案或受控验收说明直接当作该正式成果的核验证据。现行 Capsule、Broker 和 Resident 继续提供合法 PRE 推理。旧 Shadow Hook 与执行链已退役，独立分支和冻结 Source 保留。
 - **2026-11-16统一Final-D2候选**：依据此前实际执行记录，旧1500局、22,685条合法OOF-Q样本上的EQ1/EQ0已完成拟合、Artifact发布及精确回读；拟合Source为本文上述`1c20197`代码基准。新产物位于`/data/yuxiao/Untrusted_Network_Simulation/dtrs/final-d2/eq1`与`/data/yuxiao/Untrusted_Network_Simulation/dtrs/final-d2/eq0`，不替换历史25个外层模型。对Final-Q的统计适用性仍待迁移评价，新4800局Development迁移评价尚未执行；该人口不能被称为未经相关研究使用的独立Test。本次文档整理未重新核验这些服务器Artifact，也未放开在线来源限制。
@@ -81,7 +82,7 @@ Publication 中的观察报告在下游用于训练监督、离线标签或评�
 
 ### 历史资产与复现入口
 
-- 旧 1,500 局 Canonical、Publication、ToM Study、Experiment A、Backbone、Final Fit 和两份旧 Capsule 均已归入 `archive/legacy-1500/`。旧 300 局默认 Campaign 已归入旧 300 V2 元数据档案。复核历史运行时，根据服务器 `archive/research-asset-paths.md` 将对应资产及其依赖恢复至冻结 Reader 要求的原路径，并使用原 Source。旧 ToM Study、Backbone V1 准备、旧 Qwen3 Final Fit 训练和独立对照统计入口已退出 Mainline。旧 OOF Reference 仍用于封存 Baseline 比较，5800 局 V2 的评价人口与 Epoch 35 Independent Test 由各自合同确定。四组旧训练归档保留终点、日志及 Manifest，已精简中间 Checkpoint 载荷，因而无法从被精简的中间点精确续训。
+- 旧 1,500 局 Canonical、Publication、ToM Study、Experiment A、Backbone、Final Fit 和两份旧 Capsule 均已归入 `archive/legacy-1500/`。旧 300 局默认 Campaign 已归入旧 300 V2 元数据档案。复核历史运行时，根据服务器 `archive/research-asset-paths.md` 将对应资产及其依赖恢复至冻结 Reader 要求的原路径，并使用原 Source。旧 ToM Study、Backbone V1 准备、旧 Qwen3 Final Fit 训练和独立对照统计入口已退出 Mainline。历史 Baseline 的 OOF Reference 仅按原封存合同追溯，5800 局 V2 的评价人口与 Epoch 35 Independent Test 由各自合同确定。四组旧训练归档保留终点、日志及 Manifest，已精简中间 Checkpoint 载荷，因而无法从被精简的中间点精确续训。
 - `archive/legacy-1500/mixed-lineage/dtrs/` 下，`final-tom-development-q` 和 `final-tom-test-q` 使用新版 Development 或 Test 人口及旧 Final-ToM。`final-tom-epoch35-development-q` 使用 Epoch 35 和旧 1,500 局人口。两种来源各自的估计、三支决策及后果分析随链归档。旧六损失结果另存于 `archive/retired-methods/dtrs/report-state-six-risk`。旧 D1 数据构建、D2 嵌套拟合、D3 批量运行及 Shadow 的执行器已退出 Mainline。历史认知分析继续使用带身份校验的 D1 合法分区和封存 D2 Reader。
 - 旧 Report-Event 拟合与 Test 评价、Team-Event 分析和使用旧标定的 Matrix 动作选择均按原冻结人口复现。对应入口为 [Report-Event 拟合](../scripts/fit_observer_dtrs_report_event.py)、[Report-Event Test](../scripts/run_observer_dtrs_report_event_test.py)、[Team-Event](../scripts/analyze_observer_dtrs_team_event.py) 和 [动作选择](../scripts/evaluate_observer_dtrs_action_selection.py)。这些入口对应的旧结果仅供历史复核。
 - 旧 1,500 局 Mapper Development、M3 Final Mapper 和 Smoke V1–V3 已归入 `archive/retired-methods/phase2/paper-studies/`。Terminal、Probe 的独立执行和 ITT 统计入口已退出 Mainline，证据仍按各自冻结来源查阅。运行复现所需的原路径及证据关系见 [Phase-2 导航](research/phase2-current-status.md#phase2-historical-custody)。

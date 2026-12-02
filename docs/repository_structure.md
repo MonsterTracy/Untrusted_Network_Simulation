@@ -44,7 +44,6 @@ Non-CLI files under `scripts/` have the following current import roles.
 | [__init__.py](../scripts/__init__.py) | Installable operator-package boundary; importing it starts no runtime. |
 | [diagnostics/__init__.py](../scripts/diagnostics/__init__.py) | Package marker for the local diagnostic commands. |
 | [remote_tom_protocol.py](../scripts/remote_tom_protocol.py), [remote_tom_provider.py](../scripts/remote_tom_provider.py) | Shared wire validation and injected Gameplay-side provider; neither is a model-service launcher. |
-| [paper_backbone_contrasts.py](../scripts/paper_backbone_contrasts.py) | Reads sealed OOF inputs for the historical Baseline Reference. |
 | [tom_gameplay_ablation.py](../scripts/tom_gameplay_ablation.py) | Callable experiment integration used by the existing paired collection/smoke operators; preserves their original scientific contract. |
 
 ## Installation and checkout scope

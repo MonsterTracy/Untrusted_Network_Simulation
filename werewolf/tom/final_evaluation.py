@@ -161,12 +161,8 @@ def _align_independent_test_predictions(prediction, bundles):
     return inputs, coverage
 
 
-def score_independent_test(split_path, collection, predictions, expected_prediction_digest, destination):
-    """核验全量公开预测后才读取 Test 监督并发布游戏级指标。"""
-    from werewolf.tom_llm.policy import POLICY
-
-    destination = _test_output_path(destination, collection)
-    source = attest_source()
+def open_independent_test_predictions(split_path, collection, predictions, expected_prediction_digest):
+    """核验并配对封存预测和公开 PRE，不读取监督。"""
     prediction = open_artifact_envelope(predictions, expected_artifact_type=TEST_PREDICTIONS,
                                         expected_schema_version=TEST_SCHEMA)
     if prediction.manifest_digest != expected_prediction_digest or set(prediction.manifest["file_table"]) != {"predictions.jsonl"}:
@@ -176,7 +172,11 @@ def score_independent_test(split_path, collection, predictions, expected_predict
     if any(prediction.manifest[k] != v for k, v in {**binding, **identity}.items()):
         raise ArtifactValidationError("Independent Test prediction model or Split binding mismatch")
     inputs, coverage = _align_independent_test_predictions(prediction, bundles)
+    return prediction, binding, identity, inputs, coverage
 
+
+def primary_prediction_rows(inputs):
+    """共享 Canonical Primary 的观察报告、角色与概率目标连接。"""
     primary, population = [], []
     for bundle, prefixes, rows in inputs:
         observations, roles = read_bundle_supervision(bundle, prefixes)
@@ -193,13 +193,25 @@ def score_independent_test(split_path, collection, predictions, expected_predict
                 population.append({key: row[key] for key in ("game_id", "boundary_id", "prefix_digest", "plan_digest", "observer")}
                                   | {"nu": int(q.count_nonzero()) < len(PLAYER_IDS) - 1})
 
+    return primary, population
+
+
+def score_independent_test(split_path, collection, predictions, expected_prediction_digest, destination):
+    """核验全量公开预测后才读取 Test 监督并发布游戏级指标。"""
+    destination = _test_output_path(destination, collection)
+    source = attest_source()
+    prediction, binding, identity, inputs, coverage = open_independent_test_predictions(
+        split_path, collection, predictions, expected_prediction_digest)
+    primary, population = primary_prediction_rows(inputs)
+
     games = sorted(binding["game_bundles"])
     primary_games = {r["game_id"] for r in population}
     missing = set(games) - primary_games
     if missing:
         raise ValueError(f"Independent Test has games without effective Primary rows: {sorted(missing)}")
     nu_games = sorted({r["game_id"] for r in population if r["nu"]})
-    sampling = POLICY["bootstrap"]
+    sampling = {"replicates": 10000, "confidence": .95, "unit": "game",
+                "interval_method": "percentile_linear", "seed": 2196221715671680944}
     indices = bootstrap_indices(games, sampling["replicates"], sampling["seed"])
     nu_indices = None
     if nu_games:

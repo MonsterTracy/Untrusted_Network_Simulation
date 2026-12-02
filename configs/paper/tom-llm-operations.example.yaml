@@ -1,23 +1,8 @@
-# 复制到 checkout 之外。所有 REPLACE 均须用户填写现有真实身份。
-# 仅定位资源；推理参数和原生模板由固定 ModelSpec 决定。
+# 将此示例复制到源码树外。请先确认实际 GPU UUID 与现有路径。
 output_root: /data/yuxiao/TomBaseline-data/experiments
+split: /data/yuxiao/Untrusted_Network_Simulation/splits/paper-canonical-qwen35-9b-5800-v1-release-v1
+collection: /data/yuxiao/Untrusted_Network_Simulation/canonical/paper-canonical-qwen35-9b-5800-v1
+checkpoint: /data/yuxiao/Untrusted_Network_Simulation/training/qwen3_large/paper-qwen3-tom-large-4500-300-v1/checkpoints/35
 gpu_uuid: GPU-REPLACE_WITH_ACTUAL_UUID
-publication: /data/yuxiao/REPLACE_PUBLICATION
-evaluation: /data/yuxiao/REPLACE_OOF_EVALUATION
-expected_reference: REPLACE_WITH_EXISTING_REFERENCE_SEAL_DIGEST
-cohort:
-  path: /data/yuxiao/REPLACE_FROZEN_SET_COHORT
-  digest: REPLACE_WITH_EXISTING_COHORT_MANIFEST_DIGEST
-models:
-  qwen3:
-    model_directory: /data/yuxiao/models/REPLACE_QWEN3_DIRECTORY
-    environment_prefix: &baseline_env /data/yuxiao/envs/untrusted-network-simulation-tom-baseline
-    tokenizer_assets: /data/yuxiao/REPLACE_QWEN3_OFFICIAL_SMALL_ASSETS
-  yi:
-    model_directory: /data/yuxiao/models/REPLACE_YI_DIRECTORY
-    environment_prefix: *baseline_env
-    tokenizer_assets: /data/yuxiao/REPLACE_YI_OFFICIAL_SMALL_ASSETS
-  mistral:
-    model_directory: /data/yuxiao/models/REPLACE_MISTRAL_DIRECTORY
-    environment_prefix: *baseline_env
-    tokenizer_assets: /data/yuxiao/REPLACE_MISTRAL_OFFICIAL_SMALL_ASSETS
+model_directory: /data/yuxiao/models/qwen3.5-9b
+environment_prefix: /data/yuxiao/envs/untrusted-network-simulation-vllm

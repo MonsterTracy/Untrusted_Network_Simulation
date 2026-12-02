@@ -7,7 +7,7 @@ import sys
 
 from werewolf.tom_llm.common import require,strict_json
 from werewolf.tom_llm.experiment import safe_path,prepare_run,open_run
-from werewolf.tom_llm.model_spec import ModelSpec
+from werewolf.tom_llm.model_spec import BASELINE_MODEL, ModelSpec
 
 
 def load_config(path):
@@ -23,14 +23,8 @@ def load_config(path):
                 return super().construct_mapping(node,deep=deep)
         require(path.suffix in ('.yaml','.yml'),'JSON/YAML configuration required')
         c = yaml.load(path.read_bytes(),Loader=Loader)
-    fields = {'output_root','cohort','publication','evaluation','expected_reference','gpu_uuid','models'}
-    require(type(c) is dict and set(c)==fields,'lightweight execution config required; old qualification settings are not inherited')
-    require(type(c['models']) is dict and c['models'],'configured models required')
-    for key,item in c['models'].items():
-        ModelSpec(key)
-        require(type(item) is dict and set(item)=={'model_directory','environment_prefix','tokenizer_assets'},
-                'model paths only; decoding/qualification overrides forbidden')
-    require(type(c['cohort']) is dict and set(c['cohort'])=={'path','digest'},'Cohort path/digest required')
+    fields = {"output_root", "split", "collection", "checkpoint", "gpu_uuid", "model_directory", "environment_prefix"}
+    require(type(c) is dict and set(c) == fields, "Development Baseline configuration fields differ")
     return c
 
 
@@ -43,34 +37,32 @@ def keyed(values):
     result = {}
     for item in values:
         key,value = item.split('=',1)
-        require(key not in result,'duplicate model argument')
+        require(key not in result,'duplicate sealed run')
         result[key] = value
     return result
 
 
-def prepare(c, run_id, key):
+def prepare(c, args):
     from werewolf.tom_llm.deployment import profile
-    root = run_root(c,run_id);item = c['models'][key]
-    runtime = profile(ModelSpec(key),root=root,model_directory=item['model_directory'],
-                      environment_prefix=item['environment_prefix'],gpu_uuid=c['gpu_uuid'])
-    return prepare_run(root,run_id=run_id,model=key,cohort_root=c['cohort']['path'],
-        expected_cohort=c['cohort']['digest'],publication=c['publication'],evaluation=c['evaluation'],
-        expected_reference=c['expected_reference'],runtime=runtime,tokenizer_assets=item['tokenizer_assets'])
+    root = run_root(c, args.run_id)
+    runtime = profile(ModelSpec(BASELINE_MODEL), root=root, model_directory=c["model_directory"],
+                      environment_prefix=c["environment_prefix"], gpu_uuid=c["gpu_uuid"])
+    return prepare_run(root, run_id=args.run_id, split_path=safe_path(c["split"]),
+                       collection=safe_path(c["collection"]), checkpoint=safe_path(c["checkpoint"]),
+                       history=args.history, output=args.output_protocol, runtime=runtime)
 
 
 def execute(c, args):
     from werewolf.tom_llm.live_runner import Journal,run_lock,run_model,recover_received,status,read_predictions
     from werewolf.tom_llm.service_manager import Service
     require(args.execute_live and sys.platform=='linux','explicit --execute-live on Ubuntu required')
-    require(args.model in c['models'],'unconfigured model')
-    root = run_root(c,args.run_id)
-    run = open_run(root,check_source=True) if root.exists() else prepare(c,args.run_id,args.model)
-    require(run.key==args.model,'Run/model mismatch')
-    require(run.record['mode']=='formal','CPU/Mock Run cannot start a real model')
+    root = run_root(c, args.run_id)
+    run = open_run(root, check_source=True)
+    require(run.record["mode"] == "live", "CPU/Mock Run cannot start a real model")
     with run_lock(root):
         if (root/'seal').exists():
-            read_predictions(run)
-            return status(run)
+            seal, _ = read_predictions(run)
+            return seal
         journal = Journal(run)
         require(args.resume or journal.sequence==0,'existing journal requires explicit --resume')
         recover_received(run,journal) if args.resume else None
@@ -101,30 +93,26 @@ def execute(c, args):
 
 
 def dispatch(args):
-    if args.operation == 'compare-epoch35':
-        from werewolf.tom_llm.baseline_analysis import analyze_epoch35_v1
-        return analyze_epoch35_v1(keyed(args.sealed_run), args.checkpoint, args.temporal, args.output, device=args.device)
     c = load_config(args.config)
-    if args.operation=='report':
-        from werewolf.tom_llm.baseline_analysis import analyze_cross_runs
-        roots = keyed(args.sealed_run);digests = keyed(args.sealed_run_digest)
-        require(set(roots)==set(digests),'result paths/digests differ')
-        return analyze_cross_runs({k:{'path':v,'digest':digests[k]} for k,v in roots.items()},args.output)
-    if args.operation=='prepare':
-        require(args.model in c['models'],'unconfigured model')
-        return prepare(c,args.run_id,args.model).artifact
+    if args.operation == "report":
+        from werewolf.tom_llm.baseline_analysis import analyze_runs
+        sealed = {run_root(c, run_id): value for run_id, value in keyed(args.sealed_run).items()}
+        return analyze_runs(sealed, safe_path(args.output), split_path=safe_path(c["split"]),
+                            collection=safe_path(c["collection"]), checkpoint=safe_path(c["checkpoint"]))
+    if args.operation == "prepare":
+        return prepare(c, args).artifact
     if args.operation=='run':
         return execute(c,args)
     run = open_run(run_root(c,args.run_id),with_tasks=False)
     from werewolf.tom_llm.service_manager import Service
     if args.operation=='stop':
-        require(run.record['mode']=='formal','real Run runtime required')
+        require(run.record['mode']=='live','real Run runtime required')
         return Service(root=run.root,spec=run.spec,runtime=run.record['runtime'],
                        model_evidence=run.record['model_evidence'],
                        owner={'run_digest':run.artifact.manifest_digest}).stop(execute=args.execute_live)
     from werewolf.tom_llm.live_runner import status
     result = status(run)
-    if run.record['mode']=='formal':
+    if run.record['mode']=='live':
         result['service'] = Service(root=run.root,spec=run.spec,runtime=run.record['runtime'],
                                     model_evidence=run.record['model_evidence'],
                                     owner={'run_digest':run.artifact.manifest_digest}).status()

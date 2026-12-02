@@ -1,22 +1,23 @@
 """单一请求执行器：顺序发送、追加日志、未知结果停止及结束封存。"""
 
+from base64 import b64encode
 from collections import Counter
 from contextlib import contextmanager
 import fcntl
 import http.client
 import math
 import os
-from pathlib import Path
 import time
 from urllib.parse import urlparse
 
 from werewolf.artifact_io import canonical_json_bytes,canonical_jsonl_bytes,publish_artifact,verify_artifact,sha256_bytes
 from werewolf.artifact_io.canonical import _fsync_directory
 from werewolf.tom_llm.common import digest,require,strict_json
-from werewolf.tom_llm.experiment import VERSION,open_run,safe_path
+from werewolf.tom_llm.experiment import VERSION,safe_path
 from werewolf.tom_llm.multimodel import source_identity
 from werewolf.tom_llm.model_spec import wire
-from werewolf.tom_llm.output import parse_task_output,validate_set_prediction
+from werewolf.tom_llm.output import parse_task_output,validate_prediction
+from werewolf.tom_llm.task import ROW_FIELDS
 from werewolf.tom_llm.provider_semantics import NotExecuted,OutcomeUnknown
 
 
@@ -87,17 +88,19 @@ class HttpTransport:
 def prediction_row(raw, task, spec, elapsed):
     """保留模型非法输出；基础设施错误不补造预测。"""
     body = strict_json(raw)
-    require(body['model']==spec.record()['model'] and len(body['choices'])==1,'reply model/choices mismatch')
+    model = spec.record()
+    require(body['model']==model['model'] and len(body['choices'])==1,'reply model/choices mismatch')
     choice = body['choices'][0];message = choice['message']
     content = None if message.get('refusal') is not None else message.get('content')
-    prediction = parse_task_output(content,task,finish_reason=choice['finish_reason']).to_record()
+    prediction = parse_task_output(content,task,finish_reason=choice['finish_reason'])
+    output_limit = model['decoding']['max_tokens']
+    input_limit = model['context_length'] - output_limit
     usage = {a:body['usage'][b] for a,b in
              [('input_tokens','prompt_tokens'),('output_tokens','completion_tokens'),('total_tokens','total_tokens')]}
     require(all(type(v) is int and v>=0 for v in usage.values()) and usage['input_tokens']>0
-            and usage['input_tokens']<=7680 and usage['output_tokens']<=512
+            and usage['input_tokens']<=input_limit and usage['output_tokens']<=output_limit
             and usage['total_tokens']==usage['input_tokens']+usage['output_tokens'],'token usage invalid')
-    fields = ('game_id','boundary_id','prefix_digest','plan_digest','observer','fold')
-    return {**{k:task[k] for k in fields},'canonical_shift':0,'temporal_condition':'explicit_day_phase',
+    return {**{k:task[k] for k in ROW_FIELDS},
             'task_digest':digest(task),'prediction':prediction,
             'usage':usage,'elapsed_seconds':elapsed,'reply_id':body.get('id')}
 
@@ -150,7 +153,8 @@ class Journal:
                 self.current = 'received';self.received = payload;self.outcomes['received'] += 1
             elif kind=='completed':
                 require(self.current=='received' and payload['task_digest']==event['task_id'],'completion without receipt')
-                validate_set_prediction(payload['prediction'])
+                validate_prediction(payload['prediction'],
+                                    {'output': self.run.record['output'], 'observer': payload['observer']})
                 require(payload['usage']['input_tokens']==self.run.record['budget']['input_token_counts'][len(self.rows)],
                         'actual input tokens differ from native budget')
                 if replay and self.run.tasks is not None:
@@ -216,7 +220,7 @@ def recover_received(run, journal):
 
 
 def run_model(run, transport, *, resume=False, journal=None, after_received=None, after_completed=None):
-    """三模型只走本函数；恢复已收到的响应时只重解析，不重新发送。"""
+    """统一执行；恢复已收到的响应时只重解析，不重新发送。"""
     require(run.tasks is not None,'loaded public tasks required')
     journal = journal if journal is not None else Journal(run)
     require(resume or journal.sequence==0,'existing requests require explicit --resume')
@@ -235,7 +239,11 @@ def run_model(run, transport, *, resume=False, journal=None, after_received=None
                 journal.append('not_executed',{'error':str(error)})
                 raise
             except Exception as error:
-                journal.append('unknown',{'error':str(error)})
+                evidence = {"error": str(error)}
+                if getattr(error, "response_body", None) is not None:
+                    evidence.update(http_status=error.http_status,
+                                    response_body_base64=b64encode(error.response_body).decode("ascii"))
+                journal.append("unknown", evidence)
                 raise OutcomeUnknown('execution stopped; unknown result; no resend') from error
             received = {'body':raw,'elapsed_seconds':time.perf_counter()-start}
             journal.append('received',received)
@@ -245,7 +253,7 @@ def run_model(run, transport, *, resume=False, journal=None, after_received=None
         journal.append('completed',row)
         if after_completed:
             after_completed(task)
-    if run.record['mode']=='formal':
+    if run.record['mode']=='live':
         require(source_identity()==run.record['source'],'Source changed during Run; cannot seal')
     return seal_run(run,journal)
 
@@ -277,9 +285,9 @@ def read_predictions(run, expected=None):
             'sealed prediction coverage drift')
     require(rows==journal.rows and m['summary']==journal.summary(),'Seal/journal results differ')
     for row,task in zip(rows,run.tasks,strict=True):
-        require(all(row[k]==task[k] for k in ('game_id','boundary_id','prefix_digest','plan_digest','observer','fold')),
+        require(all(row[k]==task[k] for k in ROW_FIELDS),
                 'prediction scientific row mismatch')
-        validate_set_prediction(row['prediction'])
+        validate_prediction(row['prediction'], task)
     return seal,rows
 
 

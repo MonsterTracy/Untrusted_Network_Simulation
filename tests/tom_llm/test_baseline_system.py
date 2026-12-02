@@ -14,9 +14,9 @@ from werewolf.tom_llm.live_runner import Journal,HttpTransport,run_model,read_pr
 from werewolf.tom_llm.provider_semantics import NotExecuted,OutcomeUnknown
 
 
-@pytest.mark.parametrize('key',('qwen3','yi','mistral'))
-def test_three_models_use_one_runner_and_only_contract_seal_artifacts(make_run,key):
-    run = make_run(key)
+@pytest.mark.parametrize(('history', 'output'), (('structured', 'probability'), ('raw', 'weight')))
+def test_two_history_and_output_conditions_share_runner_and_seal(make_run, history, output):
+    run = make_run(history=history, output=output)
     replies = Replies()
     seal = run_model(run,replies)
     _,rows = read_predictions(run,seal.manifest_digest)
@@ -36,7 +36,7 @@ def test_invalid_outputs_count_without_retry_or_dropping(make_run,content):
     _,rows = read_predictions(run)
     assert len(replies.calls)==len(run.tasks)==len(rows)
     assert any(r['prediction']['status']!='valid' for r in rows)
-    assert all(r['prediction']['suspected_players'] is None for r in rows)
+    assert all(r['prediction']['probability'] is None for r in rows)
 
 
 @pytest.mark.parametrize('point',('after_received','after_completed'))
@@ -162,7 +162,7 @@ def test_loopback_real_http_wire_uses_same_runner_no_retry(make_run,guarded):
     for path,request,task_id in seen:
         assert path=='/v1/chat/completions' and task_id in run.record['task_digests']
         assert 'extra_body' not in request and request['top_k']==-1
-        assert 'uniqueItems' not in request['response_format']['json_schema']['schema']['properties']['suspected_players']
+        assert 'uniqueItems' not in request['response_format']['json_schema']['schema']['properties']['probabilities']
     read_predictions(run)
 
 
@@ -172,7 +172,7 @@ def test_no_per_request_model_source_cohort_or_artifact_verification(make_run,mo
     import werewolf.tom_llm.multimodel as mm
     run = make_run()
     monkeypatch.setattr(physical,'verify_model',lambda *a:pytest.fail('per-row assets'))
-    monkeypatch.setattr(mm,'read_cohort',lambda *a:pytest.fail('per-row Cohort'))
+    monkeypatch.setattr(mm,'public_games',lambda *a:pytest.fail('per-row Cohort'))
     monkeypatch.setattr(lr,'source_identity',lambda:pytest.fail('Mock cannot claim Source qualification'))
     publish = lr.publish_artifact
     calls = []
@@ -324,49 +324,3 @@ def test_log_dispatch_is_durable_before_send(make_run,monkeypatch):
             raise OutcomeUnknown('stop')
     with pytest.raises(OutcomeUnknown):
         run_model(run,StopAfterDispatch())
-
-
-def test_cross_run_report_same_populations_bootstrap_and_immutable_outputs(make_run,tmp_path,monkeypatch):
-    from werewolf.tom_llm.baseline_analysis import analyze_cross_runs
-    import werewolf.tom_llm.baseline_analysis as analysis
-    import werewolf.tom_llm.experiment as experiment
-    roots = {}
-    for key in ('qwen3','yi','mistral'):
-        run = make_run(key)
-        seal = run_model(run,Replies())
-        roots[key] = {'path':str(run.root),'digest':seal.manifest_digest}
-    read = experiment.read_cohort
-    opened = []
-    def once(*args):
-        opened.append(args)
-        return read(*args)
-    monkeypatch.setattr(experiment,'read_cohort',once)
-    report = analyze_cross_runs(roots,tmp_path/'report')
-    assert len(opened)==1
-    result = json.loads((report.path/'analysis.json').read_bytes())
-    assert result['formal_result'] is False
-    populations = result['sets']['populations']
-    assert len(populations['full_primary_raw']['paired'])==10
-    assert len(populations['primary_comparable_nu']['paired'])==15
-    assert populations['full_primary_raw']['bootstrap_replicates']==10000
-    for pop in populations.values():
-        assert len({c['row_count'] for c in pop['cells'].values()})<=1
-    assert set(result['sets']['derived_methods'])=={'Always Empty','Always All-Six','Observer-ToM'}
-    assert all(v['model_run_seal'] is None for v in result['sets']['derived_methods'].values())
-    assert set(report.manifest['file_table'])=={'analysis.json','metrics.csv','paired.csv','supplementary.csv','performance.csv','report.md'}
-    with pytest.raises(ValueError,match='exists'):
-        analyze_cross_runs(roots,tmp_path/'report')
-    original = analysis.open_run
-    for field in ('source','mode','cohort_digest','task_digests','selection','reference'):
-        def changed(root,**kw):
-            run = original(root,**kw)
-            if run.key=='yi':
-                run.record[field] = 'changed'
-            return run
-        monkeypatch.setattr(analysis,'open_run',changed)
-        with pytest.raises(ValueError,match='cross-run '+field):
-            analyze_cross_runs(roots,tmp_path/('mismatch-'+field))
-    monkeypatch.setattr(analysis,'open_run',original)
-    roots['yi']['digest'] = roots['qwen3']['digest']
-    with pytest.raises(ValueError,match='identity'):
-        analyze_cross_runs(roots,tmp_path/'wrong')

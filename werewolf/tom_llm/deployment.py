@@ -7,7 +7,7 @@ import subprocess
 from werewolf.artifact_io import canonical_json_bytes
 from werewolf.tom_llm.common import require
 from werewolf.tom_llm.experiment import safe_path
-from werewolf.tom_llm.model_spec import ROOT
+from werewolf.tom_llm.model_spec import BASELINE_MODEL, ROOT
 
 BASE = Path('/data/yuxiao/tom-llm-reasoner-b2')
 EXPERIMENT_BASE = Path('/data/yuxiao/TomBaseline-data')
@@ -20,6 +20,8 @@ def baseline_root(path):
     path = safe_path(path)
     base = next((b for b in (BASE,EXPERIMENT_BASE) if path.is_relative_to(b)),None)
     require(base is not None and path!=base,'output outside baseline roots')
+    require(not any((parent / 'manifest.json').is_file() for parent in path.parents
+                    if parent != base and parent.is_relative_to(base)), 'cannot write inside a sealed artifact')
     return base
 
 
@@ -67,10 +69,13 @@ def profile(spec, *, root, model_directory, environment_prefix, gpu_uuid, cache_
     options = {'model':str(model),'tokenizer':str(model),'revision':row['revision'],
         'tokenizer-revision':row['tokenizer_revision'],'tokenizer-mode':'auto','served-model-name':[row['model']],
         'dtype':'bfloat16','generation-config':'auto','host':'127.0.0.1',
-        'port':{'qwen3':18581,'yi':18582,'mistral':18583}[spec.key],
+        'port':{'qwen3':18581,'yi':18582,'mistral':18583, BASELINE_MODEL:18584}[spec.key],
         'max-model-len':8192,'max-num-seqs':1,'gpu-memory-utilization':.9,'seed':20261014,
         'enable-prefix-caching':False,'trust-request-chat-template':False,'chat-template-content-format':'string',
         'chat-template':str(root/'runtime/chat_template.jinja'),'structured-outputs-config':{'backend':'xgrammar'}}
+    if spec.key == BASELINE_MODEL:
+        options.update({"language-model-only": True, "enforce-eager": True,
+                        "generation-config": "vllm", "seed": row["decoding"]["seed"]})
     return {'root':str(root),'environment_prefix':str(prefix),'gpu_uuid':gpu_uuid,
             'argv_options':options,'environment':variables,'cache_root':str(base/'runtime-cache'/spec.key),
             'ipc_root':variables['VLLM_RPC_BASE_PATH']}

@@ -58,7 +58,6 @@ def manager_for(run,tmp_path):
     prefix = tmp_path/'env'
     (prefix/'bin').mkdir(parents=True)
     (prefix/'bin/python').touch()
-    run.record['mode'] = 'formal'
     run.record['runtime'] = {'environment_prefix':str(prefix),'argv_options':{'port':18581}}
     manager = sm.Service(root=run.root,spec=run.spec,runtime=run.record['runtime'],
                          model_evidence=run.record['model_evidence'],
@@ -131,6 +130,7 @@ def test_mock_service_launch_reuses_instance_and_holds_shared_gpu_lock(make_run,
     monkeypatch.setattr(sm.sys,'platform','linux')
     monkeypatch.setattr(sm,'GPU_LOCK',tmp_path/'gpu.lock')
     monkeypatch.setattr(sm,'require_idle_gpu',lambda *a:None)
+    monkeypatch.setattr(sm,'template_bytes',lambda *a, **kw:b'native template')
     monkeypatch.setattr(sm.subprocess,'check_output',lambda *a,**kw:'0.27.0\n')
     current = [ident]
     monkeypatch.setattr(manager,'identity',lambda _:current[0])
@@ -344,3 +344,33 @@ def test_ownership_evidence_unavailable_is_terminal(listener_fixture,monkeypatch
     with pytest.raises(RuntimeError):
         manager.ready()
     assert calls==[]
+
+
+def test_qwen35_bind_revision_template_and_four_indexed_shards_without_hashing_weights(tmp_path, monkeypatch):
+    import json
+
+    spec = ModelSpec("qwen35")
+    names = [f"model-{i}.safetensors" for i in range(4)]
+    for name in names:
+        (tmp_path / name).write_bytes(b"model shard")
+    for name, contents in {
+        "HF_REVISION": spec.record()["revision"],
+        "config.json": '{"model_type":"qwen3_5"}',
+        "chat_template.jinja": "native",
+        "tokenizer.json": "{}",
+        "tokenizer_config.json": "{}",
+        "model.safetensors.index.json": json.dumps({"weight_map": {f"w{i}": n for i, n in enumerate(names)}}),
+    }.items():
+        (tmp_path / name).write_text(contents)
+
+    original = Path.open
+    def no_weight_content(path, *args, **kwargs):
+        assert not (path.parent == tmp_path and path.name in names)
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", no_weight_content)
+    snapshot = physical.verify_model(spec, tmp_path)
+    assert not snapshot["weights_loaded"] and not snapshot["full_weight_sha_verified"]
+    assert set(names) <= set(snapshot["files"]) and "chat_template.jinja" in snapshot["small_asset_sha256"]
+    (tmp_path / names[0]).rename(tmp_path / "unexpected.safetensors")
+    with pytest.raises(ValueError, match="index/shard"):
+        physical.verify_model(spec, tmp_path)

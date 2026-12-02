@@ -34,7 +34,7 @@ remain attached to their original experiments.
 | Research documents | Module-specific protocols, drafts and implementation/evidence notes have different authority; use their stated approval, date and evidence limits. |
 
 TomBaseline uses only `uns tom-llm` for preparation, execution, recovery and
-three-run analysis. Superseded script entrypoints and the two-round physical
+paired Development analysis. Superseded script entrypoints and the two-round physical
 qualification pipeline have been removed. Historical artifacts retain their
 original Source and protocol identities.
 
@@ -51,7 +51,7 @@ line; `main` remains the stable-release branch. See the
 | Game Runtime | Classic7 environment, agents, backends and the authoritative game loop: [game_runtime.py](werewolf/game_runtime.py), [environment](werewolf/envs/), [agents](werewolf/agents/), [backends](werewolf/backends/) |
 | Canonical Data | Collection/evidence audit, whole-game split, V1/V2 publication and release: [Data lifecycle](docs/research/data-acquisition-preprocessing.md) |
 | Observer-conditioned ToM | Public-only non-self suspicion modeling, Large training and recovery, Epoch 35 inference and Independent Test evaluation: [current assets](docs/research-overview.md#current-research-assets), [ToM contract](docs/tom_contract.md) |
-| ToM LLM Baselines | Qwen3/Yi/Mistral via `uns tom-llm`: one shared set-task execution path, full-input CPU budget, owned service, durable recovery and sealed paired reports: [operations and current limits](docs/operations/tom-llm-unified.md), [YAML example](configs/paper/tom-llm-operations.example.yaml) |
+| ToM LLM Baselines | Qwen3.5-9B via `uns tom-llm`: Raw/Structured public history, Probability/Weight outputs, full-input CPU budget, durable recovery and paired reports: [operations and current limits](docs/operations/tom-llm-unified.md), [YAML example](configs/paper/tom-llm-operations.example.yaml) |
 | Observer-DTRS D1–D4 | PRE features, conditional events, risks and POS/BND/NEG. Capsule, Broker and Resident Service provide legal PRE inference. See [historical D1–D4 studies and archived execution paths](docs/research-overview.md#historical-research-assets). |
 | Strategy | Reusable candidate plans, counterfactual continuations and research scoring. See [strategy source](werewolf/strategy/). |
 | Phase-2 | Action and opportunity contracts, frozen Mapper inference, verified language, Canonical Commit and Gameplay orchestration. See [current modules and archived Terminal/Probe studies](docs/research/phase2-current-status.md). |
@@ -74,11 +74,10 @@ improvement. Experiment A retains Execution Source
 `39f4ea25906808bf1ed28b05fdfb63865cc3ffb3` and Analysis Source
 `13ca742d7d98e41d5f68e5cb98ad5901f017115c` for the original study.
 
-The ToM LLM entry prepares the frozen set cohort and full-input tokenizer budget,
-then runs each model on one owned service instance with durable recovery.
-It reuses existing assets and environments; download and installation are not
-implemented. CPU/Mock tests do not establish completion of the 10,714-request
-formal run. See [the operations guide](docs/operations/tom-llm-unified.md).
+The ToM LLM entry prepares four Qwen3.5-9B conditions on the same 30-game
+Development sample and checks their complete native token budgets. Live
+execution and protocol freezing are separate steps. See [the operations
+guide](docs/operations/tom-llm-unified.md).
 
 Mapper inference and the applicable tests use the `mapper` optional dependency
 group in [setup.py](setup.py).
