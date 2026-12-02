@@ -460,6 +460,12 @@ and does not fill the pending Formal Development Protocol.
 
 ## Advanced/reference commands
 
+Use the [current research asset navigation](research-overview.md#current-research-assets)
+for the published 5,800-game Release, Epoch 35 and its independent evaluation.
+The Development/OOF and paired Final lifecycle examples below document the
+original protocol interfaces. For archived studies, restore the original
+input paths and Source using the [archive recovery notes](research-overview.md#historical-research-assets).
+
 `COLLECTION_ID`, `PUBLICATION_ID`, `EXPERIMENT_ID`, plan/runtime paths and
 `DECLARED_CALL_LIMIT` below are explicit operator-supplied values, not defaults.
 

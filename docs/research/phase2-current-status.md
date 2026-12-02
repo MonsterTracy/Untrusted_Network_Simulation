@@ -4,6 +4,14 @@
 
 原审阅基于 `57fd2d716eff8ac83477a17298e160c04b7e98b5` 及当时尚未提交的 Router-v1；“本工作区没有合并它们”仅描述该历史快照，不代表当前主线。下列历史整理记录保留原有语境；本次仅修正导航，不改变 Terminal、Probe、Router 的科研合同或升级正式实验完成状态。
 
+<a id="phase2-historical-custody"></a>
+
+## 旧 1,500 局 Phase-2 证据
+
+服务器上的 Mapper Development、M3 Final Mapper 及 Smoke V1–V3 已归入 `/data/yuxiao/Untrusted_Network_Simulation/archive/retired-methods/phase2/paper-studies/`。Terminal 与 Probe 的 Qualification、Pilot、ITT 和工作记录仍在原位置，继续按各自冻结身份引用。
+
+下文的旧 Phase-2 运行与预检入口用于复现。先按服务器 `archive/research-asset-paths.md` 恢复所需原路径，再使用原 Source 和运行参数。Mapper Development 依赖旧 Publication 以及所选 Backbone 或 Experiment A 的 OOF；Smoke 依赖旧 Publication、OOF 及对应 Mapper。复现 Terminal 或 Probe 还须按其 `run_inputs.json` 恢复旧 Final Fit、M3、Smoke V3 和原 Plan，并保留原 Ledger、失败及资格记录。当前 5,800 局链路见 [正式资料导航](../research-overview.md#current-research-assets)。
+
 ## 2026-11-16 职责与结构导航补充
 
 本节最初依据 `1c201972cd790f68a0a61069f5304184c217d4ca` 的 30 文件结构审阅补充导航，下表反映现行目录。正式运行按适用合同核验 Source、Artifact 和资格。冻结 M3、Smoke V3 和 Probe 证据各自绑定原 Source，后文的 2026-11-10 快照沿用原记录。
@@ -25,7 +33,7 @@ Strategy和Game Runtime归属整理已完成；MCTS保留为人工响应树受�
 
 - [Online Campaign](../../scripts/phase2_online_campaign.py) 负责编排命令。[online/plan.py](../../werewolf/interventions/online/plan.py) 构造计划，[online/preflight.py](../../werewolf/interventions/online/preflight.py) 提供共享输入与来源核验，[online/server.py](../../werewolf/interventions/online/server.py) 装配运行时。Online 的 `SOURCE_FILES` 位于预检模块，包含 [Phase-2 历史导出](../../scripts/phase2_integration_seam.py)。实际 Runner 从 [language/execution.py](../../werewolf/interventions/language/execution.py) 导入发言准备函数。
 - [Gameplay Campaign](../../scripts/phase2_gameplay_campaign.py) 负责命令与参数，[gameplay.py](../../werewolf/interventions/gameplay.py) 管理计划、Ledger 和发布。其 `freeze_source()` 从已跟踪的文件中冻结正式运行所需源码、配置和合同。
-- [Language Smoke](../../scripts/run_phase2_language_smoke.py) 负责样本准备、执行和发布，由 [verified_speech.py](../../werewolf/interventions/language/verified_speech.py) 提供可复用的语言实现与验证。`--preflight` 读取经可信摘要核验的 Mapper，在校验选例和输入后返回。正式 Smoke 使用脚本中的 `SOURCE_FILES` 冻结执行来源，再调用 LLM 并发布结果。
+- [历史 Language Smoke](../../scripts/run_phase2_language_smoke.py) 负责样本准备、执行和发布，由 [verified_speech.py](../../werewolf/interventions/language/verified_speech.py) 提供可复用的语言实现与验证。恢复原输入路径后，`--preflight` 可读取经可信摘要核验的 Mapper，并校验选例和输入。冻结 Smoke 运行使用脚本中的 `SOURCE_FILES` 记录执行来源。
 - [Terminal Estimator I/O](../../werewolf/interventions/terminal_estimator_io.py) 按原合同调用 [Terminal ITT](../../scripts/phase2_terminal_itt_analysis.py) 核验封存输入和恢复证据，其 `SOURCE_FILES` 仍登记该入口。严格 JSON 解析由 [artifact_io](../../werewolf/artifact_io/strict_json.py) 共享。
 
 以下原章节保留2026-11-10快照；其中“当前”“本轮”和后续研究安排均指原审阅时点，现行职责与结构整理范围见上面的补充。

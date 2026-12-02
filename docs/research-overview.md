@@ -77,11 +77,15 @@ Publication 中的观察报告在下游用于训练监督、离线标签或评�
 | 正式独立评价 | `paper-studies/evaluations/independent-test` 内的预测和评价绑定 Epoch 35 与正式 1,000 局 Split。 |
 | Epoch 35 成对 Gameplay | `gameplay_ablations/paper-tom-gameplay-ablation-epoch35` 及 `gameplay_ablations/paper-tom-gameplay-ablation-epoch35-analysis` 记录独立生成的 Wolf-NoToM / Wolf+ToM 配对对局。沿实验自己的 Plan、人口和赢家证据解释结果。 |
 
-### 历史资产与结果范围
+<a id="historical-research-assets"></a>
 
-- 独立采集的旧 300 局、1,500 局和历史 150 局配对对照退出现行默认输入。旧 ToM Study、Experiment A 和历史 150 局对照的归档目标在 `archive/legacy-1500/`，旧 D3 六损失 Run 的归档目标在 `archive/retired-methods/`。服务器实际落位和原路径恢复以 `archive/research-asset-paths.md` 的执行记录为准。旧研究以原 Source、人口和证据追溯。
-- `dtrs/final-tom-development-q` 和 `dtrs/final-tom-test-q` 使用新版 4,800 局 Development 或 1,000 局 Test，预测来自旧 1,500 局 Final-ToM。`dtrs/final-tom-epoch35-development-q` 和相应分析使用 Epoch 35 预测旧 1,500 局。这些混合来源结果供历史复核。旧 Mapper、Smoke、Terminal、Probe 和 ITT 沿用各自冻结来源。
-- Matrix-3WD Epoch 35 原跑 **159/204**，独立重复 **174/208**。两次运行各自保留 Plan 和失败记录。**197/209（94.26%）**来自根据原结果选择败局和执行失败场景的探索性重跑及拼接，退出正式胜率表和聚合。重跑记录归档目标为 `archive/retired-methods/matrix-3wd-epoch35-rerun/`。
+### 历史资产与复现入口
+
+- 旧 1,500 局 Canonical、Publication、ToM Study、Experiment A、Backbone、Final Fit 和两份旧 Capsule 均已归入 `archive/legacy-1500/`。旧 300 局默认 Campaign 已归入旧 300 V2 元数据档案。复核历史运行时，根据服务器 `archive/research-asset-paths.md` 将对应资产及其依赖恢复至冻结 Reader 要求的原路径，并使用原 Source。
+- `archive/legacy-1500/mixed-lineage/dtrs/` 下，`final-tom-development-q` 和 `final-tom-test-q` 使用新版 Development 或 Test 人口及旧 Final-ToM。`final-tom-epoch35-development-q` 使用 Epoch 35 和旧 1,500 局人口。两种来源各自的估计、三支决策及后果分析随链归档。旧六损失结果另存于 `archive/retired-methods/dtrs/report-state-six-risk`。
+- 旧 Report-Event 拟合与 Test 评价、Team-Event 分析和使用旧标定的 Matrix 动作选择均按原冻结人口复现。对应入口为 [Report-Event 拟合](../scripts/fit_observer_dtrs_report_event.py)、[Report-Event Test](../scripts/run_observer_dtrs_report_event_test.py)、[Team-Event](../scripts/analyze_observer_dtrs_team_event.py) 和 [动作选择](../scripts/evaluate_observer_dtrs_action_selection.py)。这些入口对应的旧结果仅供历史复核。
+- 旧 1,500 局 Mapper Development、M3 Final Mapper 和 Smoke V1–V3 已归入 `archive/retired-methods/phase2/paper-studies/`。Terminal、Probe 和 ITT 证据仍按各自冻结来源查阅。运行复现所需的原路径及证据关系见 [Phase-2 导航](research/phase2-current-status.md#phase2-historical-custody)。
+- Matrix-3WD Epoch 35 原跑 **159/204**，独立重复 **174/208**。两次运行各自保留 Plan 和失败记录。**197/209（94.26%）**来自根据原结果选择败局和执行失败场景的探索性重跑及拼接，已退出正式胜率表和聚合。原始重跑材料位于 `archive/retired-methods/matrix-3wd-epoch35-rerun/`。
 
 ## 5. 重要信息与方法边界
 
