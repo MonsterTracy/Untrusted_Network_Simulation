@@ -18,6 +18,24 @@ def test_campaign_accepts_explicit_values():
     assert operator.validate_campaign(CAMPAIGN) == CAMPAIGN
 
 
+@pytest.mark.parametrize("argv", [[], ["--resume"]])
+def test_cli_requires_campaign_before_execution(monkeypatch, capsys, argv):
+    run = Mock()
+    monkeypatch.setattr(operator, "run_campaign", run)
+    with pytest.raises(SystemExit, match="2"):
+        operator.main(argv)
+    assert "required: --campaign" in capsys.readouterr().err
+    run.assert_not_called()
+
+
+def test_direct_call_requires_explicit_campaign(monkeypatch):
+    storage = Mock()
+    monkeypatch.setattr(operator.cli, "_storage_root", storage)
+    with pytest.raises(ValueError, match="explicit campaign"):
+        operator.run_campaign(None)
+    storage.assert_not_called()
+
+
 def test_split_protocol_bound_before_live_preflight_and_preserved_on_resume(campaign_run):
     from werewolf.canonical_split import publish_split_protocol, PROTOCOL_BINDING
     protocol = publish_split_protocol(campaign_run.root / "split-protocol", protocol_id="split-protocol",
@@ -123,7 +141,7 @@ def test_new_campaign_freezes_once_reloads_and_delegates(campaign_run, monkeypat
     reload_plan = Mock(wraps=operator.load_plan)
     monkeypatch.setattr(operator, "construct_collection_plan", construct)
     monkeypatch.setattr(operator, "load_plan", reload_plan)
-    assert operator.run_campaign(campaign_run.path) == 0
+    assert operator.main(["--campaign", str(campaign_run.path)]) == 0
     construct.assert_called_once()
     reload_plan.assert_called_once_with(campaign_run.plan)
     plan = reload_plan(campaign_run.plan)

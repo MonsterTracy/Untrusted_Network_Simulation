@@ -25,6 +25,7 @@ def test_cli_paths_override_environment_and_pair_id(monkeypatch):
     monkeypatch.setenv("PREDICTOR_CHECKOUT", "/env/checkout")
     monkeypatch.setenv("QWEN3_FIT_PATH", "/env/fit")
     args = smoke.parse_args([
+        "--call-limit", "1000",
         "--predictor-checkout", "/cli/checkout",
         "--fit-path", "/cli/fit",
         "--pair-id", "smoke-pair",
@@ -33,12 +34,13 @@ def test_cli_paths_override_environment_and_pair_id(monkeypatch):
     assert (args.predictor_checkout, args.fit_path, args.pair_id, args.expected_head) == (
         "/cli/checkout", "/cli/fit", "smoke-pair", "expected-head"
     )
+    assert args.call_limit == 1000
 
 
 def test_cli_uses_environment_defaults(monkeypatch):
     monkeypatch.setenv("PREDICTOR_CHECKOUT", "/env/checkout")
     monkeypatch.setenv("QWEN3_FIT_PATH", "/env/fit")
-    args = smoke.parse_args([])
+    args = smoke.parse_args(["--call-limit", "1000"])
     assert (args.predictor_checkout, args.fit_path, args.pair_id, args.expected_head) == (
         "/env/checkout", "/env/fit", "tom-gameplay-smoke-v1", None
     )
@@ -49,7 +51,17 @@ def test_cli_requires_predictor_paths_without_environment(monkeypatch, argv):
     monkeypatch.delenv("PREDICTOR_CHECKOUT", raising=False)
     monkeypatch.delenv("QWEN3_FIT_PATH", raising=False)
     with pytest.raises(SystemExit, match="2"):
-        smoke.parse_args(argv)
+        smoke.parse_args(["--call-limit", "1000", *argv])
+
+
+@pytest.mark.parametrize("budget_args", [[], ["--call-limit", "0"]])
+def test_cli_rejects_missing_or_invalid_call_budget_before_preflight(monkeypatch, capsys, budget_args):
+    clean_head = Mock()
+    monkeypatch.setattr(smoke.operator, "clean_head", clean_head)
+    with pytest.raises(SystemExit, match="2"):
+        smoke.main(["--predictor-checkout", "/tmp/checkout", "--fit-path", "/tmp/fit", *budget_args])
+    assert "--call-limit" in capsys.readouterr().err
+    clean_head.assert_not_called()
 
 
 def test_expected_head_mismatch_fails_before_server_preflight(monkeypatch):
@@ -59,6 +71,7 @@ def test_expected_head_mismatch_fails_before_server_preflight(monkeypatch):
     monkeypatch.setattr(smoke.operator, "inspect_inputs", inspect_inputs)
     with pytest.raises(ValueError, match="clean gameplay HEAD mismatch"):
         smoke.main([
+            "--call-limit", "1000",
             "--predictor-checkout", "/tmp/checkout",
             "--fit-path", "/tmp/fit",
             "--expected-head", "different-head",
@@ -73,7 +86,7 @@ def test_current_clean_head_reaches_preflight(monkeypatch, expected_head):
     inspect_inputs = Mock(side_effect=RuntimeError("preflight reached"))
     monkeypatch.setattr(smoke.operator, "clean_head", clean_head)
     monkeypatch.setattr(smoke.operator, "inspect_inputs", inspect_inputs)
-    argv = ["--predictor-checkout", "/tmp/checkout", "--fit-path", "/tmp/fit"]
+    argv = ["--call-limit", "1000", "--predictor-checkout", "/tmp/checkout", "--fit-path", "/tmp/fit"]
     if expected_head is not None:
         argv.extend(["--expected-head", expected_head])
     with pytest.raises(RuntimeError, match="preflight reached"):
@@ -96,10 +109,7 @@ def epoch35_args(monkeypatch, tmp_path):
     monkeypatch.setattr(smoke.operator, "inspect_inputs", lambda: (provenance, "http://fixture/v1"))
     monkeypatch.setattr(smoke.operator, "live_preflight", Mock())
     monkeypatch.setattr(smoke.cli, "_storage_root", lambda _profile: tmp_path)
-    monkeypatch.setattr(smoke.operator, "read_json", lambda _path: {
-        "collection_id": "fixture", "target_games": 1, "seed_pool_size": 1, "call_limit": 32,
-    })
-    return ["--checkpoint", str(tmp_path / "checkpoint"), "--temporal", str(tmp_path / "temporal"),
+    return ["--call-limit", "32", "--checkpoint", str(tmp_path / "checkpoint"), "--temporal", str(tmp_path / "temporal"),
             "--baseline-plan", str(plan)]
 
 
@@ -150,6 +160,7 @@ def test_paired_smoke_runs_shared_hook_and_checks_receipt(monkeypatch, tmp_path,
     assignments = []
 
     def run_game(env, agents, roles, *, canonical_recorder, call_audit, wolf_speech_tom=None):
+        assert call_audit.configured_call_limit == 32
         case = _coverage_case(canonical_recorder.plan, canonical_recorder.claim, game_id=canonical_recorder.game_id)
         assignments.append((env.random_seed, tuple(roles)))
         assert list(roles) == [case.roles[seat] for seat in PLAYER_IDS]
@@ -174,7 +185,7 @@ def test_paired_smoke_runs_shared_hook_and_checks_receipt(monkeypatch, tmp_path,
 
     monkeypatch.setattr(ablation, "run_game", run_game)
     if mode == "historical":
-        smoke.main(["--predictor-checkout", "/fixture/checkout", "--fit-path", "/fixture/fit"])
+        smoke.main(["--call-limit", "32", "--predictor-checkout", "/fixture/checkout", "--fit-path", "/fixture/fit"])
         historical.assert_called_once()
         load.assert_not_called()
     elif mode == "missing_receipt":

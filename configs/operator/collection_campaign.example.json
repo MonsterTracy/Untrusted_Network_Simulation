@@ -1,6 +1,6 @@
 {
-  "collection_id": "development-qwen35-9b-300-v2",
-  "target_games": 300,
-  "seed_pool_size": 450,
+  "collection_id": "example-collection",
+  "target_games": 10,
+  "seed_pool_size": 15,
   "call_limit": 1000
 }

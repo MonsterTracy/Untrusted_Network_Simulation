@@ -262,12 +262,13 @@ def historical_scenarios(path):
     return parent
 
 
-def run_campaign(campaign_path=None, *, resume=False, split_protocol_path=None, split_protocol_digest=None,
+def run_campaign(campaign_path, *, resume=False, split_protocol_path=None, split_protocol_digest=None,
                  storage_profile=None, online_policy=None, seed_namespace=None, stop_file=None, baseline_plan=None,
                  rerun_original=False):
+    if campaign_path is None:
+        raise ValueError("an explicit campaign path is required")
     storage_profile = STORAGE if storage_profile is None else Path(storage_profile)
     root = cli._storage_root(storage_profile)
-    campaign_path = campaign_path or root / "operator/collection_campaign.json"
     campaign = validate_campaign(read_json(campaign_path))
     if online_policy is not None and campaign["seed_pool_size"] != campaign["target_games"]:
         raise ValueError("在线策略逐个尝试固定种子；seed_pool_size 须等于 target_games")
@@ -398,14 +399,14 @@ def run_campaign(campaign_path=None, *, resume=False, split_protocol_path=None, 
     return cli.main(args)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--campaign", type=Path)
+    parser.add_argument("--campaign", type=Path, required=True)
     parser.add_argument("--storage-profile", type=Path, help="explicit custody storage; defaults to configs/server.json")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--split-protocol", type=Path)
     parser.add_argument("--split-protocol-digest")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     return run_campaign(args.campaign, resume=args.resume,
                         split_protocol_path=args.split_protocol, split_protocol_digest=args.split_protocol_digest,
                         storage_profile=args.storage_profile)

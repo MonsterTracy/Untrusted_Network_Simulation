@@ -745,8 +745,17 @@ def collect_pairs(*, root, record, base_factory, replay_executor,
     return _publish_record(root / "final", "tom_gameplay_final", final_record)
 
 
+def parse_call_limit(value: str) -> int:
+    limit = int(value)
+    if limit <= 0:
+        raise argparse.ArgumentTypeError("call limit must be a positive integer")
+    return limit
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--call-limit", type=parse_call_limit, required=True,
+                        help="每局后端调用上限，已登记的 Gameplay 预算为 1000")
     parser.add_argument("--predictor-checkout", type=Path)
     parser.add_argument("--fit-path", type=Path)
     parser.add_argument("--baseline-plan", type=Path, help="Epoch 35 消融的冻结 210 场景 Plan")
@@ -775,10 +784,7 @@ def main(argv=None):
     if _digest(config) != provenance["runtime_config_sha256"]:
         raise ValueError("runtime configuration changed during preflight")
     storage = cli._storage_root(operator.STORAGE)
-    campaign = operator.validate_campaign(operator.read_json(
-        storage / "operator/collection_campaign.json"
-    ))
-    call_limit = campaign["call_limit"]
+    call_limit = args.call_limit
     if operator.clean_head() != head:
         raise ValueError("gameplay source changed during preflight")
     epoch35 = args.baseline_plan is not None

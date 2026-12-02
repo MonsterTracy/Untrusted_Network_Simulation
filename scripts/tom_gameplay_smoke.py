@@ -14,7 +14,7 @@ from scripts.analyze_tom_gameplay_ablation import _coverage_counts
 from scripts.qwen3_gameplay_predictor import Qwen3GameplayPredictorClient
 from scripts.run_werewolf_baseline import _read_plan
 from scripts.tom_gameplay_ablation import Epoch35GameplayPredictor, run_ablation
-from scripts.tom_gameplay_collection import BASELINE_PLAN_SHA256, NOTOM, TOM, _validate_treatment
+from scripts.tom_gameplay_collection import BASELINE_PLAN_SHA256, NOTOM, TOM, _validate_treatment, parse_call_limit
 from werewolf import cli
 from werewolf.artifact_io import canonical_json_bytes, sha256_bytes
 from werewolf.backends import load_named_backends
@@ -41,6 +41,8 @@ def timestamp():
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--call-limit", type=parse_call_limit, required=True,
+                        help="每局后端调用上限，已登记的 Gameplay 预算为 1000")
     parser.add_argument("--expected-head")
     parser.add_argument("--predictor-checkout")
     parser.add_argument("--fit-path")
@@ -113,12 +115,7 @@ def main(argv=None):
         provenance["runtime_config_sha256"]
     )
     storage_root = cli._storage_root(operator.STORAGE)
-    formal_campaign = operator.validate_campaign(
-        operator.read_json(
-            storage_root / "operator/collection_campaign.json"
-        )
-    )
-    call_limit = formal_campaign["call_limit"]
+    call_limit = args.call_limit
     seed = operator.derive_seed_pool(pair_id, 1)[0]
     epoch35_predictor = None
     if epoch35:

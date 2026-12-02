@@ -362,27 +362,16 @@ environment installed from this checkout. Commit and review all source changes
 before collection: both new and resumed campaigns require a clean actual Git
 HEAD. No revision or provenance digest is copied from a calibration run.
 
-Prepare the operator file once:
+For a newly authorized collection, choose a collection ID and prepare a
+campaign file under that name. The [example](../configs/operator/collection_campaign.example.json)
+shows the required fields. Replace `example-collection` with the approved ID
+and set the target, seed pool size and call limit before use. The call limit is
+an operational cap on backend dispatches. Unknown fields and invalid values
+are rejected. `--campaign PATH` is required for both starting and resuming.
 
-```sh
-mkdir -p /data/yuxiao/Untrusted_Network_Simulation/operator
-cp configs/operator/collection_campaign.example.json /data/yuxiao/Untrusted_Network_Simulation/operator/collection_campaign.json
-```
-
-Edit only `collection_id`, `target_games`, `seed_pool_size`, and `call_limit`
-in that external JSON. The example specifies 300 successes, 450 planned seeds,
-and a call limit of 1000. The call limit is an operational fail-closed backend
-dispatch cap, not a theoretical Classic7 call upper bound. Changing 300 to 500
-requires a new collection_id (and a sufficient seed pool); never alter an
-already frozen campaign in place. Unknown fields and invalid values fail.
-`--campaign PATH` selects another explicit operator file; no discovery occurs.
-
-The first `development-qwen35-9b-300-v1` campaign froze incompatible V1 model
-and prompt identities at source `f8109750d3a4ea47a9d03c49e44f19e0c9134a88`
-and already consumed a durable claim. Preserve its Plan and failed/interrupted
-evidence. Do not resume it with corrected code, edit its Plan, or delete it to
-reuse the identity. After the identity fix is committed, use
-`development-qwen35-9b-300-v2` on the new clean HEAD to freeze a new Plan.
+Set `CAMPAIGN` to the absolute path of the approved JSON. The 300-game V1/V2
+Plans are historical. Use the [research asset navigation](research-overview.md#current-research-assets)
+to locate the already published 5,800-game collection and its Release.
 
 Initialize Conda in the operator shell so `CONDA_EXE` identifies the existing
 Conda executable. Start the foreground service in one terminal:
@@ -397,20 +386,26 @@ substitution is performed. In another terminal, activate the main environment:
 
 ```sh
 conda activate /data/yuxiao/envs/untrusted-network-simulation
-python scripts/collect_games.py
+python -m scripts.collect_games --campaign "$CAMPAIGN"
 ```
 
-After interruption, explicitly resume:
+After an interruption, use the same file and frozen source:
 
 ```sh
-python scripts/collect_games.py --resume
+python -m scripts.collect_games --campaign "$CAMPAIGN" --resume
 ```
 
 Paths are resolved under the artifact root in `configs/server.json`:
 
-- Operator parameters: `operator/collection_campaign.json` (default).
+- Operator parameters: the JSON passed with `--campaign`.
 - Frozen Plan: `plans/<collection_id>.json`.
 - Canonical destination: `canonical/<collection_id>`.
+
+The [paired Gameplay collection](../scripts/tom_gameplay_collection.py) and
+[Smoke](../scripts/tom_gameplay_smoke.py) require their own `--call-limit`.
+Use `--call-limit 1000` for the established Gameplay budget along with the
+corresponding predictor and Plan inputs. For a historical run, recover its
+frozen Source and use the budget in its Plan.
 
 New execution requires both Plan and destination to be absent. An existing
 Plan always rejects ordinary execution, even if its destination is absent.

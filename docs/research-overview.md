@@ -63,6 +63,26 @@ Publication 中的观察报告在下游用于训练监督、离线标签或评�
 - **Router-v1**：固定 PROBE_THEN_REDIRECT / IMMEDIATE_REDIRECT 策略的 hook 与游戏级实验基础设施已实现，尚无正式完整游戏胜率结果证据；当前没有完整、已验证的动态最优三支规划器。
 - **历史方案与原型**：早期三支方法、旧 Baseline 执行／资格流程和规划消融保留追溯价值。草案、synthetic / CPU 验收和代码集成均不能单独证明真实模型效果或胜率提升。
 
+<a id="current-research-assets"></a>
+
+### 现行正式数据、模型与评价
+
+服务器研究资产根目录为 `/data/yuxiao/Untrusted_Network_Simulation`。表中路径相对于该根目录。
+
+| 用途 | 资产与身份 |
+|---|---|
+| 唯一正式采集与划分 | `canonical/paper-canonical-qwen35-9b-5800-v1`，对应 `releases/paper-canonical-qwen35-9b-5800-v1-release-v1` 和同名 Split。5,800 局划分为 4,800 局 Development 和 1,000 局 Independent Test。 |
+| 正式训练输入 | `publications/paper-canonical-qwen35-9b-5800-v1-release-v1-development`。训练 Run 将 Development 的 4,800 局划分为 4,500 训练和 300 验证。 |
+| 正式 ToM 模型 | `training/qwen3_large/paper-qwen3-tom-large-4500-300-v1/checkpoints/35`，使用 `temporal/paper-qwen3-tom-large-4500-300-v1`。模型为 Qwen3-ToM-Large Epoch 35，Checkpoint Manifest 摘要为 `6229037415e6aec74f3e615f3f4838f269a6ff1634b6bd9e83dbd291b9ef1609`。 |
+| 正式独立评价 | `paper-studies/evaluations/independent-test` 内的预测和评价绑定 Epoch 35 与正式 1,000 局 Split。 |
+| Epoch 35 成对 Gameplay | `gameplay_ablations/paper-tom-gameplay-ablation-epoch35` 及 `gameplay_ablations/paper-tom-gameplay-ablation-epoch35-analysis` 记录独立生成的 Wolf-NoToM / Wolf+ToM 配对对局。沿实验自己的 Plan、人口和赢家证据解释结果。 |
+
+### 历史资产与结果范围
+
+- 独立采集的旧 300 局、1,500 局和历史 150 局配对对照退出现行默认输入。旧 ToM Study、Experiment A 和历史 150 局对照的归档目标在 `archive/legacy-1500/`，旧 D3 六损失 Run 的归档目标在 `archive/retired-methods/`。服务器实际落位和原路径恢复以 `archive/research-asset-paths.md` 的执行记录为准。旧研究以原 Source、人口和证据追溯。
+- `dtrs/final-tom-development-q` 和 `dtrs/final-tom-test-q` 使用新版 4,800 局 Development 或 1,000 局 Test，预测来自旧 1,500 局 Final-ToM。`dtrs/final-tom-epoch35-development-q` 和相应分析使用 Epoch 35 预测旧 1,500 局。这些混合来源结果供历史复核。旧 Mapper、Smoke、Terminal、Probe 和 ITT 沿用各自冻结来源。
+- Matrix-3WD Epoch 35 原跑 **159/204**，独立重复 **174/208**。两次运行各自保留 Plan 和失败记录。**197/209（94.26%）**来自根据原结果选择败局和执行失败场景的探索性重跑及拼接，退出正式胜率表和聚合。重跑记录归档目标为 `archive/retired-methods/matrix-3wd-epoch35-rerun/`。
+
 ## 5. 重要信息与方法边界
 
 1. **公共 PRE、合法私有视角、Gold 分开。** ToM 与 Baseline 的公共输入不包含角色真值、监督或未来事件。游戏角色可使用其实际合法收到的私有观察，但不能从 Role Sidecar 或环境完整角色表补造策略视角。模拟器执行规则所需真值不等于 Agent 可见信息。

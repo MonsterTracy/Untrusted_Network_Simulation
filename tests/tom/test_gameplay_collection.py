@@ -552,6 +552,17 @@ def test_resume_keeps_durable_arms_and_finishes_pair(
     assert len(base.calls) == 2
 
 
+@pytest.mark.parametrize("budget_args", [[], ["--call-limit", "0"], ["--call-limit", "-1"]])
+def test_cli_rejects_missing_or_invalid_call_budget_before_preflight(monkeypatch, capsys, budget_args):
+    def preflight():
+        pytest.fail("preflight started without a valid explicit call budget")
+
+    monkeypatch.setattr(collection.operator, "clean_head", preflight)
+    with pytest.raises(SystemExit, match="2"):
+        collection.main(["--predictor-checkout", "/fixture/checkout", "--fit-path", "/fixture/fit", *budget_args])
+    assert "--call-limit" in capsys.readouterr().err
+
+
 def test_initial_root_and_resume_plan_identity_gates(tmp_path, monkeypatch):
     record = _record()
     root = tmp_path / "gameplay_ablations" / collection.EXPERIMENT_ID
@@ -568,27 +579,18 @@ def test_initial_root_and_resume_plan_identity_gates(tmp_path, monkeypatch):
         lambda: (provenance, "http://127.0.0.1:8000/v1"),
     )
     monkeypatch.setattr(collection.cli, "_storage_root", lambda *_args: tmp_path)
-    monkeypatch.setattr(
-        collection.operator, "read_json", lambda *_args: {
-            "collection_id": "fixture", "target_games": 1,
-            "seed_pool_size": 1, "call_limit": 32,
-        },
-    )
+    args = ["--predictor-checkout", "/unused", "--fit-path", "/unused", "--call-limit", "32"]
     with pytest.raises(ValueError, match="requires --resume"):
-        collection.main(["--predictor-checkout", "/unused", "--fit-path", "/unused"])
+        collection.main(args)
     with pytest.raises(ValueError, match="existing frozen experiment plan"):
-        collection.main([
-            "--predictor-checkout", "/unused", "--fit-path", "/unused", "--resume",
-        ])
+        collection.main([*args, "--resume"])
     _freeze(root, collection._experiment_record("a" * 40, provenance, 32))
     monkeypatch.setattr(
         collection.operator, "derive_seed_pool",
         lambda *_args: tuple(range(100)),
     )
     with pytest.raises(ValueError, match="seed pool, or provenance mismatch"):
-        collection.main([
-            "--predictor-checkout", "/unused", "--fit-path", "/unused", "--resume",
-        ])
+        collection.main([*args, "--resume"])
     monkeypatch.setattr(
         collection.operator, "derive_seed_pool",
         lambda *_args: tuple(record["ordered_seed_pool"]),
@@ -599,9 +601,7 @@ def test_initial_root_and_resume_plan_identity_gates(tmp_path, monkeypatch):
         lambda: (changed, "http://127.0.0.1:8000/v1"),
     )
     with pytest.raises(ValueError, match="seed pool, or provenance mismatch"):
-        collection.main([
-            "--predictor-checkout", "/unused", "--fit-path", "/unused", "--resume",
-        ])
+        collection.main([*args, "--resume"])
 
 
 def test_epoch35_cli_binds_baseline_checkpoint_and_uses_existing_collector(tmp_path, monkeypatch):
@@ -623,16 +623,13 @@ def test_epoch35_cli_binds_baseline_checkpoint_and_uses_existing_collector(tmp_p
     monkeypatch.setattr(collection.operator, "inspect_inputs", lambda: (provenance, "http://unused/v1"))
     monkeypatch.setattr(collection.operator, "live_preflight", Mock())
     monkeypatch.setattr(collection.cli, "_storage_root", lambda *_args: root)
-    monkeypatch.setattr(collection.operator, "read_json", lambda *_args: {
-        "collection_id": "fixture", "target_games": 1, "seed_pool_size": 1, "call_limit": 32,
-    })
     monkeypatch.setattr(collection, "load_named_backends", Mock(return_value={}))
     predictor = SimpleNamespace(identity=plan["predictor"])
     load = Mock(return_value=predictor)
     monkeypatch.setattr(collection, "Epoch35GameplayPredictor", load)
     collect = Mock(return_value="1" * 64)
     monkeypatch.setattr(collection, "collect_pairs", collect)
-    args = ["--baseline-plan", str(baseline), "--checkpoint", str(checkpoint_path),
+    args = ["--call-limit", "1000", "--baseline-plan", str(baseline), "--checkpoint", str(checkpoint_path),
             "--temporal", str(temporal_path), "--destination", archive.name]
     assert collection.main(args) == 0
     load.assert_called_once_with(checkpoint_path, temporal_path, "cpu")
@@ -642,6 +639,9 @@ def test_epoch35_cli_binds_baseline_checkpoint_and_uses_existing_collector(tmp_p
     assert baseline.read_bytes() == before
     stored, _ = collection._read_record(archive / "experiment_plan", "tom_gameplay_experiment_plan")
     assert stored["baseline_plan"] == plan["baseline_plan"]
+    assert stored["configured_call_limit"] == 1000
+    with pytest.raises(ValueError, match="seed pool, or provenance mismatch"):
+        collection.main(["--call-limit", "999", *args[2:], "--resume"])
     with pytest.raises(ValueError, match="seed pool, or provenance mismatch"):
         collection.main([*args, "--device", "cuda", "--resume"])
     assert load.call_count == collect.call_count == 1
