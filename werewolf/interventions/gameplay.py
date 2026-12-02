@@ -9,7 +9,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
-import json
 import os
 from pathlib import Path
 import re
@@ -21,8 +20,8 @@ from werewolf.artifact_io import (
 )
 from werewolf.artifact_io.canonical import (
     _load_canonical_json, _fsync_directory, ensure_durable_directory,
-    _reject_duplicate_keys, _reject_json_constant,
 )
+from werewolf.artifact_io.strict_json import strict_json
 from werewolf.canonical_collection.attempt_ledger import (
     _claim_from_record, _publish_bytes_noreplace, collection_plan_from_record,
     construct_attempt_claim,
@@ -60,8 +59,7 @@ def safe_path(path):
 
 
 def read_json(path):
-    return json.loads(safe_path(path).read_bytes(), object_pairs_hook=_reject_duplicate_keys,
-                      parse_constant=_reject_json_constant)
+    return strict_json(safe_path(path).read_bytes())
 
 
 def validate_profile(profile, *, ready=False):

@@ -1,18 +1,21 @@
-"""供 ITT 读取器复用的 JSON 解析，拒绝重复键和非标准数值常量。"""
+"""共享严格 JSON 解析，拒绝重复键和非标准数值常量。"""
 
 import json
+from typing import Any
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"non-finite JSON constant is forbidden: {value}")
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON object key: {key}")
+        result[key] = value
+    return result
 
 
 def strict_json(data):
-    def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate JSON key")
-            result[key] = value
-        return result
-
-    def invalid(value):
-        raise ValueError(f"non-finite JSON value: {value}")
-
-    return json.loads(data, object_pairs_hook=unique, parse_constant=invalid)
+    return json.loads(data, object_pairs_hook=_reject_duplicate_keys,
+                      parse_constant=_reject_json_constant)

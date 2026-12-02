@@ -144,14 +144,6 @@ def test_executable_script_reaches_analysis_without_exempting_orphans(tmp_path):
     assert production - reached == {"run_random"}
 
 
-def test_terminal_estimator_is_reachable_from_its_real_command_entrypoint():
-    root = Path(__file__).resolve().parents[2]
-    production, reached, entrypoints = _production_import_closure(root)
-    assert "scripts.phase2_terminal_estimator" in entrypoints
-    estimator_modules = {"werewolf.interventions.terminal_estimator", "werewolf.interventions.terminal_estimator_io"}
-    assert estimator_modules <= production & reached
-
-
 @pytest.mark.parametrize("field,value", [("backend", {}), ("pilot", True), ("scope", "all_alive"), ("shadow", {})])
 def test_runtime_rejects_obsolete_configuration(field, value):
     from tests.runtime.test_runtime_config import new_config

@@ -18,6 +18,8 @@ from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
+from werewolf.artifact_io.strict_json import strict_json
+
 
 _MANIFEST_RESERVED_FIELDS = frozenset({"file_table", "manifest_digest"})
 _FILE_ENTRY_FIELDS = frozenset({"byte_size", "sha256"})
@@ -103,25 +105,8 @@ def require_sha256(value: Any, field_name: str) -> str:
     return value
 
 
-def _reject_json_constant(value: str) -> None:
-    raise ValueError(f"non-finite JSON constant is forbidden: {value}")
-
-
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate JSON object key: {key}")
-        result[key] = value
-    return result
-
-
 def _load_canonical_json(data: bytes) -> Any:
-    value = json.loads(
-        data.decode("utf-8"),
-        parse_constant=_reject_json_constant,
-        object_pairs_hook=_reject_duplicate_keys,
-    )
+    value = strict_json(data.decode("utf-8"))
     if canonical_json_bytes(value) != data:
         raise ValueError("JSON bytes are not in canonical form")
     return value

@@ -210,9 +210,8 @@ def load_online_plan(path, purpose):
 
 def read_json(path):
     """严格读取 Campaign 配置与资格输入，拒绝重复键和非标准数值。"""
-    from werewolf.artifact_io.canonical import _reject_duplicate_keys, _reject_json_constant
-    return json.loads(Path(path).read_bytes(), object_pairs_hook=_reject_duplicate_keys,
-                      parse_constant=_reject_json_constant)
+    from werewolf.artifact_io.strict_json import strict_json
+    return strict_json(Path(path).read_bytes())
 
 
 def digest(value):
