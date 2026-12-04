@@ -214,6 +214,13 @@ def _runtime_paths(tmp_path,monkeypatch):
     environment = dep.service_environment(ModelSpec('qwen3'),root=external,
         environment_prefix=prefix,cache_base=dep.EXPERIMENT_BASE)
     assert environment['CUDA_VISIBLE_DEVICES']==''
+    ministral = ModelSpec("ministral")
+    native = dep.profile(ministral, root=root, model_directory=model, environment_prefix=prefix,
+                         gpu_uuid="GPU-example", execution=execution_settings(ministral, "ministral-raw"))
+    opts = native["argv_options"]
+    assert opts["tokenizer-mode"] == "mistral" and opts["config-format"] == "hf"
+    assert opts["load-format"] == "safetensors" and opts["language-model-only"]
+    assert "chat-template" not in opts and opts["max-num-seqs"] == 1
 
 
 def test_request_owned_service_cannot_adopt_a_baseline_ownership_record(make_run,tmp_path,monkeypatch):

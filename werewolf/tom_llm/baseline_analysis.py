@@ -1,4 +1,4 @@
-"""四份预测 Seal 全部通过后才连接固定 Development 监督。"""
+"""声明的预测 Seal 全部通过后才连接固定 Development 监督。"""
 
 from collections import Counter
 
@@ -8,6 +8,7 @@ from werewolf.tom_llm.common import digest, require, require_digest
 from werewolf.tom_llm.evaluation import compare
 from werewolf.tom_llm.experiment import VERSION, new_destination, open_run, require_development_population, row_keys
 from werewolf.tom_llm.live_runner import read_predictions
+from werewolf.tom_llm.model_spec import BASELINE_MODEL
 from werewolf.tom_llm.multimodel import public_games, source_identity
 from werewolf.tom_llm.prompt import CONDITIONS
 from werewolf.tom_llm.provider_semantics import CloudSpec
@@ -28,7 +29,7 @@ def analyze_runs(sealed_runs, destination, *, split_path, collection, checkpoint
     source = source_identity()
     public = list(public_games(split, collection, selection))
     models, seals, executions, efficiency, model_specs = {}, {}, {}, {}, {}
-    local_binding, mode = None, None
+    local_bindings, mode = {}, None
     public_keys = None
     for root, seal_digest in sealed_runs.items():
         require_digest(seal_digest)
@@ -47,8 +48,8 @@ def analyze_runs(sealed_runs, destination, *, split_path, collection, checkpoint
             runtime = record["runtime"]
             binding = (run.spec.digest, record["model_evidence"],
                        runtime["environment_prefix"] if runtime else None, runtime["gpu_uuid"] if runtime else None)
-            require(local_binding is None or binding == local_binding, "local Runs disagree on model assets or runtime")
-            local_binding = binding
+            require(local_bindings.setdefault(run.spec.key, binding) == binding,
+                    "local Runs disagree on model assets or runtime")
         seal, rows = read_predictions(run, seal_digest)
         if public_keys is None:
             public_keys = row_keys(run.tasks)
@@ -102,11 +103,14 @@ def analyze_runs(sealed_runs, destination, *, split_path, collection, checkpoint
         *((name, "epoch35") for name in models),
         *((name, "uniform") for name in (*models, "epoch35")),
     )
+    local_binding = local_bindings.get(BASELINE_MODEL)
     result = {
         "mode": mode, "selection": selection, "source": source, **evidence,
         "execution": executions, "model_specs": model_specs,
         "model_spec_digest": local_binding[0] if local_binding else None,
         "model_asset_evidence_digest": digest(local_binding[1]) if local_binding and local_binding[1] else None,
+        "local_model_asset_evidence_digests": {key: digest(binding[1]) for key, binding in local_bindings.items()
+                                               if binding[1] is not None},
         "coverage": {"games": coverage["game_count"], "pre": coverage["pre_count"],
                      "public_requests_per_condition": len(public_keys),
                      "epoch35_rows": coverage["public_prediction_row_count"],

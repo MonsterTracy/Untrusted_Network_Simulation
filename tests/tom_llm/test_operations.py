@@ -211,6 +211,18 @@ def test_cloud_configuration_and_fixed_smoke_population(cloud_run, tmp_path):
             ops.load_config(file)
 
 
+def test_multimodel_example_declares_nine_independent_runs_without_credentials():
+    from werewolf.tom_llm.model_spec import ROOT
+    from werewolf.tom_llm.task import RAW_LOCAL_MODELS
+
+    config = ops.load_config(ROOT / "configs/paper/tom-llm-operations.example.yaml")
+    names = ["raw-non-thinking", *RAW_LOCAL_MODELS, "deepseek-raw", "openai-raw", "gemini-raw"]
+    assert config["report_runs"] == names
+    assert [ops.run_root(config, name).name for name in names] == names
+    assert len({ops.local_directory(config, name) for name in names[:6]}) == 6
+    assert ops.cloud_spec(config, "deepseek-raw").record()["max_output_tokens"] == 8192
+
+
 def test_deepseek_flash_metadata_reads_only_selected_credential(cloud_run, tmp_path, monkeypatch, capsys):
     from werewolf.tom_llm import live_runner
 

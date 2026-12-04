@@ -16,12 +16,9 @@ def verify_model(spec, directory):
     if spec.key == BASELINE_MODEL:
         return _verify_qwen35(spec, root)
     expected = strict_json(ASSET_PATH.read_bytes())[spec.key]
-    require(expected['revision']==spec.record()['revision']
-            and (root/'HF_REVISION').read_text()==expected['revision']+'\n','registered model revision mismatch')
+    require(expected['revision']==spec.record()['revision'], 'registered model revision mismatch')
     files = expected['files']
-    index = strict_json((root/'model.safetensors.index.json').read_bytes())
-    require(set(index['weight_map'].values())=={n for n in files if n.endswith('.safetensors')},
-            'model shard/index mismatch')
+    metadata = expected.get('huggingface_download_metadata', False)
     stats = {}
     for name,wanted in files.items():
         path = root/name
@@ -31,7 +28,20 @@ def verify_model(spec, directory):
         require(stat.st_size==wanted['bytes'],'model asset size mismatch')
         if not name.endswith('.safetensors') and wanted.get('sha256'):
             require(sha256_bytes(path.read_bytes())==wanted['sha256'],'small model/tokenizer asset identity drift')
+        if metadata:
+            receipt = root / '.cache/huggingface/download' / (name + '.metadata')
+            require(receipt.is_file() and not any(p.is_symlink() for p in (receipt, *receipt.parents)),
+                    'snapshot download metadata missing/symlink: ' + name)
+            with receipt.open(encoding='utf-8') as stream:
+                require(stream.readline().strip() == expected['revision'], 'registered model revision mismatch: ' + name)
         stats[name] = [stat.st_dev,stat.st_ino,stat.st_size,stat.st_mtime_ns]
+    if not metadata:
+        marker = root / 'HF_REVISION'
+        require(marker.is_file() and not marker.is_symlink()
+                and marker.read_text()==expected['revision']+'\n', 'registered model revision mismatch')
+    index = strict_json((root/'model.safetensors.index.json').read_bytes())
+    require(set(index['weight_map'].values())=={n for n in files if n.endswith('.safetensors')},
+            'model shard/index mismatch')
     return {'directory':str(root),'revision':expected['revision'],'files':stats,
             'verification':'revision_index_and_stat','full_weight_sha_verified':False,
             'registered_asset_spec_digest':digest(expected),'weights_loaded':False}

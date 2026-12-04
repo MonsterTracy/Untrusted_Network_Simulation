@@ -125,15 +125,17 @@ def test_report_checks_all_seals_before_supervision_and_publishes_game_macro(
 
     cloud = cloud_run("gemini", smoke=False, request_limit=len(run.tasks))
     cloud_seal = run_model(cloud, NativeReplies(cloud, ("positive",)))
-    mixed = {**sealed, cloud.root: cloud_seal.manifest_digest}
-    declared = {**dict.fromkeys(CONDITIONS), cloud.key: cloud.spec}
+    extra_local = make_run(condition="glm4-raw")
+    extra_seal = run_model(extra_local, Replies())
+    mixed = {**sealed, cloud.root: cloud_seal.manifest_digest, extra_local.root: extra_seal.manifest_digest}
+    declared = {**dict.fromkeys((*CONDITIONS, "glm4-raw")), cloud.key: cloud.spec}
     with pytest.raises(ValueError, match="report model identity drift"):
         analyze_runs(mixed, tmp_path / "mixed", expected_runs={**declared, cloud.key: None}, **kwargs)
     assert len(gold) == 6
     result = analyze_runs(mixed, tmp_path / "mixed", expected_runs=declared, **kwargs)
     mixed_report = json.loads((result.path / "analysis.json").read_bytes())
     assert mixed_report["coverage"] == report["coverage"]
-    assert set(mixed_report["system"]["cells"]) == {*report["system"]["cells"], cloud.key}
+    assert set(mixed_report["system"]["cells"]) == {*report["system"]["cells"], cloud.key, "glm4-raw"}
     assert mixed_report["model_specs"][cloud.key]["spec"]["provider"] == "gemini"
     assert mixed_report["efficiency"][cloud.key]["cached_input_tokens"]["sum"] == len(run.tasks) * 15
 

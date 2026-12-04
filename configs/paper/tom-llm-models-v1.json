@@ -245,5 +245,65 @@
       "max_tokens": 512,
       "seed": 1729
     }
+  },
+  "glm4": {
+    "model": "zai-org/GLM-4-9B-0414",
+    "revision": "645b8482494e31b6b752272bf7f7f273ef0f3caf",
+    "tokenizer_revision": "645b8482494e31b6b752272bf7f7f273ef0f3caf",
+    "context_length": 8192,
+    "native_context_length": 32768,
+    "architecture": "Glm4ForCausalLM",
+    "dtype": "bfloat16",
+    "chat_template": {
+      "path": "chat_template.jinja",
+      "model_directory": true,
+      "kwargs": {},
+      "sha256": "db700f25fa300e53634c6fc78dee86b7fbd6d27e624edb855b18a4078c83a822"
+    },
+    "termination": {
+      "extra_stop_token_ids": [],
+      "generation_eos_token_id": [
+        151329,
+        151336,
+        151338
+      ]
+    },
+    "decoding": {
+      "temperature": 0,
+      "top_p": 1,
+      "top_k": -1,
+      "min_p": 0,
+      "n": 1,
+      "max_tokens": 512,
+      "seed": 1729
+    }
+  },
+  "ministral": {
+    "model": "mistralai/Ministral-3-8B-Instruct-2512-BF16",
+    "revision": "f6fae9795746f63c9be8344932f01275f3c63734",
+    "tokenizer_revision": "f6fae9795746f63c9be8344932f01275f3c63734",
+    "context_length": 8192,
+    "native_context_length": 262144,
+    "architecture": "Mistral3ForConditionalGeneration",
+    "dtype": "bfloat16",
+    "chat_template": {
+      "path": "chat_template.jinja",
+      "model_directory": true,
+      "kwargs": {},
+      "sha256": "74eeb55fd3341286ec3fd44e902b7120721acc81cd394e96b431f85e93a1ea56"
+    },
+    "termination": {
+      "extra_stop_token_ids": [],
+      "generation_eos_token_id": 2
+    },
+    "decoding": {
+      "temperature": 0,
+      "top_p": 1,
+      "top_k": -1,
+      "min_p": 0,
+      "n": 1,
+      "max_tokens": 512,
+      "seed": 1729
+    }
   }
 }

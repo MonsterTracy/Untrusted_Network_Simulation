@@ -8,19 +8,20 @@ from werewolf.artifact_io import sha256_bytes
 from werewolf.tom_llm.common import digest, require, strict_json
 from werewolf.tom_llm.prompt import CONDITIONS, schema
 from werewolf.tom_llm.provider_semantics import CloudSpec
-from werewolf.tom_llm.task import validate_task
+from werewolf.tom_llm.task import RAW_LOCAL_MODELS, validate_task
 
 ROOT = Path(__file__).resolve().parents[2]
 REGISTRY = ROOT / 'configs/paper/tom-llm-models-v1.json'
-REGISTRY_SHA256 = "e402d656a4f05ac20e0201a2cdef5ae7a65732b70ed9a7d315dfc83852ec6c4b"
+REGISTRY_SHA256 = "d32c0b3e7854cb7ea55a24dce9bb967e9d855ae762bbb13d542d9ff6fa930861"
 BASELINE_MODEL = "qwen35"
+LOCAL_MODELS = {**dict.fromkeys(CONDITIONS, BASELINE_MODEL), **RAW_LOCAL_MODELS}
 
 
 def registry():
     raw = REGISTRY.read_bytes()
     require(sha256_bytes(raw) == REGISTRY_SHA256, 'model registry identity drift')
     rows = strict_json(raw)
-    require(set(rows) == {'qwen3', 'yi', 'mistral', BASELINE_MODEL}, 'unauthorized model inventory')
+    require(set(rows) == set(LOCAL_MODELS.values()), 'unauthorized model inventory')
     return rows
 
 
@@ -34,8 +35,9 @@ class ModelSpec:
         rows = registry()
         require(self.key in rows, 'unauthorized model identity')
         row = rows[self.key]
-        object.__setattr__(self, '_template', None if self.key == BASELINE_MODEL else template_bytes(self, row=row))
         object.__setattr__(self,'_record',row)
+        on_disk = self.key == BASELINE_MODEL or row["chat_template"].get("model_directory", False)
+        object.__setattr__(self, '_template', None if on_disk else template_bytes(self, row=row))
 
     def record(self):
         return deepcopy(self._record)
@@ -47,10 +49,13 @@ class ModelSpec:
 
 def template_bytes(spec, *, row=None, model_directory=None):
     require(type(spec) is ModelSpec, 'explicit ModelSpec required')
-    if spec.key == BASELINE_MODEL:
-        p = Path(model_directory) / spec.record()["chat_template"]["path"]
+    source = spec._record["chat_template"]
+    if spec.key == BASELINE_MODEL or source.get("model_directory", False):
+        p = Path(model_directory) / source["path"]
         require(p.is_file() and not any(x.is_symlink() for x in (p, *p.parents)), "native template missing/symlink")
-        return p.read_bytes()
+        raw = p.read_bytes()
+        require("sha256" not in source or sha256_bytes(raw) == source["sha256"], "native model template drift")
+        return raw
     if row is None:
         return spec._template
     p = Path(__file__).parent / row['chat_template']['path']
@@ -65,12 +70,15 @@ def execution_settings(spec, condition):
     if isinstance(spec, CloudSpec):
         require(condition == spec.key, "cloud condition/model mismatch")
         return spec.execution()
-    require(spec.key == BASELINE_MODEL and condition in CONDITIONS, "unknown Baseline condition/model")
-    _, thinking = CONDITIONS[condition]
+    require(LOCAL_MODELS.get(condition) == spec.key, "unknown Baseline condition/model")
+    thinking = condition in CONDITIONS and CONDITIONS[condition][1]
     row = spec.record()
+    kwargs = row["chat_template"]["kwargs"]
+    if spec.key == BASELINE_MODEL:
+        kwargs = {**kwargs, "enable_thinking": thinking}
     return {"context_length": row["context_length"],
             "decoding": {**row["decoding"], "max_tokens": 2048 if thinking else row["decoding"]["max_tokens"]},
-            "chat_template_kwargs": {**row["chat_template"]["kwargs"], "enable_thinking": thinking},
+            "chat_template_kwargs": kwargs,
             "reasoning_parser": "qwen3" if thinking else None, "include_reasoning": thinking,
             "http_timeout_seconds": 120}
 
@@ -87,10 +95,13 @@ def wire(request, spec, execution):
         require(execution == spec.execution(), "cloud execution settings drift")
         return spec.request(request["messages"], schema(request["observer"]), execution)
     validate_task(request)
+    require(execution == execution_settings(spec, request["condition"]), "local execution settings drift")
     row = spec.record()
     d = execution["decoding"]
     extra = {"chat_template_kwargs": execution["chat_template_kwargs"],
              "include_reasoning": execution["include_reasoning"], "top_k": d["top_k"], "min_p": d["min_p"]}
+    if row["termination"]["extra_stop_token_ids"]:
+        extra["stop_token_ids"] = row["termination"]["extra_stop_token_ids"]
     return {"model": row["model"], "messages": request["messages"], "temperature": d["temperature"],
             "top_p": d["top_p"], "n": d["n"], "max_tokens": d["max_tokens"], "seed": d["seed"],
             "response_format": {"type": "json_schema", "json_schema": {
@@ -127,18 +138,34 @@ def load_cpu_tokenizer(spec, directory):
 
 def check_cpu_parity(requests, spec, model_directory, execution):
     """使用已登记模型目录的原生 Tokenizer；不加载权重、不截断上下文。"""
-    from transformers import AutoTokenizer
+    if spec.key == "ministral":
+        from vllm.tokenizers.mistral import MistralTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(model_directory, local_files_only=True, trust_remote_code=False)
-    template = template_bytes(spec, model_directory=model_directory).decode("utf-8")
-    require(tokenizer.get_chat_template() == template, "native CPU and serving chat templates differ")
+        tokenizer = MistralTokenizer.from_pretrained(model_directory, local_files_only=True)
+        template = None
+    else:
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(model_directory, local_files_only=True, trust_remote_code=False)
+        template = template_bytes(spec, model_directory=model_directory).decode("utf-8")
+        if spec.key != "qwen3":
+            require(tokenizer.get_chat_template() == template, "native CPU and serving chat templates differ")
     kwargs = {"add_generation_prompt": True, **execution["chat_template_kwargs"]}
     limit = input_limit(execution)
     rows = []
     for request in requests:
-        text = tokenizer.apply_chat_template(request["messages"], tokenize=False, **kwargs)
-        ids = tokenizer.apply_chat_template(request["messages"], tokenize=True, return_dict=False, **kwargs)
-        require(ids == tokenizer.encode(text, add_special_tokens=False), "native template token IDs differ")
+        messages = request["messages"]
+        if template is None:
+            ids = tokenizer.apply_chat_template(messages, tokenize=True, **kwargs)
+        else:
+            text = tokenizer.apply_chat_template(messages, tokenize=False, **kwargs)
+            ids = tokenizer.apply_chat_template(messages, tokenize=True, return_dict=False, **kwargs)
+            require(ids == tokenizer.encode(text, add_special_tokens=False), "native template token IDs differ")
+            if spec.key == "qwen3":
+                # 保留MaKTO仍在使用的封存模板。正式公开请求必须逐条与原生渲染一致。
+                serving_ids = tokenizer.apply_chat_template(
+                    messages, chat_template=template, tokenize=True, return_dict=False, **kwargs)
+                require(serving_ids == ids, "native CPU and serving chat template token IDs differ")
         require(0 < len(ids) <= limit, f"complete PRE exceeds context ({len(ids)} > {limit}); no truncation")
         rows.append((len(ids), digest(ids)))
     return rows

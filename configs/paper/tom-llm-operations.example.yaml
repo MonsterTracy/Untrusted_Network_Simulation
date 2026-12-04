@@ -1,8 +1,61 @@
 # 将此示例复制到源码树外。请先确认实际 GPU UUID 与现有路径。
-output_root: /data/yuxiao/TomBaseline-data/experiments/bounded-weight-development
+output_root: /data/yuxiao/TomBaseline-data/experiments/multimodel-development
 split: /data/yuxiao/Untrusted_Network_Simulation/splits/paper-canonical-qwen35-9b-5800-v1-release-v1
 collection: /data/yuxiao/Untrusted_Network_Simulation/canonical/paper-canonical-qwen35-9b-5800-v1
 checkpoint: /data/yuxiao/Untrusted_Network_Simulation/training/qwen3_large/paper-qwen3-tom-large-4500-300-v1/checkpoints/35
 gpu_uuid: GPU-REPLACE_WITH_ACTUAL_UUID
 model_directory: /data/yuxiao/models/qwen3.5-9b
 environment_prefix: /data/yuxiao/envs/untrusted-network-simulation-vllm
+local_model_directories:
+  qwen3: /data/yuxiao/models/Qwen3-8B-b968826d9c46dd6066d109eabc6255188de91218
+  yi: /data/yuxiao/models/Yi-1.5-9B-Chat-16K
+  mistral: /data/yuxiao/models/Mistral-7B-Instruct-v0.3
+  glm4: /data/yuxiao/models/GLM-4-9B-0414
+  ministral: /data/yuxiao/models/Ministral-3-8B-Instruct-2512-BF16
+cloud_runs:
+  - run_id: deepseek-raw
+    provider: deepseek
+    interface: chat_completions
+    endpoint: https://api.deepseek.com/chat/completions
+    request_model: deepseek-flash
+    expected_response_identity: deepseek-flash
+    history: raw
+    reasoning: low
+    input_token_budget: 8000
+    max_output_tokens: 8192
+    timeout_seconds: 120
+    credential_env: DEEPSEEK_API_KEY
+  - run_id: openai-raw
+    provider: openai
+    interface: responses
+    endpoint: https://api.openai.com/v1/responses
+    request_model: gpt-6.2-sol
+    expected_response_identity: gpt-6.2-sol
+    history: raw
+    reasoning: low
+    input_token_budget: 8000
+    max_output_tokens: 2048
+    timeout_seconds: 120
+    credential_env: OPENAI_API_KEY
+  - run_id: gemini-raw
+    provider: gemini
+    interface: generate_content
+    endpoint: https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent
+    request_model: gemini-3.8-flash
+    expected_response_identity: gemini-3.8-flash
+    history: raw
+    reasoning: low
+    input_token_budget: 8000
+    max_output_tokens: 2048
+    timeout_seconds: 120
+    credential_env: GEMINI_API_KEY
+report_runs:
+  - raw-non-thinking
+  - qwen3-raw
+  - yi-raw
+  - mistral-raw
+  - glm4-raw
+  - ministral-raw
+  - deepseek-raw
+  - openai-raw
+  - gemini-raw

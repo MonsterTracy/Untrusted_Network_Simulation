@@ -75,3 +75,48 @@ def test_makto_qwen3_registry_and_template_still_available():
     model = ModelSpec("qwen3")
     assert model.record()["revision"] == "b968826d9c46dd6066d109eabc6255188de91218"
     assert len(template_bytes(model)) > 100
+
+
+@pytest.mark.parametrize(("condition", "key"), [
+    ("qwen3-raw", "qwen3"), ("yi-raw", "yi"), ("mistral-raw", "mistral"),
+    ("glm4-raw", "glm4"), ("ministral-raw", "ministral"),
+])
+def test_additional_local_models_use_same_public_rows_and_one_runner(make_run, condition, key):
+    from tests.tom_llm.conftest import Replies
+    from werewolf.tom_llm.experiment import open_run, row_keys
+    from werewolf.tom_llm.live_runner import read_predictions, run_model
+
+    baseline = make_run()
+    run = make_run(condition=condition)
+    opened = open_run(run.root)
+    assert opened.spec == ModelSpec(key) and row_keys(opened.tasks) == row_keys(baseline.tasks)
+    assert [task["messages"] for task in opened.tasks] == [task["messages"] for task in baseline.tasks]
+    request = wire(opened.tasks[0], opened.spec, opened.record["execution"])
+    assert request["model"] == opened.spec.record()["model"]
+    assert request["extra_body"]["chat_template_kwargs"] == ({"enable_thinking": False} if key == "qwen3" else {})
+    assert request["extra_body"].get("stop_token_ids", []) == ([7] if key == "yi" else [])
+    with pytest.raises(ValueError, match="condition/model"):
+        execution_settings(baseline.spec, condition)
+    seal = run_model(opened, Replies())
+    assert len(read_predictions(opened, seal.manifest_digest)[1]) == len(baseline.tasks)
+    smoke = make_run(condition=condition, smoke=True)
+    assert open_run(smoke.root).record["scope"] == "smoke"
+
+
+def test_ministral_budget_uses_native_server_tokenizer(tmp_path, monkeypatch):
+    model = ModelSpec("ministral")
+    task = next(public_tasks([_prefix()], condition="ministral-raw"))
+
+    class Tokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            assert messages == task["messages"]
+            assert kwargs == {"tokenize": True, "add_generation_prompt": True}
+            return [1, 14, 52]
+
+    def local(path, *, local_files_only):
+        assert path == tmp_path and local_files_only
+        return Tokenizer()
+
+    monkeypatch.setitem(sys.modules, "vllm.tokenizers.mistral",
+                        SimpleNamespace(MistralTokenizer=SimpleNamespace(from_pretrained=local)))
+    assert check_cpu_parity([task], model, tmp_path, execution_settings(model, "ministral-raw"))[0][0] == 3

@@ -7,12 +7,11 @@ from werewolf.artifact_io import (
     canonical_json_bytes, canonical_jsonl_bytes, open_artifact_envelope, publish_artifact, read_artifact_file,
 )
 from werewolf.tom_llm.common import digest, require, require_digest, strict_json
-from werewolf.tom_llm.model_spec import BASELINE_MODEL, ModelSpec, check_cpu_parity, execution_settings, input_limit
+from werewolf.tom_llm.model_spec import LOCAL_MODELS, ModelSpec, check_cpu_parity, execution_settings, input_limit
 from werewolf.tom_llm.multimodel import public_games, source_identity
-from werewolf.tom_llm.prompt import CONDITIONS
 from werewolf.tom_llm.provider_semantics import CloudSpec
 from werewolf.tom_llm.selection import open_selection
-from werewolf.tom_llm.task import ROW_FIELDS, public_tasks, validate_task
+from werewolf.tom_llm.task import RAW_LOCAL_MODELS, ROW_FIELDS, public_tasks, validate_task
 
 VERSION = "classic7_bounded_weight_execution"
 SELECTION_DIGEST = "0d3da7b28cf287bb52ce3713c8da33f527302da25c8436fc1e24a257e6393a11"
@@ -28,6 +27,7 @@ SMOKE_ROWS = (
 GAME_PREFIX = "paper-canonical-qwen35-9b-5800-v1-game-"
 SMOKE_TASKS = tuple((GAME_PREFIX + game, f"{GAME_PREFIX}{game}-pre-{pre}", observer)
                     for game, pre, observer in SMOKE_ROWS)
+LOCAL_SMOKE = {"raw-non-thinking", "raw-thinking", *RAW_LOCAL_MODELS}
 
 
 def safe_path(path):
@@ -97,16 +97,17 @@ def prepare_run(destination, *, run_id, split_path, collection, checkpoint, smok
 
     cloud = cloud_spec is not None
     if cloud:
-        require(isinstance(cloud_spec, CloudSpec) and cloud_spec.key == run_id and runtime is None,
+        require(isinstance(cloud_spec, CloudSpec) and cloud_spec.key == run_id
+                and run_id not in LOCAL_MODELS and runtime is None,
                 "invalid cloud Run configuration")
         require(not smoke or cloud_spec.record()["history"] == "raw", "cloud smoke requires Raw history")
     else:
-        require(run_id in CONDITIONS and (not smoke or run_id == "raw-thinking"),
+        require(run_id in LOCAL_MODELS and (not smoke or run_id in LOCAL_SMOKE),
                 "unknown Run condition or smoke scope")
         require(request_limit is None, "request limit is only used for cloud runs")
     destination = new_destination(destination)
     source = source_identity()
-    spec = cloud_spec if cloud else ModelSpec(BASELINE_MODEL)
+    spec = cloud_spec if cloud else ModelSpec(LOCAL_MODELS[run_id])
     execution = execution_settings(spec, run_id)
     mock = callable(count_tokens)
     require(cloud or mock == (runtime is None), "provide a real runtime or an explicit Mock token counter")
@@ -183,14 +184,15 @@ def open_run(root, *, with_tasks=True, check_source=False):
     record = strict_json(read_artifact_file(artifact, "record.json"))
     require(digest(record) == artifact.manifest["record_digest"], "Run record digest drift")
     cloud = "provider" in record["model_spec"]
-    spec = CloudSpec(record["model_spec"]) if cloud else ModelSpec(BASELINE_MODEL)
+    condition = record["run_id"]
+    require(cloud != (condition in LOCAL_MODELS), "Run condition and provider type differ")
+    spec = CloudSpec(record["model_spec"]) if cloud else ModelSpec(LOCAL_MODELS[condition])
     require(record["model_spec"] == spec.record() and record["model_spec_digest"] == spec.digest
             and record["model"] == spec.key, "ModelSpec drift")
-    condition = record["run_id"]
     require(record["execution"] == execution_settings(spec, condition), "execution settings drift")
     scope = record["scope"]
     smoke_ok = (spec.record()["history"] == "raw" and record["request_count"] == len(SMOKE_TASKS)
-                if cloud else condition == "raw-thinking" and 3 <= record["request_count"] <= 4)
+                if cloud else condition in LOCAL_SMOKE and 3 <= record["request_count"] <= 4)
     require(scope == artifact.manifest["scope"] and (scope == "development" or scope == "smoke" and smoke_ok),
             "unknown Run scope or condition")
     require(record["selection"]["scope"] == "development" and digest(record["selection"]) == SELECTION_DIGEST,

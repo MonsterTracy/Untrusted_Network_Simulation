@@ -210,8 +210,11 @@ class Service:
         require(state in ('not_started','exited'),'unresolved launch/PID ownership; no adoption or signal')
         ensure_durable_directory(self.directory)
         runtime = self.root/'runtime'
-        for name,raw in [('chat_template.jinja',template_bytes(self.spec, model_directory=self.runtime['argv_options']['model'])),
-                         ('vllm.yaml',vllm_config_bytes(self.runtime['argv_options']))]:
+        options = self.runtime['argv_options']
+        configs = [('vllm.yaml', vllm_config_bytes(options))]
+        if options.get('tokenizer-mode') != 'mistral':
+            configs.append(('chat_template.jinja', template_bytes(self.spec, model_directory=options['model'])))
+        for name, raw in configs:
             path = safe_path(runtime/name)
             if path.exists():
                 require(path.read_bytes()==raw,'runtime config drift')

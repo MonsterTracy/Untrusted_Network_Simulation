@@ -69,15 +69,22 @@ def profile(spec, *, root, model_directory, environment_prefix, gpu_uuid, cache_
     options = {'model':str(model),'tokenizer':str(model),'revision':row['revision'],
         'tokenizer-revision':row['tokenizer_revision'],'tokenizer-mode':'auto','served-model-name':[row['model']],
         'dtype':'bfloat16','generation-config':'auto','host':'127.0.0.1',
-        'port':{'qwen3':18581,'yi':18582,'mistral':18583, BASELINE_MODEL:18584}[spec.key],
+        'port':{'qwen3':18581,'yi':18582,'mistral':18583, BASELINE_MODEL:18584,
+                'glm4':18585,'ministral':18586}[spec.key],
         'max-model-len':8192,'max-num-seqs':1,'gpu-memory-utilization':.9,'seed':20261014,
         'enable-prefix-caching':False,'trust-request-chat-template':False,'chat-template-content-format':'string',
         'chat-template':str(root/'runtime/chat_template.jinja'),'structured-outputs-config':{'backend':'xgrammar'}}
     if spec.key == BASELINE_MODEL:
         options.update({"language-model-only": True, "enforce-eager": True,
                         "generation-config": "vllm", "seed": row["decoding"]["seed"]})
+    if spec.key == "glm4":
+        options["enforce-eager"] = True
+    if spec.key == "ministral":
+        # 本地同时保留了两种权重格式。HF索引会排除consolidated分片。
+        options.update({"config-format": "hf", "load-format": "safetensors", "tokenizer-mode": "mistral",
+                        "language-model-only": True, "enforce-eager": True})
+        del options["chat-template"]
     if execution is not None:
-        require(spec.key == BASELINE_MODEL, "execution settings are for the Baseline model")
         options["max-model-len"] = execution["context_length"]
         options["seed"] = execution["decoding"]["seed"]
         if execution["reasoning_parser"]:

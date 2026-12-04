@@ -14,7 +14,7 @@
 
 ## CPU 准备和独立技术冒烟
 
-取得对应授权后，在已同步且干净的正式源码下准备配置。复用[现有配置示例](../../configs/paper/tom-llm-operations.example.yaml)，将它复制到源码树外的 `bounded-weight-development.yaml` 与 `thinking-smoke.yaml`，确认真实模型、环境和 GPU UUID。两个配置的 `output_root` 分别为 `/data/yuxiao/TomBaseline-data/experiments/bounded-weight-development` 与 `/data/yuxiao/TomBaseline-data/experiments/thinking-smoke`。
+取得对应授权后，在已同步且干净的正式源码下准备配置。已有 `bounded-weight-development.yaml` 和 `thinking-smoke.yaml` 继续使用。若从[多模型配置示例](../../configs/paper/tom-llm-operations.example.yaml)准备这两个配置，确认真实模型、环境和 GPU UUID，将 `report_runs` 设为本节三组。两个配置的 `output_root` 分别为 `/data/yuxiao/TomBaseline-data/experiments/bounded-weight-development` 与 `/data/yuxiao/TomBaseline-data/experiments/thinking-smoke`。
 
 下列 `CONFIG` 和 `SMOKE_CONFIG` 分别指这两个已批准配置的完整路径。CPU 准备用实际原生模板对全部公开任务核验输入预算。Non-thinking 最多 7,680 输入 token，Thinking 候选最多 6,144。任何超限都阻止该合同发布，保留原全量人口。每组核对共同公开行摘要 `98838cf4aa619bb83e6ac6d46d39d28223ec6e8cae86de17acc6b4ca90492d47`，各条件的任务摘要和 Wire 则按实际条件绑定。
 
@@ -144,3 +144,58 @@ KEYS=/data/yuxiao/TomBaseline-data/credentials/providers.env
 离线核算以每笔请求的计费时间、币种、费率生效日和档位为准：各互斥计费类 token 数乘对应每百万 token 价格，再除以一百万。DeepSeek 区分峰谷和缓存命中、未命中；OpenAI 分开普通输入、缓存读取与写入的实际档位；Gemini 区分普通、缓存输入和累计付费输出。账单未确认的请求数保留未知，发生未知执行状态时也单列可能费用。
 
 联合 Development 报告使用单独获批的配置和运行目录。可保留默认三组 Qwen，或设 `report_runs` 为所声明的各运行 ID，为每组传一次 `--sealed-run RUN_ID=DIGEST`，并提供同人口的 Epoch 35 Seal。云端逐组核验模型合同，共享公开身份与评分口径。正式 Independent Test 仍使用其现有读取边界。
+
+## 六个本地模型与三个云端模型
+
+主比较使用[同一配置示例](../../configs/paper/tom-llm-operations.example.yaml)声明的九组 Raw BW100 条件。已有 Qwen3.5 非思考命令为 `raw-non-thinking`。其余本地运行名为 `qwen3-raw`、`yi-raw`、`mistral-raw`、`glm4-raw` 和 `ministral-raw`。Qwen3-8B 使用原生非思考参数，Yi、Mistral、GLM 和 Ministral 使用原生 Instruct/Chat。Qwen3.5 Thinking 可以继续使用独立目录。DeepSeek Flash 采用已验证的低推理档位和 8,192 生成预算。OpenAI 与 Gemini 的账户身份和技术配置待单独核验。
+
+以下名称供同步后的干净源码使用。准备会在新输出根发布不可变合同；使用原有配置或其他运行根时，应保留原合同、Journal 和 Seal。Ministral 的 CPU 准备使用 vLLM 环境里的 Mistral Tekken 渲染器。GPU 服务加载 HF 索引列出的 BF16 分片，并使用纯语言模式。权重加载和真实响应另行验收。
+
+```bash
+cd /home/dell/yuxiao/Untrusted_Network_Simulation
+ROOT=/data/yuxiao/TomBaseline-data
+CFG="$ROOT/configs/multimodel-development.yaml"
+SMOKE="$ROOT/configs/multimodel-smoke.yaml"
+VLLM_PY=/data/yuxiao/envs/untrusted-network-simulation-vllm/bin/python
+PY=/data/yuxiao/envs/untrusted-network-simulation/bin/python
+KEYS="$ROOT/credentials/providers.env"
+TEMPORAL=/data/yuxiao/Untrusted_Network_Simulation/temporal/paper-qwen3-tom-large-4500-300-v1
+GPU_UUID=GPU-e8d88dbd-c81d-e4b4-5475-d0b226b41721
+LOCAL=(raw-non-thinking qwen3-raw yi-raw mistral-raw glm4-raw ministral-raw)
+LOCAL_SMOKE=("${LOCAL[@]}")
+
+# 在确认路径和设备后独占创建配置，已有文件会拒绝写入。
+(set -C; sed "s/GPU-REPLACE_WITH_ACTUAL_UUID/$GPU_UUID/" configs/paper/tom-llm-operations.example.yaml > "$CFG")
+(set -C; sed 's@/experiments/multimodel-development$@/experiments/multimodel-smoke@' "$CFG" > "$SMOKE")
+
+# CPU 准备，只消费 Development 的公开 PRE。重复执行前使用 status 核对已有合同。
+for id in "${LOCAL[@]}"; do
+  CUDA_VISIBLE_DEVICES= HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+    "$VLLM_PY" -B -m werewolf.cli tom-llm --config "$CFG" prepare --run-id "$id" || break
+done
+for id in deepseek-raw openai-raw gemini-raw; do
+  "$PY" -B -m werewolf.cli tom-llm --config "$CFG" prepare --run-id "$id" --request-limit 2068 || break
+done
+# 可独立执行，输入同一固定 30 局。只写该配置根的 epoch35。
+"$PY" -B -m werewolf.cli tom-llm --config "$CFG" predict-epoch35 --temporal "$TEMPORAL" --device cpu
+```
+
+仅为缺少当前 Wire 实跑证据的本地模型执行一轮技术冒烟，已验证的运行条件从 `LOCAL_SMOKE` 中跳过。下列真实请求需要事前授权。验收核对模型身份、真实输入 Token 与 CPU 预算一致、BW100 的停止及解析状态、原始回包、完整 Seal。每次只在一张 3090 上使用一个 Run 所有的模型服务。
+
+```bash
+for id in "${LOCAL_SMOKE[@]}"; do
+  CUDA_VISIBLE_DEVICES= HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+    "$VLLM_PY" -B -m werewolf.cli tom-llm --config "$SMOKE" prepare --run-id "$id" --smoke || break
+  "$VLLM_PY" -B -m werewolf.cli tom-llm --config "$SMOKE" run --run-id "$id" --execute-live || break
+done
+
+# 正式 Development 获批且技术验收完成后，顺序使用同一 GPU。
+for id in "${LOCAL[@]}"; do
+  time "$VLLM_PY" -B -m werewolf.cli tom-llm --config "$CFG" run --run-id "$id" --execute-live || break
+done
+
+# 获批后可在另一终端执行，不占用本地 GPU。其他两家的 Key 可以为空。
+time "$PY" -B -m werewolf.cli tom-llm --config "$CFG" --credentials "$KEYS" run --run-id deepseek-raw --execute-live
+```
+
+独立终端用同一配置及 `status --run-id RUN_ID` 查状态。先核对已有 Journal，只有明确可继续时使用 `run --resume --execute-live`。同一 Run 的 Journal 接受一个在途请求，未知结果会阻断后续执行。各本地模型和云端使用各自的 Run 锁。当前 `max-num-seqs=1` 与串行客户端匹配，单独调大该值不会形成连续批处理。全部九组 Seal 和 Epoch 35 Seal 到齐后，再按配置声明逐组传入已记录的可信摘要执行 `report`。

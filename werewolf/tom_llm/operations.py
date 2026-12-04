@@ -5,9 +5,10 @@ import sys
 
 from werewolf.tom_llm.common import require,strict_json
 from werewolf.tom_llm.experiment import safe_path,prepare_run,open_run
-from werewolf.tom_llm.model_spec import BASELINE_MODEL, ModelSpec, execution_settings
+from werewolf.tom_llm.model_spec import BASELINE_MODEL, LOCAL_MODELS, ModelSpec, execution_settings
 from werewolf.tom_llm.prompt import CONDITIONS
 from werewolf.tom_llm.provider_semantics import CloudSpec
+from werewolf.tom_llm.task import RAW_LOCAL_MODELS
 
 
 def load_config(path):
@@ -25,18 +26,23 @@ def load_config(path):
         c = yaml.load(path.read_bytes(),Loader=Loader)
     common = {"output_root", "split", "collection", "checkpoint"}
     local = {"gpu_uuid", "model_directory", "environment_prefix"}
-    require(type(c) is dict and common <= set(c) <= common | local | {"cloud_runs", "report_runs"}
-            and (not set(c) & local or local <= set(c)), "Development Baseline configuration fields differ")
+    all_local = local | {"local_model_directories"}
+    require(type(c) is dict and common <= set(c) <= common | all_local | {"cloud_runs", "report_runs"}
+            and (not set(c) & all_local or local <= set(c)), "Development Baseline configuration fields differ")
+    extra_models = c.get("local_model_directories", {})
+    require(type(extra_models) is dict and set(extra_models) <= set(RAW_LOCAL_MODELS.values())
+            and all(type(path) is str and path for path in extra_models.values()), "unknown local model/directory")
     entries = c.get("cloud_runs", [])
     require(type(entries) is list and (local <= set(c) or entries), "no Baseline runtime configured")
     specs = [CloudSpec(entry) for entry in entries]
     cloud_ids = {spec.key for spec in specs}
     require(len(cloud_ids) == len(specs), "duplicate cloud run id")
+    require(not cloud_ids.intersection(LOCAL_MODELS), "cloud run id conflicts with a local model")
     require(len({(entry["provider"], entry["history"]) for entry in entries}) == len(entries),
             "duplicate cloud provider/history condition")
     if "report_runs" in c:
         runs = c["report_runs"]
-        allowed = cloud_ids | (set(CONDITIONS) if local <= set(c) else set())
+        allowed = cloud_ids | {name for name in LOCAL_MODELS if local_directory(c, name) is not None}
         require(type(runs) is list and runs and all(type(name) is str and name in allowed for name in runs)
                 and len(set(runs)) == len(runs), "invalid Development report run list")
     return c
@@ -46,8 +52,15 @@ def cloud_spec(c, run_id):
     return next((CloudSpec(r) for r in c.get("cloud_runs", []) if r["run_id"] == run_id), None)
 
 
+def local_directory(c, run_id):
+    key = LOCAL_MODELS.get(run_id)
+    if key == BASELINE_MODEL:
+        return c.get("model_directory")
+    return c.get("local_model_directories", {}).get(key)
+
+
 def run_root(c, run_id):
-    require(run_id in CONDITIONS and "gpu_uuid" in c or cloud_spec(c, run_id) is not None, 'invalid run-id')
+    require(local_directory(c, run_id) is not None or cloud_spec(c, run_id) is not None, 'invalid run-id')
     return safe_path(c['output_root'])/run_id
 
 
@@ -70,8 +83,8 @@ def prepare(c, args):
                            collection=safe_path(c["collection"]), checkpoint=safe_path(c["checkpoint"]),
                            smoke=args.smoke, cloud_spec=cloud, request_limit=getattr(args, "request_limit", None))
     require(getattr(args, "request_limit", None) is None, "request limit is only used for cloud runs")
-    spec = ModelSpec(BASELINE_MODEL)
-    runtime = profile(spec, root=root, model_directory=c["model_directory"],
+    spec = ModelSpec(LOCAL_MODELS[args.run_id])
+    runtime = profile(spec, root=root, model_directory=local_directory(c, args.run_id),
                       environment_prefix=c["environment_prefix"], gpu_uuid=c["gpu_uuid"],
                       execution=execution_settings(spec, args.run_id))
     return prepare_run(root, run_id=args.run_id, split_path=safe_path(c["split"]),
