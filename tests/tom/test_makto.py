@@ -1164,9 +1164,9 @@ def test_speech_pre_dataset_replans_public_input_and_separates_empty_and_failure
     assert set(data.training_game_ids).isdisjoint(data.validation_game_ids)
     first, second = data[0], data[1]
     first_key = first.game_id, first.boundary_id
-    assert data.report_status[*first_key, "player3"] == "failed"
-    assert data.report_status[*first_key, "player4"] == "empty"
-    assert data.report_status[*first_key, "player5"] == "nonempty"
+    assert data.report_status[(*first_key, "player3")] == "failed"
+    assert data.report_status[(*first_key, "player4")] == "empty"
+    assert data.report_status[(*first_key, "player5")] == "nonempty"
     assert data.effective_mask(first).tolist() == [False, False, False, False, True, False, False]
     assert first.q[4].tolist() == [.5, .5, 0., 0., 0., 0., 0.]
     assert torch.count_nonzero(first.q[2:4]) == 0
