@@ -5,7 +5,7 @@ setup(
     version="0.1",
     description="Multi-agent Theory-of-Mind reasoning in Werewolf.",
     keywords="werewolf, multi-agent, theory-of-mind",
-    packages=find_packages(),
+    packages=find_packages(include=("werewolf", "werewolf.*", "scripts", "scripts.*")),
     package_data={"werewolf.tom_llm": ["assets/*.txt", "assets/*.jinja"]},
     # Source库存仍读取根模块；游戏实现由werewolf.game_runtime拥有。
     py_modules=["run_random"],
