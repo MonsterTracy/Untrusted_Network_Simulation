@@ -165,7 +165,8 @@ def test_mock_service_launch_reuses_instance_and_holds_shared_gpu_lock(make_run,
 
 def test_native_runtime_same_decoding_template_and_cache_boundaries(monkeypatch):
     from tempfile import TemporaryDirectory
-    with TemporaryDirectory(dir='/private/tmp',prefix='tb-') as temporary:
+    # 使用解析后的短路径，保留 Unix Socket 路径长度校验。
+    with TemporaryDirectory(dir=Path('/tmp').resolve(),prefix='tb-') as temporary:
         _runtime_paths(Path(temporary),monkeypatch)
 
 
@@ -189,6 +190,19 @@ def _runtime_paths(tmp_path,monkeypatch):
         assert profile['environment']['HF_HUB_OFFLINE']=='1'
         encoded = dep.vllm_config_bytes(options)
         assert b'"no-enable-prefix-caching":true' in encoded
+    from werewolf.tom_llm.model_spec import execution_settings
+
+    qwen35 = ModelSpec("qwen35")
+    for condition, thinking in (("raw-thinking", True), ("raw-non-thinking", False)):
+        execution = execution_settings(qwen35, condition)
+        bound = dep.profile(qwen35, root=root, model_directory=model, environment_prefix=prefix,
+                            gpu_uuid="GPU-example", execution=execution)
+        options = bound["argv_options"]
+        assert options["max-model-len"] == execution["context_length"]
+        assert options["max-num-seqs"] == 1 and options["seed"] == execution["decoding"]["seed"]
+        assert options["structured-outputs-config"] == ({"backend": "xgrammar", "enable_in_reasoning": False}
+                                                        if thinking else {"backend": "xgrammar"})
+        assert options.get("reasoning-parser") == ("qwen3" if thinking else None)
     assert not root.exists()
     external = Path('/data/yuxiao/Untrusted_Network_Simulation/tom_sft')
     with pytest.raises(ValueError,match='baseline roots'):

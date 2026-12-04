@@ -1,52 +1,66 @@
 # ToM Baseline 开发实验
 
-当前 `uns tom-llm` 在 Epoch 35 Checkpoint 绑定的 300 局 Validation 中选择 30 局。对游戏 ID 使用固定种子 1729 和合同标识做哈希排序，再按游戏 ID 输出。每种条件对所有入选游戏的合法公开发言 PRE 和存活观察者生成请求。四种条件共用 Qwen3.5-9B Revision `c202236235762e1c871ad0ccb60c8ee5ba337b9a` 和 Non-thinking 解码。
+现行 `uns tom-llm` 使用 BW100。LLM 预测观察者可能提交的成功报告所对应的期望嫌疑质量。输入只含同一 Canonical PRE 的公开事件、存活席和指定观察者。Raw 保留已发生的发言原文，Structured 使用封存 V1 动作并解释动作词典。空动作发言仍保留事件。
 
-Raw 保留已发生的公开发言正文。Structured 保留同一发言的封存 V1 动作，空动作发言仍有事件。两个条件共享公开阶段、投票、死亡与放逐、观察者、存活席和当前 PRE。公开 Run 合同只含模型执行元数据和公开任务。离线评分在四份结果 Seal 及完整公开任务核对完毕后读取原始嫌疑报告和角色。
+固定人口是原 Selection 的 30 局、360 个 PRE、2,068 个公开存活观察者。正式联合报告读取 1,456 条 Primary 和 1,063 条 NU。原四组历史实验及 Analysis 按各自原 Source 追溯。新 Run、Epoch 35 预测和报告使用独立目录及合同。
 
-独立 Test 的 Reference 读取复用 [Independent Test 的 Seal 读验](../../werewolf/tom/final_evaluation.py)，以冻结 Prediction Seal `a6e7ddecbb47f3c7798d886340a4a6f8493c9170e5f9737fee56d7bb6afb509c` 为可信锚点。正式候选规则为种子 1730 抽取 150 个完整游戏。当前 CLI 只开放 Development。旧 1,500 局、V1/V2、OOF Reference 和旧配对报告按各自的冻结 Source 追溯。
+| 运行名 | 模型与条件 | 候选上下文／总生成上限 |
+| --- | --- | --- |
+| `raw-non-thinking` | Qwen3.5-9B Raw Non-thinking | 8,192／512 |
+| `raw-thinking` | Qwen3.5-9B Raw Thinking | 8,192／2,048，待真实冒烟 |
+| `structured-non-thinking` | Qwen3.5-9B Structured Non-thinking | 8,192／512 |
 
-## CPU 全量准备
+三组固定 Qwen3.5-9B Revision `c202236235762e1c871ad0ccb60c8ee5ba337b9a`。生成 Seed 1729 随实际解码配置封存。Selection Seed 1729 和 Bootstrap Seed 1729 是各自独立的字段。基础解码为 `temperature=0`、`top_p=1`、`top_k=-1`、`min_p=0`。Thinking 启用原生 `qwen3` parser、`include_reasoning=true` 和最终答案 xgrammar 约束。两种模式目前使用相同 120 秒 HTTP 超时参数。对比解释包含不同的总生成上限。
 
-需要已同步并提交的 Source，以及已存在的 Canonical Collection、Split、Epoch 35 Checkpoint 清单、Qwen3.5-9B 和 vLLM 0.27.0 环境。确认 [配置示例](../../configs/paper/tom-llm-operations.example.yaml) 中的实际路径与选定 GPU UUID，使用源码树外的配置文件。CPU 阶段不加载权重。使用原生 Chat Template 和 Tokenizer 逐条核验完整输入，最多 7,680 个输入 token，加 512 个输出 token。任一请求超限会阻止该条件创建 Run 合同。
+## CPU 准备和独立技术冒烟
+
+取得对应授权后，在已同步且干净的正式源码下准备配置。复用[现有配置示例](../../configs/paper/tom-llm-operations.example.yaml)，将它复制到源码树外的 `bounded-weight-development.yaml` 与 `thinking-smoke.yaml`，确认真实模型、环境和 GPU UUID。两个配置的 `output_root` 分别为 `/data/yuxiao/TomBaseline-data/experiments/bounded-weight-development` 与 `/data/yuxiao/TomBaseline-data/experiments/thinking-smoke`。
+
+下列 `CONFIG` 和 `SMOKE_CONFIG` 分别指这两个已批准配置的完整路径。CPU 准备用实际原生模板对全部公开任务核验输入预算。Non-thinking 最多 7,680 输入 token，Thinking 候选最多 6,144。任何超限都阻止该合同发布，保留原全量人口。每组核对共同公开行摘要 `98838cf4aa619bb83e6ac6d46d39d28223ec6e8cae86de17acc6b4ca90492d47`，各条件的任务摘要和 Wire 则按实际条件绑定。
 
 ```bash
-set -e
-for history in structured raw; do
-  for protocol in probability weight; do
-    uns tom-llm --config "$CONFIG" prepare --run-id "$history-$protocol" \
-      --history "$history" --output-protocol "$protocol"
-  done
-done
+uns tom-llm --config "$SMOKE_CONFIG" prepare --run-id raw-thinking --smoke
+uns tom-llm --config "$CONFIG" prepare --run-id raw-non-thinking
+uns tom-llm --config "$CONFIG" prepare --run-id raw-thinking
+uns tom-llm --config "$CONFIG" prepare --run-id structured-non-thinking
 ```
 
-每个新 Run 的 `contract/` 下保存 `record.json` 和 `requests.jsonl`。生产准备须四个预算均通过。执行时，服务报告的实际输入 token 数还须与预算逐条一致。真实原生模板、xgrammar 两类数值 Schema 和实际服务仍需在授权后核验。
-
-## 执行与恢复
-
-真实执行须另获 GPU 授权。四组逐一运行，每组复用本组持有的一次 vLLM 服务实例。同一张 GPU 通过共用锁及启动检查约束。服务结束仅操作该 Run 持有的进程。
+冒烟合同从独立公开 PRE 选择短、中、最长的输入，有其他公开阶段时补一条。技术冒烟需另行批准，真实验收包括 reasoning 分离、最终 JSON、正常停止、服务 token 记账与 Journal/Seal 完整性。冒烟 Seal 的 scope 为 `smoke`，不能进入 Development 报告。2,048 与 120 秒均须实测，增加预算或超时时间需先批准。独立 `thinking_token_budget` 尚待真实服务验证。
 
 ```bash
-uns tom-llm --config "$CONFIG" run --run-id structured-probability --execute-live
-uns tom-llm --config "$CONFIG" status --run-id structured-probability
+uns tom-llm --config "$SMOKE_CONFIG" run --run-id raw-thinking --execute-live
 ```
 
-依次为其他三个准备好的 Run ID 执行同样的运行命令。保留每个完成 Run 返回的 `seal/` 摘要。响应及失败证据保留于 Run 的追加式 `requests.jsonl`，有效与无效解析结果均进入完整 Seal。收到响应后中断时可重解析；尚未发送或证实未执行的请求可显式续接。通信结果未知会阻止自动重发和完整 Seal。
+## Development 推理和恢复
+
+通过技术验收并获授权后逐组执行，记录各命令返回的 Seal 摘要。每组复用其服务实例，保留进程归属及单 GPU 锁。以外层 `time` 记录含启动与关闭的单次壁钟时间，续跑时另记各段。
 
 ```bash
-uns tom-llm --config "$CONFIG" stop --run-id structured-probability --execute-live
-uns tom-llm --config "$CONFIG" run --run-id structured-probability --resume --execute-live
+time uns tom-llm --config "$CONFIG" run --run-id raw-non-thinking --execute-live
+time uns tom-llm --config "$CONFIG" run --run-id raw-thinking --execute-live
+time uns tom-llm --config "$CONFIG" run --run-id structured-non-thinking --execute-live
 ```
 
-## 配对评分
+```bash
+uns tom-llm --config "$CONFIG" status --run-id raw-thinking
+uns tom-llm --config "$CONFIG" stop --run-id raw-thinking --execute-live
+uns tom-llm --config "$CONFIG" run --run-id raw-thinking --resume --execute-live
+```
+
+逐条原始响应保存在 Journal。通过模型、请求、响应外层及预算核验后才进入 Received。正和、全零和其他失败为三种互斥状态。已接纳的内容截断或无效被记为模型响应失败。外层失效保留原始证据并阻断完整 Seal。通信结果未知不自动重发。已持久化的合法原始回包可重新解析。正式 Seal 须覆盖全部计划任务。
+
+## Epoch 35 公开预测及联合评分
+
+加载已冻结的 Checkpoint 和绑定 Temporal 后，只对相同 360 个公开 PRE 各前向一次并封存七席。D 输出固定在配置根下的 `epoch35`。设 `RUN_ROOT` 为 Development 配置的输出根，`TEMPORAL` 为已核验的 Epoch 35 Temporal 目录。分别指定先前核对的三组 LLM Seal 和 Epoch 35 预测摘要。
 
 ```bash
+uns tom-llm --config "$CONFIG" predict-epoch35 --temporal "$TEMPORAL" --device cpu
 uns tom-llm --config "$CONFIG" report \
-  --sealed-run "structured-probability=$STRUCTURED_PROBABILITY_SEAL" \
-  --sealed-run "raw-probability=$RAW_PROBABILITY_SEAL" \
-  --sealed-run "structured-weight=$STRUCTURED_WEIGHT_SEAL" \
-  --sealed-run "raw-weight=$RAW_WEIGHT_SEAL" \
+  --sealed-run "raw-non-thinking=$RAW_SEAL" \
+  --sealed-run "raw-thinking=$THINKING_SEAL" \
+  --sealed-run "structured-non-thinking=$STRUCTURED_SEAL" \
+  --epoch35 "$RUN_ROOT/epoch35" --epoch35-digest "$EPOCH35_SEAL" \
   --output "$RUN_ROOT/analysis"
 ```
 
-`RUN_ROOT` 为配置的 `output_root`。分析目标须为新路径。输出保留全人口、各组合法子集和共同合法交集。系统级评分仅对收到的无效响应使用 Uniform；记录中的模型预测仍为无效，原始响应完整保留。同一比较的各分布统一与六席 Uniform 混合 epsilon 1e-6。Primary 为成功报告的存活好人观察者，NU 为其中目标支持 1–5 席。使用游戏宏平均 KL、TV、Top-1_NU，游戏簇级 Bootstrap 10,000 次，种子 1729，95% 点态区间。Development 报告使用 Uniform 对照。Epoch 35 的 Development 前向须另行确定。
+四份 Seal 及公开身份全部通过后才连接监督。输出五方法的 System、共同合法对照、各方法合法人口、补充正和人口、Public／Primary／NU 输出可靠性、效率和指定方向的逐局配对结果。合法全零与其他非法 System 替代都得到 Uniform，但分开计数。统一评分采用 `epsilon=1e-6`，并保留同人口 `epoch35_unmixed`。Bootstrap 使用 10,000 次整局重采样和 95% 点态区间。原 Independent Test 继续使用其专属身份及评分入口。

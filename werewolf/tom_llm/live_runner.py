@@ -15,8 +15,8 @@ from werewolf.artifact_io.canonical import _fsync_directory
 from werewolf.tom_llm.common import digest,require,strict_json
 from werewolf.tom_llm.experiment import VERSION,safe_path
 from werewolf.tom_llm.multimodel import source_identity
-from werewolf.tom_llm.model_spec import wire
-from werewolf.tom_llm.output import parse_task_output,validate_prediction
+from werewolf.tom_llm.model_spec import input_limit, wire
+from werewolf.tom_llm.output import output_counts, parse_task_output, validate_prediction
 from werewolf.tom_llm.task import ROW_FIELDS
 from werewolf.tom_llm.provider_semantics import NotExecuted,OutcomeUnknown
 
@@ -85,24 +85,45 @@ class HttpTransport:
                 pinned.close()
 
 
-def prediction_row(raw, task, spec, elapsed):
-    """保留模型非法输出；基础设施错误不补造预测。"""
+def prediction_row(raw, task, spec, execution, elapsed):
+    """只接纳与当前单请求链路对应、模型及记账可验证的回包。"""
     body = strict_json(raw)
-    model = spec.record()
-    require(body['model']==model['model'] and len(body['choices'])==1,'reply model/choices mismatch')
-    choice = body['choices'][0];message = choice['message']
-    content = None if message.get('refusal') is not None else message.get('content')
-    prediction = parse_task_output(content,task,finish_reason=choice['finish_reason'])
-    output_limit = model['decoding']['max_tokens']
-    input_limit = model['context_length'] - output_limit
-    usage = {a:body['usage'][b] for a,b in
-             [('input_tokens','prompt_tokens'),('output_tokens','completion_tokens'),('total_tokens','total_tokens')]}
-    require(all(type(v) is int and v>=0 for v in usage.values()) and usage['input_tokens']>0
-            and usage['input_tokens']<=input_limit and usage['output_tokens']<=output_limit
-            and usage['total_tokens']==usage['input_tokens']+usage['output_tokens'],'token usage invalid')
-    return {**{k:task[k] for k in ROW_FIELDS},
-            'task_digest':digest(task),'prediction':prediction,
-            'usage':usage,'elapsed_seconds':elapsed,'reply_id':body.get('id')}
+    require(type(body) is dict and body.get("model") == spec.record()["model"]
+            and type(body.get("id")) is str and bool(body["id"])
+            and type(body.get("choices")) is list and len(body["choices"]) == 1,
+            "reply model/identity/choices mismatch")
+    choice = body["choices"][0]
+    require(type(choice) is dict and type(choice.get("message")) is dict
+            and ("index" not in choice or type(choice["index"]) is int and choice["index"] == 0),
+            "invalid single request response envelope")
+    message = choice["message"]
+    require(message.get("role") == "assistant", "reply message must have assistant role")
+    finish_reason = choice.get("finish_reason")
+    require(type(finish_reason) is str and bool(finish_reason.strip()), "invalid reply finish_reason")
+    content = message.get("content")
+    refusal = message.get("refusal")
+    require((content is None or type(content) is str) and (refusal is None or type(refusal) is str),
+            "reply content and refusal must be text or null")
+    total_usage = body.get("usage")
+    require(type(total_usage) is dict, "token usage invalid")
+    usage = {a: total_usage.get(b) for a, b in
+             (("input_tokens", "prompt_tokens"), ("output_tokens", "completion_tokens"), ("total_tokens", "total_tokens"))}
+    require(all(type(v) is int and v >= 0 for v in usage.values())
+            and 0 < usage["input_tokens"] <= input_limit(execution)
+            and usage["output_tokens"] <= execution["decoding"]["max_tokens"]
+            and usage["total_tokens"] == usage["input_tokens"] + usage["output_tokens"], "token usage invalid")
+    details = total_usage.get("completion_tokens_details")
+    if details is not None:
+        require(type(details) is dict, "invalid native completion token details")
+        native = {f"{key}_tokens_native": details[f"{key}_tokens"] for key in ("reasoning", "answer")
+                  if details.get(f"{key}_tokens") is not None}
+        require(all(type(n) is int and n >= 0 for n in native.values())
+                and sum(native.values()) <= usage["output_tokens"], "invalid native completion token counts")
+        usage.update(native)
+    prediction = parse_task_output(None if refusal is not None else content, task, finish_reason=finish_reason)
+    return {**{k: task[k] for k in ROW_FIELDS},
+            "task_digest": digest(task), "prediction": prediction, "usage": usage,
+            "elapsed_seconds": elapsed, "reply_id": body["id"]}
 
 
 class Journal:
@@ -112,6 +133,7 @@ class Journal:
         self.path = safe_path(run.root/'requests.jsonl')
         self.ids = run.record['task_digests']
         self.rows = []
+        self.reply_ids = set()
         self.current = 'pending'
         self.received = None
         self.attempt = 0
@@ -138,7 +160,7 @@ class Journal:
                     'unknown/received/completed task cannot be dispatched again')
             require(set(payload)=={'wire_digest'},'dispatch wire identity missing')
             if replay and self.run.tasks is not None:
-                require(payload['wire_digest']==digest(wire(self.run.tasks[len(self.rows)],self.run.spec)),
+                require(payload['wire_digest']==digest(wire(self.run.tasks[len(self.rows)],self.run.spec,self.run.record["execution"])),
                         'dispatched wire differs from task/model')
             self.current = 'dispatched';self.attempt = event['attempt'];self.attempts += 1
         else:
@@ -150,17 +172,19 @@ class Journal:
                 require(self.current=='dispatched' and type(payload.get('body')) is str
                         and type(payload.get('elapsed_seconds')) in (int,float)
                         and math.isfinite(payload['elapsed_seconds']) and payload['elapsed_seconds']>=0,'response state drift')
-                self.current = 'received';self.received = payload;self.outcomes['received'] += 1
+                self.current = 'received';self.received = payload;self.outcomes['raw_receipts'] += 1
             elif kind=='completed':
                 require(self.current=='received' and payload['task_digest']==event['task_id'],'completion without receipt')
                 validate_prediction(payload['prediction'],
-                                    {'output': self.run.record['output'], 'observer': payload['observer']})
+                                    {'observer': payload['observer']})
                 require(payload['usage']['input_tokens']==self.run.record['budget']['input_token_counts'][len(self.rows)],
                         'actual input tokens differ from native budget')
+                require(payload["reply_id"] not in self.reply_ids, "duplicate service reply identity")
                 if replay and self.run.tasks is not None:
                     task = self.run.tasks[len(self.rows)]
-                    require(payload==prediction_row(self.received['body'],task,self.run.spec,self.received['elapsed_seconds']),
+                    require(payload==prediction_row(self.received['body'],task,self.run.spec,self.run.record['execution'],self.received['elapsed_seconds']),
                             'completion differs from durable response')
+                self.reply_ids.add(payload['reply_id'])
                 self.rows.append(payload);self.current = 'pending';self.attempt = 0;self.received = None
             else:
                 raise ValueError('unknown journal event')
@@ -187,14 +211,12 @@ class Journal:
             _fsync_directory(self.path.parent)
 
     def summary(self):
-        invalid = Counter(r['prediction']['failure_type'] for r in self.rows if r['prediction']['status']!='valid')
-        done = len(self.rows)
-        return {'completed_requests':done,'request_count':len(self.ids),'valid_predictions':done-sum(invalid.values()),
-                'invalid_predictions':sum(invalid.values()),
-                'valid_rate':None if not done else (done-sum(invalid.values()))/done,
-                'failure_reasons':dict(invalid),'attempts':self.attempts,'transport_outcomes':dict(self.outcomes),
-                'state':self.current,'blocked':self.current in ('dispatched','unknown'),
-                'elapsed_seconds':sum(r['elapsed_seconds'] for r in self.rows),'output_directory':str(self.run.root)}
+        counts = output_counts(r["prediction"] for r in self.rows)
+        return {"completed_requests": len(self.rows), "request_count": len(self.ids), **counts,
+                "attempts": self.attempts, "transport_outcomes": dict(self.outcomes),
+                "state": self.current, "blocked": self.current in ("dispatched", "unknown"),
+                "elapsed_seconds": sum(r["elapsed_seconds"] for r in self.rows), "output_directory": str(self.run.root)}
+
 
 
 @contextmanager
@@ -215,7 +237,7 @@ def recover_received(run, journal):
     if journal.current=='received':
         task = run.tasks[len(journal.rows)]
         received = journal.received
-        row = prediction_row(received['body'],task,run.spec,received['elapsed_seconds'])
+        row = prediction_row(received['body'],task,run.spec,run.record['execution'],received['elapsed_seconds'])
         journal.append('completed',row)
 
 
@@ -230,7 +252,7 @@ def run_model(run, transport, *, resume=False, journal=None, after_received=None
         if journal.current=='received':
             received = journal.received
         else:
-            request = wire(task,run.spec)
+            request = wire(task,run.spec,run.record['execution'])
             journal.append('dispatch',{'wire_digest':digest(request)})
             start = time.perf_counter()
             try:
@@ -249,7 +271,7 @@ def run_model(run, transport, *, resume=False, journal=None, after_received=None
             journal.append('received',received)
             if after_received:
                 after_received(task)
-        row = prediction_row(received['body'],task,run.spec,received['elapsed_seconds'])
+        row = prediction_row(received['body'],task,run.spec,run.record['execution'],received['elapsed_seconds'])
         journal.append('completed',row)
         if after_completed:
             after_completed(task)
@@ -267,7 +289,7 @@ def seal_run(run, journal):
     return publish_artifact(run.root/'seal',manifest_fields={'artifact_type':'tom_baseline_predictions',
         'schema_version':VERSION,'run_digest':run.artifact.manifest_digest,'model':run.key,
         'journal_sha256':sha256_bytes(journal.path.read_bytes()),'rows_digest':digest(rows),
-        'summary':journal.summary(),'mode':run.record['mode']},
+        'summary':journal.summary(),'mode':run.record['mode'], 'scope':run.record['scope']},
         files={'predictions.jsonl':canonical_jsonl_bytes(rows)})
 
 
@@ -276,9 +298,9 @@ def read_predictions(run, expected=None):
     m = seal.manifest
     require((expected is None or seal.manifest_digest==expected)
             and m['run_digest']==run.artifact.manifest_digest and m['model']==run.key
-            and m['mode']==run.record['mode'] and set(m['file_table'])=={'predictions.jsonl'},
+            and m['mode']==run.record['mode'] and m['scope']==run.record['scope'] and set(m['file_table'])=={'predictions.jsonl'},
             'prediction seal identity drift')
-    require(m['journal_sha256']==sha256_bytes((run.root/'requests.jsonl').read_bytes()),'sealed journal changed')
+    require(m['journal_sha256']==sha256_bytes(safe_path(run.root/'requests.jsonl').read_bytes()),'sealed journal changed')
     journal = Journal(run)
     rows = [strict_json(line) for line in (seal.path/'predictions.jsonl').read_bytes().splitlines()]
     require(digest(rows)==m['rows_digest'] and [r['task_digest'] for r in rows]==run.record['task_digests'],
@@ -294,4 +316,4 @@ def read_predictions(run, expected=None):
 def status(run):
     summary = Journal(run).summary()
     return {'run_id':run.record['run_id'],'model':run.key,'mode':run.record['mode'],
-            'seal_present':(run.root/'seal/manifest.json').is_file(),**summary}
+            'scope': run.record['scope'], 'seal_present':(run.root/'seal/manifest.json').is_file(),**summary}

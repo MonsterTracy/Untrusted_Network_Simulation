@@ -22,7 +22,7 @@ def require_digest(value):
     return value
 
 
-def strict_json(raw):
+def strict_json(raw, *, number=None, nonfinite=None):
     def pairs(values):
         result = {}
         for key, value in values:
@@ -31,7 +31,8 @@ def strict_json(raw):
         return result
     def constant(value):
         raise ValueError("nonfinite JSON constant")
-    return json.loads(raw, object_pairs_hook=pairs, parse_constant=constant)
+    return json.loads(raw, object_pairs_hook=pairs, parse_constant=nonfinite or constant,
+                      parse_float=number, parse_int=number)
 
 
 def observer_seat(observer):

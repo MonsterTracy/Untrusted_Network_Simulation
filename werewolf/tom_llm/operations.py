@@ -1,13 +1,12 @@
 """轻量配置编排；仅调用单一执行器和服务所有权模块。"""
 
 import json
-from pathlib import Path
-import re
 import sys
 
 from werewolf.tom_llm.common import require,strict_json
 from werewolf.tom_llm.experiment import safe_path,prepare_run,open_run
-from werewolf.tom_llm.model_spec import BASELINE_MODEL, ModelSpec
+from werewolf.tom_llm.model_spec import BASELINE_MODEL, ModelSpec, execution_settings
+from werewolf.tom_llm.prompt import CONDITIONS
 
 
 def load_config(path):
@@ -29,7 +28,7 @@ def load_config(path):
 
 
 def run_root(c, run_id):
-    require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,79}',run_id) is not None,'invalid run-id')
+    require(run_id in CONDITIONS, 'invalid run-id')
     return safe_path(c['output_root'])/run_id
 
 
@@ -45,15 +44,17 @@ def keyed(values):
 def prepare(c, args):
     from werewolf.tom_llm.deployment import profile
     root = run_root(c, args.run_id)
-    runtime = profile(ModelSpec(BASELINE_MODEL), root=root, model_directory=c["model_directory"],
-                      environment_prefix=c["environment_prefix"], gpu_uuid=c["gpu_uuid"])
+    spec = ModelSpec(BASELINE_MODEL)
+    runtime = profile(spec, root=root, model_directory=c["model_directory"],
+                      environment_prefix=c["environment_prefix"], gpu_uuid=c["gpu_uuid"],
+                      execution=execution_settings(spec, args.run_id))
     return prepare_run(root, run_id=args.run_id, split_path=safe_path(c["split"]),
                        collection=safe_path(c["collection"]), checkpoint=safe_path(c["checkpoint"]),
-                       history=args.history, output=args.output_protocol, runtime=runtime)
+                       smoke=args.smoke, runtime=runtime)
 
 
 def execute(c, args):
-    from werewolf.tom_llm.live_runner import Journal,run_lock,run_model,recover_received,status,read_predictions
+    from werewolf.tom_llm.live_runner import Journal,run_lock,run_model,recover_received,read_predictions
     from werewolf.tom_llm.service_manager import Service
     require(args.execute_live and sys.platform=='linux','explicit --execute-live on Ubuntu required')
     root = run_root(c, args.run_id)
@@ -75,11 +76,12 @@ def execute(c, args):
         from werewolf.tom_llm.deployment import profile
         runtime = run.record['runtime']
         require(runtime==profile(run.spec,root=run.root,model_directory=runtime['argv_options']['model'],
-            environment_prefix=runtime['environment_prefix'],gpu_uuid=runtime['gpu_uuid']),'runtime settings drift')
+            environment_prefix=runtime['environment_prefix'],gpu_uuid=runtime['gpu_uuid'],
+            execution=run.record['execution']),'runtime settings drift')
         manager.start(execute=True)
         from werewolf.tom_llm.live_runner import HttpTransport
         transport = HttpTransport('http://127.0.0.1:'+str(run.record['runtime']['argv_options']['port']),
-                                  alive_check=manager.guard)
+                                  alive_check=manager.guard, timeout=run.record['execution']['http_timeout_seconds'])
         try:
             result = run_model(run,transport,resume=args.resume,journal=journal)
         except BaseException as error:
@@ -98,7 +100,14 @@ def dispatch(args):
         from werewolf.tom_llm.baseline_analysis import analyze_runs
         sealed = {run_root(c, run_id): value for run_id, value in keyed(args.sealed_run).items()}
         return analyze_runs(sealed, safe_path(args.output), split_path=safe_path(c["split"]),
-                            collection=safe_path(c["collection"]), checkpoint=safe_path(c["checkpoint"]))
+                            collection=safe_path(c["collection"]), checkpoint=safe_path(c["checkpoint"]),
+                            reference_path=safe_path(args.epoch35), reference_digest=args.epoch35_digest)
+    if args.operation == "predict-epoch35":
+        from werewolf.tom_llm.reference import predict_development_reference
+
+        return predict_development_reference(safe_path(c["split"]), safe_path(c["collection"]),
+            safe_path(c["checkpoint"]), safe_path(args.temporal), safe_path(c["output_root"])/"epoch35",
+            device=args.device)
     if args.operation == "prepare":
         return prepare(c, args).artifact
     if args.operation=='run':

@@ -1,5 +1,5 @@
 # 将此示例复制到源码树外。请先确认实际 GPU UUID 与现有路径。
-output_root: /data/yuxiao/TomBaseline-data/experiments
+output_root: /data/yuxiao/TomBaseline-data/experiments/bounded-weight-development
 split: /data/yuxiao/Untrusted_Network_Simulation/splits/paper-canonical-qwen35-9b-5800-v1-release-v1
 collection: /data/yuxiao/Untrusted_Network_Simulation/canonical/paper-canonical-qwen35-9b-5800-v1
 checkpoint: /data/yuxiao/Untrusted_Network_Simulation/training/qwen3_large/paper-qwen3-tom-large-4500-300-v1/checkpoints/35

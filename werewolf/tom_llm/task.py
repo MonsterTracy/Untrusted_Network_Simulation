@@ -3,13 +3,14 @@
 from werewolf.canonical_collection.public_history import PLAYER_IDS
 from werewolf.structured_history import plan_structured_history
 from werewolf.tom_llm.common import observer_seat, require, require_digest
-from werewolf.tom_llm.prompt import ASSETS, HISTORIES, OUTPUTS, messages, public_history
+from werewolf.tom_llm.prompt import ASSETS, CONDITIONS, messages, public_history
 
 ROW_FIELDS = ("game_id", "boundary_id", "prefix_digest", "plan_digest", "observer")
 
 
-def public_tasks(prefixes, *, history, output):
-    require(history in HISTORIES and output in OUTPUTS, "unsupported Baseline condition")
+def public_tasks(prefixes, *, condition):
+    require(condition in CONDITIONS, "unsupported Baseline condition")
+    history, _ = CONDITIONS[condition]
     system = (ASSETS / "system.txt").read_text(encoding="utf-8")
     for prefix in prefixes:
         plan = plan_structured_history(prefix)
@@ -18,17 +19,17 @@ def public_tasks(prefixes, *, history, output):
             observer = PLAYER_IDS.index(seat)
             yield {"game_id": prefix.game_id, "boundary_id": prefix.boundary_id,
                    "prefix_digest": prefix.prefix_digest, "plan_digest": plan.plan_digest,
-                   "observer": observer, "history": history, "output": output,
-                   "messages": messages(system, public, prefix.alive_observer_ids, observer, output)}
+                   "observer": observer, "condition": condition,
+                   "messages": messages(system, public, prefix.alive_observer_ids, observer, history)}
 
 
 def validate_task(task):
-    require(type(task) is dict and set(task) == set(ROW_FIELDS) | {"history", "output", "messages"}, "invalid public task fields")
+    require(type(task) is dict and set(task) == set(ROW_FIELDS) | {"condition", "messages"}, "invalid public task fields")
     for field in ("prefix_digest", "plan_digest"):
         require_digest(task[field])
     require(all(type(task[k]) is str and task[k] for k in ("game_id", "boundary_id")), "missing task identity")
     observer_seat(task["observer"])
-    require(task["history"] in HISTORIES and task["output"] in OUTPUTS, "unknown Baseline condition")
+    require(task["condition"] in CONDITIONS, "unknown Baseline condition")
     payload = task["messages"]
     require(type(payload) is list and len(payload) == 2 and all(
         type(message) is dict and set(message) == {"role", "content"}

@@ -1,11 +1,11 @@
 """合成 Seal 验证、严格联结和游戏级统计。"""
 
-from itertools import product
 import json
 import math
 from pathlib import Path
 
 import pytest
+import torch
 
 from tests.tom.test_final_lifecycle import independent_test_case
 from tests.tom_llm.conftest import Replies
@@ -17,16 +17,52 @@ from werewolf.tom_llm.baseline_analysis import analyze_runs
 from werewolf.tom_llm.evaluation import compare
 from werewolf.tom_llm.experiment import row_keys
 from werewolf.tom_llm.live_runner import run_model
-from werewolf.tom_llm.prompt import HISTORIES, OUTPUTS
+from werewolf.tom_llm.prompt import CONDITIONS
 
 
 def test_report_checks_all_seals_before_supervision_and_publishes_game_macro(make_run, development, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from werewolf.tom import makto
+    from werewolf.tom_llm import baseline_analysis, deployment, experiment, multimodel
+
+    identity = final_evaluation.epoch35_model_identity()
+    source = {**experiment.source_identity(), "source_inventory_clean": True}
+    for module in (baseline_analysis, experiment, multimodel):
+        monkeypatch.setattr(module, "source_identity", lambda: source)
+    monkeypatch.setattr(deployment, "baseline_root", lambda path: tmp_path)
+    monkeypatch.setattr(baseline_analysis, "PRIMARY_COUNTS", (15, 15))
+
+    class MockEpoch35(torch.nn.Module):
+        graph = {"graph_digest": identity["graph_digest"]}
+        temporal = SimpleNamespace(artifact_digest=identity["temporal_artifact_digest"], day=range(12))
+        calls = 0
+
+        def forward(self, **_batch):
+            self.calls += 1
+            probs = torch.ones((1, 7, 7))
+            probs[0].fill_diagonal_(0.)
+            probs[0, 0, 2] = 2.
+            return (probs / probs.sum(-1, keepdim=True)).log()
+
+    # 共用项目真实 Plan tensorization，权重加载使用隔离替身。
+    from werewolf.tom.dataset import ExperimentCapacity
+    model = MockEpoch35().eval()
+    model.capacity = ExperimentCapacity(1024)
+    def load(checkpoint, temporal):
+        assert checkpoint == development.kwargs["checkpoint"] and temporal == "frozen-temporal"
+        return model
+    monkeypatch.setattr(makto, "load_epoch35_model", load)
     sealed = {}
-    for history, output in product(HISTORIES, OUTPUTS):
-        name = f"{history}-{output}"
-        run = make_run(name=name, history=history, output=output)
-        seal = run_model(run, Replies("bad json" if name == "raw-weight" else None))
+    for name in CONDITIONS:
+        run = make_run(condition=name)
+        replies = Replies("bad json" if name == "structured-non-thinking" else None,
+                          value=0 if name == "raw-thinking" else 1)
+        seal = run_model(run, replies)
         sealed[run.root] = seal.manifest_digest
+    smoke = make_run(condition="raw-thinking", smoke=True)
+    smoke_seal = run_model(smoke, Replies())
+    assert smoke_seal.manifest["scope"] == "smoke" and len(smoke.tasks) == 3
 
     original = Path.open
     gold = []
@@ -37,23 +73,54 @@ def test_report_checks_all_seals_before_supervision_and_publishes_game_macro(mak
         return original(path, *args, **kw)
     monkeypatch.setattr(Path, "open", track_open)
     destination = tmp_path / "analysis"
+    epoch = reference.predict_development_reference(
+        **development.kwargs, temporal="frozen-temporal", destination=tmp_path / "epoch35")
+    assert not gold and model.calls == 3
+    assert epoch.manifest["coverage"]["public_prediction_row_count"] == 21
+    assert epoch.manifest["coverage"]["public_alive_row_count"] == len(run.tasks)
+    kwargs = {**development.kwargs, "reference_path": epoch.path, "reference_digest": epoch.manifest_digest}
     bad = {**sealed, run.root: "0" * 64}
     with pytest.raises(ValueError, match="seal identity"):
-        analyze_runs(bad, destination, **development.kwargs)
+        analyze_runs(bad, destination, **kwargs)
+    with pytest.raises(ValueError, match="Epoch 35 Development Seal mismatch"):
+        analyze_runs(sealed, destination, **{**kwargs, "reference_digest": "0" * 64})
+    mixed = {root: value for root, value in sealed.items() if root.name != "raw-thinking"}
+    with pytest.raises(ValueError, match="smoke"):
+        analyze_runs({**mixed, smoke.root: smoke_seal.manifest_digest}, destination, **kwargs)
+    from tests.development_publication.test_development_publication import _republish
+    for field in ("temporal_artifact_digest", "checkpoint_digest", "selection"):
+        drift = _republish(epoch.path, tmp_path / field, manifest_updates={field: None})
+        with pytest.raises(ValueError, match="model/Selection/Source"):
+            analyze_runs(sealed, destination, **{**kwargs, "reference_path": drift.path,
+                                                "reference_digest": drift.manifest_digest})
+    rows = (epoch.path / "predictions.jsonl").read_bytes().splitlines()
+    first = json.loads(rows[0])
+    first["plan_digest"] = "0"*64
+    from werewolf.artifact_io import canonical_jsonl_bytes
+    drift = _republish(epoch.path, tmp_path / "plan", files={
+        "predictions.jsonl": canonical_jsonl_bytes([first, *map(json.loads, rows[1:])])})
+    with pytest.raises(ValueError, match="misaligned"):
+        analyze_runs(sealed, destination, **{**kwargs, "reference_path": drift.path,
+                                            "reference_digest": drift.manifest_digest})
     assert not gold and not destination.exists()
 
-    artifact = analyze_runs(sealed, destination, **development.kwargs)
+    artifact = analyze_runs(sealed, destination, **kwargs)
     report = json.loads((artifact.path / "analysis.json").read_bytes())
-    assert len(gold) == 4 and report["mode"] == "mock" and report["epoch35_unmixed"] is None
+    assert len(gold) == 6 and report["mode"] == "mock" and report["epoch35_unmixed"] is not None
     assert report["coverage"]["public_requests_per_condition"] == len(run.tasks)
     assert report["coverage"]["primary"] == report["system"]["row_count"] > 0
-    assert report["coverage"]["games"] == 2 and len(report["system"]["paired_left_minus_right"]) == 10
-    assert report["diagnostics"]["raw/weight"]["public"]["invalid"] == len(run.tasks)
-    assert report["system"]["cells"]["raw/weight"]["kl"] == report["system"]["cells"]["uniform"]["kl"]
-    assert report["legal_only"]["raw/weight"]["row_count"] == report["common_legal"]["row_count"] == 0
+    assert report["coverage"]["games"] == 3 and len(report["system"]["paired_left_minus_right"]) == 9
+    assert set(report["system"]["cells"]) == {*CONDITIONS, "epoch35", "uniform"}
+    assert report["diagnostics"]["structured-non-thinking"]["public"]["invalid"] == len(run.tasks)
+    assert report["system"]["cells"]["structured-non-thinking"]["kl"] == report["system"]["cells"]["uniform"]["kl"]
+    assert report["legal_only"]["raw-thinking"]["row_count"] == report["coverage"]["primary"]
+    assert report["positive_sum_only"]["raw-thinking"]["row_count"] == report["common_legal"]["row_count"] == 0
+    assert report["diagnostics"]["raw-thinking"]["nu"]["all_zero_rate"] == 1
+    delta = report["system"]["paired_left_minus_right"]["raw-thinking - epoch35"]
+    assert len(delta["by_game"]["kl"]) == 3
     assert report["bootstrap"]["replicates"] == 10000
-    with pytest.raises(ValueError, match="new Analysis"):
-        analyze_runs(sealed, destination, **development.kwargs)
+    with pytest.raises(ValueError, match="new destination"):
+        analyze_runs(sealed, destination, **kwargs)
 
 
 def test_shared_test_seal_check_and_selected_legal_population(independent_test_case, monkeypatch):
@@ -104,9 +171,9 @@ def test_game_macro_uniform_fallback_and_paired_nu_are_population_exact():
             for g, b in [("a", "1"), ("a", "2"), ("b", "1")]]
     gold = [{**key, "q": [0, 1, 0, 0, 0, 0, 0] if key["game_id"] == "a" else [0]+[1/6]*6}
             for key in keys]
-    valid = {"status": "valid", "failure_type": None, "raw_values": [1, 0, 0, 0, 0, 0],
+    valid = {"status": "valid_positive_sum", "failure_type": None, "raw_values": ["1", "0", "0", "0", "0", "0"],
              "probability": [0, 1, 0, 0, 0, 0, 0]}
-    invalid = {"status": "invalid", "failure_type": "all_zero_weight", "raw_values": [0]*6, "probability": None}
+    invalid = {"status": "invalid", "failure_type": "invalid_json", "raw_values": None, "probability": None}
     a = [{**key, "prediction": p} for key, p in zip(keys, [valid, invalid, valid], strict=True)]
     b = [{**key, "prediction": valid} for key in keys]
     result = compare(gold, {"A": a, "B": b}, ["b", "a"])
@@ -117,7 +184,7 @@ def test_game_macro_uniform_fallback_and_paired_nu_are_population_exact():
     assert system["cells"]["A"]["nu_row_count"] == 2 and system["nu_games"] == ["a"]
     assert result["common_legal"]["row_count"] == 2
     assert system["paired_left_minus_right"]["A - B"]["kl"]["point"] > 0
-    assert result["diagnostics"]["A"]["primary"]["raw_zero_rows"] == 2
+    assert result["diagnostics"]["A"]["primary"]["positive_sum_raw_zero_rows"] == 2
     with pytest.raises(ValueError, match="coverage"):
         compare(gold, {"A": a[1:]}, ["a", "b"])
     with pytest.raises(ValueError, match="coverage"):

@@ -58,7 +58,7 @@ def _independent_test_bundles(split_path, collection):
     return binding, [open_split_game_bundle(collection, split.plan, member) for member in members]
 
 
-def _independent_test_model():
+def epoch35_model_identity():
     from werewolf.tom.makto import EPOCH35_DIGEST
     from werewolf.tom.qwen3_large import graph_identity
 
@@ -79,55 +79,64 @@ def _test_output_path(destination, collection):
     return path
 
 
-def _test_row_identity(game_id, boundary_id, alive, plan, observer):
+def _epoch35_row_identity(game_id, boundary_id, alive, plan, observer):
     return {"game_id": game_id, "boundary_id": boundary_id, "prefix_digest": plan.prefix_digest,
             "plan_digest": plan.plan_digest, "observer": observer, "observer_alive": PLAYER_IDS[observer] in alive}
 
 
-def _test_coverage(binding, pre_count, rows):
+def epoch35_prediction_coverage(binding, pre_count, rows):
     return {"game_count": len(binding["game_bundles"]), "pre_count": pre_count,
             "public_prediction_row_count": len(rows),
             "public_alive_row_count": sum(r["observer_alive"] for r in rows)}
 
 
-def predict_independent_test(split_path, collection, checkpoint, temporal, destination, *, device="cpu"):
-    """用公开 PRE 生成完整七席预测，成功后一次性封存。"""
+def predict_epoch35_public_rows(public_games, checkpoint, temporal, identity, *, device, forward_seconds=None):
+    """共用公开 PRE 前向。每个 Plan 一次模型调用并返回七席。"""
     from werewolf.tom.makto import load_epoch35_model
 
-    destination = _test_output_path(destination, collection)
-    source = attest_source()
-    binding, bundles = _independent_test_bundles(split_path, collection)
-    identity = _independent_test_model()
     model = load_epoch35_model(checkpoint, temporal)
     if (model.graph["graph_digest"] != identity["graph_digest"]
             or model.temporal.artifact_digest != identity["temporal_artifact_digest"]):
-        raise ArtifactValidationError("Independent Test requires the frozen Epoch 35 graph and Temporal")
+        raise ArtifactValidationError("Epoch 35 public prediction requires the frozen graph and Temporal")
 
     plans = []
-    for bundle in bundles:
-        for prefix in read_bundle_pre_prefixes(bundle):
+    for _, prefixes in public_games:
+        for prefix in prefixes:
             plan = plan_structured_history(prefix)
             if plan.token_count > model.capacity.max_seq_len:
-                raise ValueError(f"Independent Test PRE exceeds model capacity: {prefix.game_id}/{prefix.boundary_id}")
+                raise ValueError(f"Epoch 35 PRE exceeds model capacity: {prefix.game_id}/{prefix.boundary_id}")
             if prefix.maximum_public_day >= len(model.temporal.day):
-                raise ValueError(f"Independent Test PRE exceeds frozen Temporal: {prefix.game_id}/{prefix.boundary_id}")
+                raise ValueError(f"Epoch 35 PRE exceeds frozen Temporal: {prefix.game_id}/{prefix.boundary_id}")
             plans.append((prefix.game_id, prefix.boundary_id, prefix.alive_observer_ids, plan))
 
     model.to(device)
     rows = []
     for game_id, boundary_id, alive, plan in plans:
-        probabilities, logs = predict_structured_observers(plan, model, device)
+        timing = {} if forward_seconds is None else {"record_forward": forward_seconds.append}
+        probabilities, logs = predict_structured_observers(plan, model, device, **timing)
         for observer in range(len(PLAYER_IDS)):
-            rows.append({**_test_row_identity(game_id, boundary_id, alive, plan, observer),
+            rows.append({**_epoch35_row_identity(game_id, boundary_id, alive, plan, observer),
                          "probability": probabilities[observer], "non_self_log_probability": logs[observer]})
-    coverage = _test_coverage(binding, len(plans), rows)
+    return rows, len(plans)
+
+
+def predict_independent_test(split_path, collection, checkpoint, temporal, destination, *, device="cpu"):
+    """用公开 PRE 生成完整七席预测，成功后一次性封存。"""
+    destination = _test_output_path(destination, collection)
+    source = attest_source()
+    binding, bundles = _independent_test_bundles(split_path, collection)
+    identity = epoch35_model_identity()
+    rows, pre_count = predict_epoch35_public_rows(
+        ((bundle, read_bundle_pre_prefixes(bundle)) for bundle in bundles),
+        checkpoint, temporal, identity, device=device)
+    coverage = epoch35_prediction_coverage(binding, pre_count, rows)
     return publish_artifact(destination, manifest_fields={
         "artifact_type": TEST_PREDICTIONS, "schema_version": TEST_SCHEMA, **binding, **identity,
         "source": source, "device": device, "coverage": coverage,
     }, files={"predictions.jsonl": canonical_jsonl_bytes(rows)})
 
 
-def _align_independent_test_predictions(prediction, bundles):
+def align_epoch35_public_predictions(prediction, public_games):
     """在读取第一条监督前检查整个预测封存及其公开人口。"""
     from werewolf.tom_llm.common import valid_distribution
 
@@ -137,13 +146,12 @@ def _align_independent_test_predictions(prediction, bundles):
         raise ArtifactValidationError("Independent Test predictions must be canonical JSONL")
     ordered_rows = iter(rows)
     inputs = []
-    for bundle in bundles:
-        prefixes = read_bundle_pre_prefixes(bundle)
+    for bundle, prefixes in public_games:
         game_rows = []
         for prefix in prefixes:
             plan = plan_structured_history(prefix)
             for observer in range(len(PLAYER_IDS)):
-                identity = _test_row_identity(prefix.game_id, prefix.boundary_id, prefix.alive_observer_ids, plan, observer)
+                identity = _epoch35_row_identity(prefix.game_id, prefix.boundary_id, prefix.alive_observer_ids, plan, observer)
                 row = next(ordered_rows, None)
                 if (not isinstance(row, dict) or set(row) != set(identity) | PROBABILITY_FIELDS
                         or type(row["observer_alive"]) is not bool
@@ -155,7 +163,7 @@ def _align_independent_test_predictions(prediction, bundles):
     pre_count = sum(len(pres) for _, pres, _ in inputs)
     if len(rows) != pre_count * len(PLAYER_IDS):
         raise ArtifactValidationError("extra Independent Test prediction rows")
-    coverage = _test_coverage(prediction.manifest, pre_count, rows)
+    coverage = epoch35_prediction_coverage(prediction.manifest, pre_count, rows)
     if coverage != prediction.manifest["coverage"]:
         raise ArtifactValidationError("Independent Test prediction coverage mismatch")
     return inputs, coverage
@@ -168,10 +176,11 @@ def open_independent_test_predictions(split_path, collection, predictions, expec
     if prediction.manifest_digest != expected_prediction_digest or set(prediction.manifest["file_table"]) != {"predictions.jsonl"}:
         raise ArtifactValidationError("Independent Test prediction Seal mismatch")
     binding, bundles = _independent_test_bundles(split_path, collection)
-    identity = _independent_test_model()
+    identity = epoch35_model_identity()
     if any(prediction.manifest[k] != v for k, v in {**binding, **identity}.items()):
         raise ArtifactValidationError("Independent Test prediction model or Split binding mismatch")
-    inputs, coverage = _align_independent_test_predictions(prediction, bundles)
+    inputs, coverage = align_epoch35_public_predictions(
+        prediction, ((bundle, read_bundle_pre_prefixes(bundle)) for bundle in bundles))
     return prediction, binding, identity, inputs, coverage
 
 

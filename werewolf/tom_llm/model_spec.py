@@ -2,12 +2,11 @@
 
 from dataclasses import dataclass, field
 from copy import deepcopy
-from hashlib import sha256
 from pathlib import Path
 
-from werewolf.artifact_io import sha256_bytes,canonical_json_bytes
+from werewolf.artifact_io import sha256_bytes
 from werewolf.tom_llm.common import digest, require, strict_json
-from werewolf.tom_llm.prompt import schema
+from werewolf.tom_llm.prompt import CONDITIONS, schema
 from werewolf.tom_llm.task import validate_task
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -60,16 +59,32 @@ def template_bytes(spec, *, row=None, model_directory=None):
     return raw
 
 
-def wire(request, spec):
+def execution_settings(spec, condition):
+    """此轮固定解码与候选预算。生成种子独立封存于 decoding。"""
+    require(spec.key == BASELINE_MODEL and condition in CONDITIONS, "unknown Baseline condition/model")
+    _, thinking = CONDITIONS[condition]
+    row = spec.record()
+    return {"context_length": row["context_length"],
+            "decoding": {**row["decoding"], "max_tokens": 2048 if thinking else row["decoding"]["max_tokens"]},
+            "chat_template_kwargs": {**row["chat_template"]["kwargs"], "enable_thinking": thinking},
+            "reasoning_parser": "qwen3" if thinking else None, "include_reasoning": thinking,
+            "http_timeout_seconds": 120}
+
+
+def input_limit(execution):
+    return execution["context_length"] - execution["decoding"]["max_tokens"]
+
+
+def wire(request, spec, execution):
     validate_task(request)
     row = spec.record()
-    d = row["decoding"]
-    extra = {"chat_template_kwargs": dict(row["chat_template"]["kwargs"]), "top_k": d["top_k"], "min_p": d["min_p"]}
+    d = execution["decoding"]
+    extra = {"chat_template_kwargs": execution["chat_template_kwargs"],
+             "include_reasoning": execution["include_reasoning"], "top_k": d["top_k"], "min_p": d["min_p"]}
     return {"model": row["model"], "messages": request["messages"], "temperature": d["temperature"],
             "top_p": d["top_p"], "n": d["n"], "max_tokens": d["max_tokens"], "seed": d["seed"],
             "response_format": {"type": "json_schema", "json_schema": {
-                "name": "suspicion_" + request["output"], "strict": True,
-                "schema": schema(request["observer"], request["output"])}},
+                "name": "bounded_suspicion_weights", "strict": True, "schema": schema(request["observer"])}},
             "extra_body": extra}
 
 
@@ -100,28 +115,20 @@ def load_cpu_tokenizer(spec, directory):
     return tokenizer
 
 
-def check_cpu_parity(requests, spec, model_directory):
+def check_cpu_parity(requests, spec, model_directory, execution):
     """使用已登记模型目录的原生 Tokenizer；不加载权重、不截断上下文。"""
     from transformers import AutoTokenizer
 
-    row = spec.record()
     tokenizer = AutoTokenizer.from_pretrained(model_directory, local_files_only=True, trust_remote_code=False)
     template = template_bytes(spec, model_directory=model_directory).decode("utf-8")
     require(tokenizer.get_chat_template() == template, "native CPU and serving chat templates differ")
-    kwargs = {"add_generation_prompt": True, **row["chat_template"]["kwargs"]}
-    limit = row["context_length"] - row["decoding"]["max_tokens"]
-    counts = []
-    ids_hash = sha256(b"[")
+    kwargs = {"add_generation_prompt": True, **execution["chat_template_kwargs"]}
+    limit = input_limit(execution)
+    rows = []
     for request in requests:
         text = tokenizer.apply_chat_template(request["messages"], tokenize=False, **kwargs)
         ids = tokenizer.apply_chat_template(request["messages"], tokenize=True, return_dict=False, **kwargs)
         require(ids == tokenizer.encode(text, add_special_tokens=False), "native template token IDs differ")
         require(0 < len(ids) <= limit, f"complete PRE exceeds context ({len(ids)} > {limit}); no truncation")
-        if counts:
-            ids_hash.update(b",")
-        ids_hash.update(canonical_json_bytes(ids))
-        counts.append(len(ids))
-    ids_hash.update(b"]")
-    return {"status": "CPU_PARITY_PASS", "model_spec_digest": spec.digest,
-            "input_ids_sequence_digest": ids_hash.hexdigest(), "input_token_counts": counts,
-            "request_count": len(counts), "maximum_input_tokens": max(counts), "input_tokens_total": sum(counts)}
+        rows.append((len(ids), digest(ids)))
+    return rows

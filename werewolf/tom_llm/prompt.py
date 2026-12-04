@@ -7,24 +7,35 @@ from werewolf.canonical_collection.public_history import PLAYER_IDS
 from werewolf.tom_llm.common import observer_seat, require
 
 ASSETS = Path(__file__).with_name("assets")
-HISTORIES = ("structured", "raw")
-OUTPUTS = {"probability": "probabilities", "weight": "weights"}
+CONDITIONS = {
+    "raw-non-thinking": ("raw", False),
+    "raw-thinking": ("raw", True),
+    "structured-non-thinking": ("structured", False),
+}
+
+ACTION_DICTIONARY = (
+    "V1 动作词典：point_as_werewolf、point_as_non_werewolf、point_as_villager、point_as_seer、"
+    "point_as_witch 表示指认目标角色；check_as_non_werewolf、check_as_werewolf 表示声称查验结果；"
+    "support、oppose 表示支持和反对；save、poison 表示声称救人和毒人；"
+    "vote_intent、abstain_intent、no_commitment 表示投票意向、弃票意向和不承诺。"
+)
 
 
-def schema(observer, output):
+def target_seats(observer):
     observer_seat(observer)
-    seats = [player for i, player in enumerate(PLAYER_IDS) if i != observer]
-    number = {"type": "number", "minimum": 0}
-    if output == "probability":
-        number["maximum"] = 1
-    field = OUTPUTS[output]
-    return {"type": "object", "additionalProperties": False, "required": [field],
-            "properties": {field: {"type": "object", "additionalProperties": False,
-                                   "required": seats, "properties": {s: number for s in seats}}}}
+    return [player for i, player in enumerate(PLAYER_IDS) if i != observer]
+
+
+def schema(observer):
+    seats = target_seats(observer)
+    number = {"type": "number", "minimum": 0, "maximum": 100}
+    return {"type": "object", "additionalProperties": False, "required": ["weights"],
+            "properties": {"weights": {"type": "object", "additionalProperties": False,
+                                       "required": seats, "properties": {s: number for s in seats}}}}
 
 
 def public_history(prefix, plan, history):
-    require(history in HISTORIES, "unknown public history")
+    require(history in ("structured", "raw"), "unknown public history")
     actions = {}
     if history == "structured":
         for token in plan.tokens:
@@ -42,12 +53,11 @@ def public_history(prefix, plan, history):
     return canonical_json_bytes(events).decode("utf-8")
 
 
-def messages(system, public, alive, observer, output):
-    rule = ("六值在 0 到 1 之间且总和为一。" if output == "probability" else
-            "六值均非负，至少一个大于零。程序会归一化相对权重，不要求总和为一。")
-    example = {seat: (.166667 if output == "probability" else 1)
-               for seat in schema(observer, output)["properties"][OUTPUTS[output]]["required"]}
-    format_example = canonical_json_bytes({OUTPUTS[output]: example}).decode("utf-8")
+def messages(system, public, alive, observer, history):
+    if history == "structured":
+        system = system.rstrip() + "\n\n" + ACTION_DICTIONARY
+    seats = ", ".join(target_seats(observer))
     user = (f"观察者：{PLAYER_IDS[observer]}\n公开存活席：{', '.join(alive)}\n"
-            f"公开事件 JSON：\n{public}\n\n{rule}\n只输出这一结构的 JSON（数值仅为格式示例）：{format_example}")
+            f"公开事件 JSON：\n{public}\n\n"
+            f"根键 weights 必须恰好包含以下六个键：{seats}。")
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]

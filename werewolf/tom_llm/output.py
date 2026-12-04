@@ -1,80 +1,93 @@
-"""执行只记录模型输出，均匀替代和平滑由离线评价处理。"""
+"""BW100 数值与状态校验。原始回包仍由 Journal 保存。"""
 
+from decimal import Context, Decimal, InvalidOperation, localcontext
 import math
 
-from werewolf.canonical_collection.public_history import PLAYER_IDS
 from werewolf.tom_llm.common import observer_seat, require, strict_json
-from werewolf.tom_llm.prompt import OUTPUTS
+from werewolf.tom_llm.prompt import target_seats
 
 EPSILON = 1e-6
-SUM_TOLERANCE = .001
+POSITIVE = "valid_positive_sum"
+ZERO = "valid_all_zero"
+INVALID = "invalid"
 
 
-def _finite(value):
-    try:
-        return type(value) in (int, float) and math.isfinite(value)
-    except OverflowError:
-        return False
-
-
-def _normalize(values, task):
-    if any(value < 0 for value in values):
-        return None, "negative_value"
-    if task["output"] == "probability":
-        if any(value > 1 for value in values):
-            return None, "invalid_probability"
-        total = math.fsum(values)
-        if abs(total - 1) > SUM_TOLERANCE + 2 * math.ulp(1.):
-            return None, "invalid_sum"
+def _prediction(values, observer):
+    raw = [str(v) for v in values]
+    if any(not 0 <= v <= 100 for v in values):
+        return {"status": INVALID, "failure_type": "out_of_range", "raw_values": raw, "probability": None}
+    maximum = max(values)
+    if maximum == 0:
+        probability = [1/6] * 6
     else:
-        maximum = max(values)
-        if maximum == 0:
-            return None, "all_zero_weight"
-        values = [value / maximum for value in values]
-        total = math.fsum(values)
-    p = [value / total for value in values]
-    p.insert(observer_seat(task["observer"]), 0.)
-    return p, None
+        # 比例转换在尺度缩放后进行，极小的正权重仍属于正和状态。
+        with localcontext(Context(prec=34)):
+            scaled = [float(v / maximum) for v in values]
+        total = math.fsum(scaled)
+        probability = [v / total for v in scaled]
+    probability.insert(observer_seat(observer), 0.)
+    return {"status": POSITIVE if maximum else ZERO, "failure_type": None,
+            "raw_values": raw, "probability": probability}
+
+
+_NO_NUMBERS = {"length", "invalid_finish", "empty_or_refusal", "invalid_json",
+               "invalid_seats_or_fields", "nonfinite_or_nonnumeric"}
 
 
 def parse_task_output(content, task, *, finish_reason):
-    def result(failure, raw=None, p=None):
-        return {"status": "invalid" if failure else "valid", "failure_type": failure,
-                "raw_values": raw, "probability": p}
+    def invalid(reason):
+        return {"status": INVALID, "failure_type": reason, "raw_values": None, "probability": None}
 
     if finish_reason != "stop":
-        return result("length" if finish_reason == "length" else "invalid_finish")
-    if content is None or content == "":
-        return result("empty_or_refusal")
+        return invalid("length" if finish_reason == "length" else "invalid_finish")
+    if content is None or isinstance(content, str) and not content.strip():
+        return invalid("empty_or_refusal")
     if type(content) is not str:
-        return result("invalid_json")
+        return invalid("invalid_json")
     try:
-        value = strict_json(content)
+        value = strict_json(content, number=Decimal, nonfinite=Decimal)
+    except InvalidOperation:
+        return invalid("nonfinite_or_nonnumeric")
     except ValueError:
-        return result("invalid_json")
-    field = OUTPUTS[task["output"]]
-    seats = [player for i, player in enumerate(PLAYER_IDS) if i != task["observer"]]
-    if (type(value) is not dict or set(value) != {field}
-            or type(value[field]) is not dict or set(value[field]) != set(seats)):
-        return result("invalid_seats_or_fields")
-    raw = [value[field][seat] for seat in seats]
-    if not all(_finite(v) for v in raw):
-        return result("nonfinite_or_nonnumeric")
-    p, failure = _normalize(raw, task)
-    return result(failure, raw, p)
+        return invalid("invalid_json")
+    seats = target_seats(task["observer"])
+    if (type(value) is not dict or set(value) != {"weights"}
+            or type(value["weights"]) is not dict or set(value["weights"]) != set(seats)):
+        return invalid("invalid_seats_or_fields")
+    values = [value["weights"][seat] for seat in seats]
+    if not all(type(v) is Decimal and v.is_finite() for v in values):
+        return invalid("nonfinite_or_nonnumeric")
+    return _prediction(values, task["observer"])
 
 
 def validate_prediction(record, task):
     require(set(record) == {"status", "failure_type", "raw_values", "probability"}, "invalid prediction record")
     raw = record["raw_values"]
     if raw is None:
-        require(record["probability"] is None and record["status"] == "invalid"
-                and record["failure_type"] in {
-                    "length", "invalid_finish", "empty_or_refusal", "invalid_json",
-                    "invalid_seats_or_fields", "nonfinite_or_nonnumeric",
-                }, "invalid response without numeric values")
-    else:
-        require(type(raw) is list and len(raw) == 6 and all(_finite(v) for v in raw), "invalid raw values")
-        p, failure = _normalize(raw, task)
-        require(p == record["probability"] and failure == record["failure_type"]
-                and record["status"] == ("invalid" if failure else "valid"), "prediction normalization drift")
+        require(record["status"] == INVALID and record["probability"] is None
+                and record["failure_type"] in _NO_NUMBERS, "invalid response without numeric values")
+        return
+    require(type(raw) is list and len(raw) == 6 and all(type(v) is str for v in raw), "invalid raw values")
+    try:
+        values = [Decimal(v) for v in raw]
+    except InvalidOperation as error:
+        raise ValueError("invalid recorded decimal") from error
+    require(all(v.is_finite() for v in values) and _prediction(values, task["observer"]) == record,
+            "prediction normalization drift")
+
+
+def output_counts(predictions):
+    counts = {status: 0 for status in (POSITIVE, ZERO, INVALID)}
+    failures = {}
+    for pred in predictions:
+        status = pred["status"]
+        counts[status] += 1
+        if status == INVALID:
+            reason = pred["failure_type"]
+            failures[reason] = failures.get(reason, 0) + 1
+    n = sum(counts.values())
+    pos, zero, invalid = counts[POSITIVE], counts[ZERO], counts[INVALID]
+    return {"received": n, "positive_sum": pos, "all_zero": zero, "invalid": invalid,
+            "schema_range_valid_rate": (pos + zero)/n if n else None,
+            "positive_sum_rate": pos/n if n else None, "all_zero_rate": zero/n if n else None,
+            "other_failure_rate": invalid/n if n else None, "invalid_by_reason": failures}

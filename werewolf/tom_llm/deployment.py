@@ -50,7 +50,7 @@ def service_environment(spec, *, root, environment_prefix, cache_base, gpu_uuid=
     return variables
 
 
-def profile(spec, *, root, model_directory, environment_prefix, gpu_uuid, cache_base=None):
+def profile(spec, *, root, model_directory, environment_prefix, gpu_uuid, cache_base=None, execution=None):
     root = safe_path(root)
     if cache_base is None:
         base = baseline_root(root)
@@ -76,6 +76,14 @@ def profile(spec, *, root, model_directory, environment_prefix, gpu_uuid, cache_
     if spec.key == BASELINE_MODEL:
         options.update({"language-model-only": True, "enforce-eager": True,
                         "generation-config": "vllm", "seed": row["decoding"]["seed"]})
+    if execution is not None:
+        require(spec.key == BASELINE_MODEL, "execution settings are for the Baseline model")
+        options["max-model-len"] = execution["context_length"]
+        options["seed"] = execution["decoding"]["seed"]
+        if execution["reasoning_parser"]:
+            # 顶层 parser 同时配置 OpenAI 响应和引擎推理逻辑。
+            options["reasoning-parser"] = execution["reasoning_parser"]
+            options["structured-outputs-config"]["enable_in_reasoning"] = False
     return {'root':str(root),'environment_prefix':str(prefix),'gpu_uuid':gpu_uuid,
             'argv_options':options,'environment':variables,'cache_root':str(base/'runtime-cache'/spec.key),
             'ipc_root':variables['VLLM_RPC_BASE_PATH']}

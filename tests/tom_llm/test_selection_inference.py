@@ -19,7 +19,7 @@ def test_whole_game_sampling_has_fixed_seed_order_and_population():
 def test_only_checkpoint_validation_games_qualify(development, monkeypatch):
     path = development.split.artifact.path
     _, dev = selection.open_selection(path, checkpoint="manifest-only")
-    chosen = selection.select_games(development.validation, scope="development", seed=1729, count=2)
+    chosen = selection.select_games(development.validation, scope="development", seed=1729, count=3)
     assert list(dev["game_bundles"]) == chosen
     monkeypatch.setattr(selection, "TEST_SIZE", 1)
     monkeypatch.setattr(selection, "TEST_COUNT", 1)

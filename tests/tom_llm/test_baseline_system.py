@@ -7,21 +7,23 @@ import threading
 import pytest
 
 from tests.tom_llm.conftest import Replies
-from werewolf.artifact_io import canonical_json_bytes
+from werewolf.artifact_io import canonical_json_bytes, canonical_jsonl_bytes, sha256_bytes
 from werewolf.tom_llm.common import digest
 from werewolf.tom_llm.experiment import open_run
-from werewolf.tom_llm.live_runner import Journal,HttpTransport,run_model,read_predictions,run_lock,status
+from werewolf.tom_llm.live_runner import (
+    HttpTransport, Journal, read_predictions, recover_received, run_lock, run_model, seal_run, status,
+)
 from werewolf.tom_llm.provider_semantics import NotExecuted,OutcomeUnknown
 
 
-@pytest.mark.parametrize(('history', 'output'), (('structured', 'probability'), ('raw', 'weight')))
-def test_two_history_and_output_conditions_share_runner_and_seal(make_run, history, output):
-    run = make_run(history=history, output=output)
+@pytest.mark.parametrize("condition", ["structured-non-thinking", "raw-non-thinking", "raw-thinking"])
+def test_three_conditions_share_runner_and_seal(make_run, condition):
+    run = make_run(condition=condition)
     replies = Replies()
     seal = run_model(run,replies)
     _,rows = read_predictions(run,seal.manifest_digest)
     assert [task for _,task in replies.calls]==run.record['task_digests']
-    assert len(rows)==run.record['request_count'] and all(r['prediction']['status']=='valid' for r in rows)
+    assert len(rows)==run.record['request_count'] and all(r['prediction']['status']=='valid_positive_sum' for r in rows)
     assert {p.parent.name for p in run.root.rglob('manifest.json')}=={'contract','seal'}
     assert Journal(open_run(run.root)).summary()['completed_requests']==len(rows)
     assert status(open_run(run.root,with_tasks=False))['seal_present']
@@ -35,7 +37,7 @@ def test_invalid_outputs_count_without_retry_or_dropping(make_run,content):
     run_model(run,replies)
     _,rows = read_predictions(run)
     assert len(replies.calls)==len(run.tasks)==len(rows)
-    assert any(r['prediction']['status']!='valid' for r in rows)
+    assert any(r['prediction']['status']=='invalid' for r in rows)
     assert all(r['prediction']['probability'] is None for r in rows)
 
 
@@ -60,7 +62,7 @@ def test_unknown_or_interrupted_dispatch_never_resends(make_run,failure):
     replies = Replies(failure=OutcomeUnknown('HTTP500'))
     if failure=='dispatched':
         from werewolf.tom_llm.model_spec import wire
-        Journal(run).append('dispatch',{'wire_digest':digest(wire(run.tasks[0],run.spec))})
+        Journal(run).append('dispatch',{'wire_digest':digest(wire(run.tasks[0],run.spec,run.record['execution']))})
     else:
         if failure=='interrupt':
             replies.failure = KeyboardInterrupt()
@@ -162,7 +164,7 @@ def test_loopback_real_http_wire_uses_same_runner_no_retry(make_run,guarded):
     for path,request,task_id in seen:
         assert path=='/v1/chat/completions' and task_id in run.record['task_digests']
         assert 'extra_body' not in request and request['top_k']==-1
-        assert 'uniqueItems' not in request['response_format']['json_schema']['schema']['properties']['probabilities']
+        assert 'uniqueItems' not in request['response_format']['json_schema']['schema']['properties']['weights']
     read_predictions(run)
 
 
@@ -324,3 +326,128 @@ def test_log_dispatch_is_durable_before_send(make_run,monkeypatch):
             raise OutcomeUnknown('stop')
     with pytest.raises(OutcomeUnknown):
         run_model(run,StopAfterDispatch())
+
+
+def test_thinking_uses_final_content_and_records_only_native_usage(make_run):
+    run = make_run(condition="raw-thinking")
+    class ThinkingReply(Replies):
+        def send(self, request, task_id):
+            response = json.loads(super().send(request, task_id))
+            assert request["extra_body"]["include_reasoning"] and request["max_tokens"] == 2048
+            response["choices"][0]["message"]["reasoning"] = "模拟推理文本，不是 JSON。"
+            response["usage"]["completion_tokens_details"] = {"reasoning_tokens": 7}
+            return json.dumps(response)
+    seal = run_model(run, ThinkingReply(value=0))
+    _, rows = read_predictions(run, seal.manifest_digest)
+    assert all(r["prediction"]["status"] == "valid_all_zero" for r in rows)
+    assert all(r["usage"]["reasoning_tokens_native"] == 7 and "answer_tokens_native" not in r["usage"] for r in rows)
+    event = json.loads((run.root/"requests.jsonl").read_bytes().splitlines()[1])
+    raw = json.loads(event["payload"]["body"])
+    assert raw["choices"][0]["message"]["reasoning"] == "模拟推理文本，不是 JSON。"
+
+
+@pytest.mark.parametrize("fault", [
+    "outer_json", "wrong_model", "usage", "empty_message_and_no_finish", "user_role",
+    "missing_role", "missing_finish", "null_finish", "numeric_finish", "nontext_content", "nontext_refusal",
+])
+def test_unaccepted_responses_do_not_count_or_resend(make_run, fault):
+    run = make_run()
+    class BadReply(Replies):
+        def send(self, request, task_id):
+            response = json.loads(super().send(request, task_id))
+            choice = response["choices"][0]
+            if fault == "outer_json":
+                self.raw = "broken envelope"
+                return self.raw
+            if fault == "wrong_model":
+                response["model"] = "different-model"
+            elif fault == "usage":
+                response["usage"]["total_tokens"] += 1
+            elif fault == "empty_message_and_no_finish":
+                choice["message"] = {}
+                del choice["finish_reason"]
+            elif fault == "user_role":
+                choice["message"]["role"] = "user"
+            elif fault == "missing_role":
+                del choice["message"]["role"]
+            elif fault == "missing_finish":
+                del choice["finish_reason"]
+            elif fault == "null_finish":
+                choice["finish_reason"] = None
+            elif fault == "numeric_finish":
+                choice["finish_reason"] = 7
+            elif fault == "nontext_content":
+                choice["message"]["content"] = ["not response text"]
+            elif fault == "nontext_refusal":
+                choice["message"]["refusal"] = {"reason": "not refusal text"}
+            self.raw = json.dumps(response)
+            return self.raw
+    transport = BadReply()
+    with pytest.raises(ValueError):
+        run_model(run, transport)
+    s = status(open_run(run.root, with_tasks=False))
+    assert s["received"] == s["invalid"] == 0
+    assert s["state"] == "received" and s["transport_outcomes"]["raw_receipts"] == 1
+    reopened = open_run(run.root)
+    journal = Journal(reopened)
+    saved = journal.path.read_bytes()
+    receipt = json.loads(saved.splitlines()[-1])
+    assert receipt["kind"] == "received" and receipt["payload"]["body"] == transport.raw
+    assert journal.rows == []
+    with pytest.raises(ValueError):
+        recover_received(reopened, journal)
+    with pytest.raises(ValueError):
+        run_model(reopened, transport, resume=True)
+    with pytest.raises(ValueError, match="incomplete Run"):
+        seal_run(reopened, journal)
+    assert journal.path.read_bytes() == saved
+    assert len(transport.calls) == 1 and not (run.root/"seal").exists()
+
+
+@pytest.mark.parametrize(("finish_reason", "message_fields", "failure"), [
+    ("length", {"content": "{"}, "length"),
+    ("stop", {"refusal": "declined"}, "empty_or_refusal"),
+    ("stop", {"content": None}, "empty_or_refusal"),
+    ("tool_calls", {"content": None}, "invalid_finish"),
+])
+def test_assistant_model_failures_still_count_as_received(make_run, finish_reason, message_fields, failure):
+    run = make_run()
+
+    class ModelFailure(Replies):
+        def send(self, request, task_id):
+            response = json.loads(super().send(request, task_id))
+            response["choices"][0].update(finish_reason=finish_reason,
+                                          message={"role": "assistant", **message_fields})
+            return json.dumps(response)
+
+    transport = ModelFailure()
+    seal = run_model(run, transport)
+    _, rows = read_predictions(open_run(run.root), seal.manifest_digest)
+    summary = seal.manifest["summary"]
+    assert summary["received"] == summary["invalid"] == len(run.tasks) == len(transport.calls)
+    assert all(row["prediction"]["failure_type"] == failure and row["prediction"]["probability"] is None
+               for row in rows)
+
+
+def test_seal_replay_rejects_wrong_assistant_role_even_with_rehashed_evidence(make_run):
+    run = make_run()
+    seal = run_model(run, Replies())
+    journal_path = run.root / "requests.jsonl"
+    events = [json.loads(line) for line in journal_path.read_bytes().splitlines()]
+    body = json.loads(events[1]["payload"]["body"])
+    body["choices"][0]["message"]["role"] = "user"
+    events[1]["payload"]["body"] = json.dumps(body)
+    for before, event in zip(events, events[1:]):
+        event["previous"] = before["event_digest"]
+        del event["event_digest"]
+        event["event_digest"] = digest(event)
+    rewritten = canonical_jsonl_bytes(events)
+    journal_path.write_bytes(rewritten)
+    manifest = dict(seal.manifest)
+    del manifest["manifest_digest"]
+    manifest["journal_sha256"] = sha256_bytes(rewritten)
+    manifest["manifest_digest"] = digest(manifest)
+    (seal.path / "manifest.json").write_bytes(canonical_json_bytes(manifest))
+
+    with pytest.raises(ValueError, match="assistant"):
+        read_predictions(open_run(run.root), manifest["manifest_digest"])
