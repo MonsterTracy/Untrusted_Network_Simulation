@@ -28,7 +28,7 @@ console entry is `uns=werewolf.cli:main`. The module command
 | Responsibility | Representative implementation and usage boundary |
 | --- | --- |
 | Collection and service operation | [collect_games.py](../scripts/collect_games.py) freezes inputs and coordinates the existing `uns collect` path. [Read-only inspection](../scripts/inspect_canonical_collection_readonly.py) examines collection metadata. [start_vllm.sh](../scripts/start_vllm.sh) activates the registered serving environment and execs the deployment YAML; its server paths are not portable installation defaults. See [data operations](research/data-acquisition-preprocessing.md) and [deployment](server-execution.md#local-qwen-service). |
-| Current ToM assets | The [5,800-game Release and Epoch 35](research-overview.md#current-research-assets) navigation identifies the published model, Independent Test evaluation and paired Gameplay. |
+| Current ToM assets | The [5,800-game Release and Epoch 35](research-overview.md#current-research-assets) navigation identifies the published model, Independent Test evaluation, paired Gameplay and the separate candidate population for downstream development. |
 | Historical ToM and DTRS tools | [Final Fit](qwen3-final-fit.md) and [D2/D3 studies](research-overview.md#historical-research-assets) use their archived sources. [Capsule compilation](../scripts/build_final_tom_capsule.py) retains the applicable model and input contracts. See [archive recovery](research-overview.md#historical-research-assets) before using retired inputs. |
 | Phase-2 research and reproduction | Mapper training and standalone Pilot campaigns use their frozen Git Sources. The [Gameplay campaign](../scripts/phase2_gameplay_campaign.py) retains source and artifact checks, including the [Smoke source](../scripts/run_phase2_language_smoke.py). The [Phase-2 navigation](research/phase2-current-status.md) identifies archived inputs and the separate Pilot and Gameplay endpoints. |
 | Historical statistics | [Historical OOF Reference](../werewolf/tom_llm/reference.py) and [Gameplay analysis](../scripts/analyze_tom_gameplay_ablation.py) read distinct evidence and do not imply interchangeable populations or outcomes. |
@@ -60,10 +60,9 @@ provide model weights, Publications, sealed predictions or external services.
 Formal tools require their actual pinned inputs and execution Source. Historical
 documents retain their own dates and do not authorize a new run on current HEAD.
 
-`find_packages()` currently includes `scripts` and some `tests` packages as well
-as `werewolf`, including Strategy.
-Root `run_random` remains declared in `py_modules` for its thin exports and
-Source inventories. No standalone wheel support is established by this map.
+Package discovery includes `werewolf` and `scripts` and their subpackages.
+The test suite stays in the source checkout. Root `run_random` remains declared
+in `py_modules` for its thin exports and Source inventories.
 
 ## Phase-1 responsibilities
 
