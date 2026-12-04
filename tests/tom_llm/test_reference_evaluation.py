@@ -139,6 +139,28 @@ def test_report_checks_all_seals_before_supervision_and_publishes_game_macro(
     assert mixed_report["model_specs"][cloud.key]["spec"]["provider"] == "gemini"
     assert mixed_report["efficiency"][cloud.key]["cached_input_tokens"]["sum"] == len(run.tasks) * 15
 
+    from werewolf.tom_llm.prompt import SET_PROTOCOL
+    from werewolf.tom_llm.task import SET_CONDITIONS
+
+    set_seals = {}
+    # 复用合成公开输入和同一个 Epoch 35 参考。
+    for name in SET_CONDITIONS:
+        item = experiment.prepare_run(tmp_path / "set" / name, run_id=name, protocol=SET_PROTOCOL,
+                                      count_tokens=lambda _: 100, **development.kwargs)
+        set_seals[item.root] = run_model(item, Replies()).manifest_digest
+    declared_set = dict.fromkeys(SET_CONDITIONS)
+    wrong = {path: value for path, value in set_seals.items() if path.name != "raw-non-thinking"}
+    wrong.update({path: value for path, value in sealed.items() if path.name == "raw-non-thinking"})
+    with pytest.raises(ValueError, match="unsupported schema_version"):
+        analyze_runs(wrong, tmp_path / "wrong-protocol", expected_runs=declared_set, protocol=SET_PROTOCOL, **kwargs)
+    result = analyze_runs(set_seals, tmp_path / "set-analysis", expected_runs=declared_set,
+                          protocol=SET_PROTOCOL, **kwargs)
+    set_report = json.loads((result.path / "analysis.json").read_bytes())
+    assert result.manifest["schema_version"] == SET_PROTOCOL
+    assert set(set_report["system"]["cells"]) == {*SET_CONDITIONS, "epoch35", "uniform"}
+    assert set_report["common_legal"]["row_count"] == set_report["coverage"]["primary"]
+    assert set_report["diagnostics"]["raw-non-thinking"]["public"]["empty_set_rate"] == 1
+
 
 def test_shared_test_seal_check_and_selected_legal_population(independent_test_case, monkeypatch):
     case = independent_test_case

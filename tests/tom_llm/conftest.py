@@ -52,10 +52,10 @@ def development(development_artifacts, tmp_path, monkeypatch):
 
 @pytest.fixture
 def make_run(tmp_path, development):
-    def create(*, condition="raw-non-thinking", count=100, smoke=False):
+    def create(*, condition="raw-non-thinking", count=100, smoke=False, protocol=experiment.VERSION):
         root = tmp_path / "smoke" if smoke else tmp_path
         return experiment.prepare_run(root / condition, run_id=condition, smoke=smoke,
-                                      count_tokens=lambda _: count, **development.kwargs)
+                                      count_tokens=lambda _: count, protocol=protocol, **development.kwargs)
     return create
 
 
@@ -71,8 +71,11 @@ class Replies:
         self.calls.append((request, task_id))
         if self.failure:
             raise self.failure
-        props = request["response_format"]["json_schema"]["schema"]["properties"]["weights"]
-        content = json.dumps({"weights": dict.fromkeys(props["required"], self.value)})
+        if "structured_outputs" in request.get("extra_body", request):
+            content = '{"suspects":[]}'
+        else:
+            props = request["response_format"]["json_schema"]["schema"]["properties"]["weights"]
+            content = json.dumps({"weights": dict.fromkeys(props["required"], self.value)})
         message = {"role": "assistant", "content": self.content if self.content is not None else content}
         return json.dumps({"model": request["model"], "id": task_id,
                            "choices": [{"index": 0, "message": message,

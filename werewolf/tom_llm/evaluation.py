@@ -11,6 +11,7 @@ from werewolf.artifact_io import sha256_bytes
 from werewolf.tom_llm.common import require
 from werewolf.tom_llm.experiment import row_keys
 from werewolf.tom_llm.output import EPSILON, INVALID, POSITIVE, output_counts
+from werewolf.tom_llm.prompt import SET_PROTOCOL
 
 BOOTSTRAP = {"replicates": 10000, "confidence": .95, "seed": 1729,
              "unit": "game", "interval_method": "percentile_linear"}
@@ -23,15 +24,17 @@ def _mix(row, probability):
             "non_self_log_probability": [math.log(p[j]) for j in range(7) if j != row["observer"]]}
 
 
-def _coverage(rows):
+def _coverage(rows, protocol):
     parsed = [r["prediction"] for r in rows]
+    if protocol == SET_PROTOCOL:
+        return output_counts(parsed, protocol=protocol)
     positive = [p for p in parsed if p["status"] == POSITIVE]
     zero_counts = [sum(Decimal(w).is_zero() for w in p["raw_values"]) for p in positive]
     return {**output_counts(parsed), "positive_sum_raw_zero_rows": sum(n > 0 for n in zero_counts),
             "positive_sum_raw_zero_coordinates": sum(zero_counts)}
 
 
-def compare(primary, models, games, *, epoch35=False, contrasts=None):
+def compare(primary, models, games, *, epoch35=False, contrasts=None, protocol=None):
     """评估全人口、各方法合法子集和共同合法交集，按各自实际游戏簇重采样。"""
     keys = row_keys(primary)
     require(keys and len(set(keys)) == len(keys)
@@ -51,12 +54,13 @@ def compare(primary, models, games, *, epoch35=False, contrasts=None):
         aligned = [lookup[key] for key in keys]
         probabilities = [row["prediction"]["probability"] for row in aligned]
         valid_masks[name] = [row["prediction"]["status"] != INVALID for row in aligned]
-        positive_masks[name] = [row["prediction"]["status"] == POSITIVE for row in aligned]
+        if protocol != SET_PROTOCOL:
+            positive_masks[name] = [row["prediction"]["status"] == POSITIVE for row in aligned]
         methods[name] = [_mix(row, p if p is not None else row["probability"])
                          for row, p in zip(uniform, probabilities, strict=True)]
-        diagnostics[name] = {"public": _coverage(records), "primary": _coverage(aligned),
+        diagnostics[name] = {"public": _coverage(records, protocol), "primary": _coverage(aligned, protocol),
                              "nu": _coverage([r for r, q in zip(aligned, primary, strict=True)
-                                              if sum(x > 0 for x in q["q"]) < 6])}
+                                              if sum(x > 0 for x in q["q"]) < 6], protocol)}
 
     draws = {}
 
@@ -118,7 +122,8 @@ def compare(primary, models, games, *, epoch35=False, contrasts=None):
         "bootstrap": BOOTSTRAP,
         "system": evaluate(methods, full, paired=True),
         "legal_only": legal, "common_legal": evaluate(methods, joint, paired=True),
-        "diagnostics": diagnostics, "positive_sum_only": positive_only,
+        "diagnostics": diagnostics,
+        **({"positive_sum_only": positive_only} if protocol != SET_PROTOCOL else {}),
         "epoch35_unmixed": (evaluate({"epoch35": primary}, full, paired=False)["cells"]["epoch35"]
                              if epoch35 else None),
     }

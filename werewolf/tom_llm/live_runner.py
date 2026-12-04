@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 from werewolf.artifact_io import canonical_json_bytes,canonical_jsonl_bytes,publish_artifact,verify_artifact,sha256_bytes
 from werewolf.artifact_io.canonical import _fsync_directory
 from werewolf.tom_llm.common import digest,require,strict_json
-from werewolf.tom_llm.experiment import VERSION,safe_path
+from werewolf.tom_llm.experiment import safe_path
 from werewolf.tom_llm.multimodel import source_identity
 from werewolf.tom_llm.model_spec import input_limit, wire
 from werewolf.tom_llm.output import output_counts, parse_task_output, validate_prediction
@@ -346,7 +346,7 @@ class Journal:
             elif kind=='completed':
                 require(self.current=='received' and payload['task_digest']==event['task_id'],'completion without receipt')
                 validate_prediction(payload['prediction'],
-                                    {'observer': payload['observer']})
+                                    {'observer': payload['observer'], 'protocol': self.run.protocol})
                 if not self.cloud:
                     require(payload['usage']['input_tokens']==self.run.record['budget']['input_token_counts'][len(self.rows)],
                             'actual input tokens differ from native budget')
@@ -386,7 +386,7 @@ class Journal:
             _fsync_directory(self.path.parent)
 
     def summary(self):
-        counts = output_counts(r["prediction"] for r in self.rows)
+        counts = output_counts((r["prediction"] for r in self.rows), protocol=self.run.protocol)
         summary = {"completed_requests": len(self.rows), "request_count": len(self.ids), **counts,
                 "attempts": self.attempts, "transport_outcomes": dict(self.outcomes),
                 "state": self.current, "blocked": self.current in ("dispatched", "unknown"),
@@ -484,14 +484,15 @@ def seal_run(run, journal):
     rows = journal.rows
     require([r['task_digest'] for r in rows]==run.record['task_digests'],'prediction coverage drift')
     return publish_artifact(run.root/'seal',manifest_fields={'artifact_type':'tom_baseline_predictions',
-        'schema_version':VERSION,'run_digest':run.artifact.manifest_digest,'model':run.key,
+        'schema_version':run.protocol,'run_digest':run.artifact.manifest_digest,'model':run.key,
         'journal_sha256':sha256_bytes(journal.path.read_bytes()),'rows_digest':digest(rows),
         'summary':journal.summary(),'mode':run.record['mode'], 'scope':run.record['scope']},
         files={'predictions.jsonl':canonical_jsonl_bytes(rows)})
 
 
 def read_predictions(run, expected=None):
-    seal = verify_artifact(run.root/'seal',expected_artifact_type='tom_baseline_predictions',expected_schema_version=VERSION)
+    seal = verify_artifact(run.root/'seal',expected_artifact_type='tom_baseline_predictions',
+                           expected_schema_version=run.protocol)
     m = seal.manifest
     require((expected is None or seal.manifest_digest==expected)
             and m['run_digest']==run.artifact.manifest_digest and m['model']==run.key

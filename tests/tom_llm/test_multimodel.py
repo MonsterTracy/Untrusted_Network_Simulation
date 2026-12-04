@@ -120,3 +120,55 @@ def test_ministral_budget_uses_native_server_tokenizer(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "vllm.tokenizers.mistral",
                         SimpleNamespace(MistralTokenizer=SimpleNamespace(from_pretrained=local)))
     assert check_cpu_parity([task], model, tmp_path, execution_settings(model, "ministral-raw"))[0][0] == 3
+
+
+@pytest.mark.parametrize(("content", "kind", "size"), [
+    ('{"suspects":[]}', "valid_empty_set", 6),
+    ('{"suspects":["player5","player2"]}', "valid_nonempty_set", 2),
+    ('{"suspects":["player7","player6","player5","player4","player3","player2"]}', "valid_full_set", 6),
+    ('{"suspects":["player2","player2"]}', "invalid", 0),
+    ('{"suspects":["player1"]}', "invalid", 0),
+    ('{"suspects":["player8"]}', "invalid", 0),
+    ('{"suspects":[2]}', "invalid", 0),
+    ('{"suspects":[],"weights":{}}', "invalid", 0),
+    ('{"suspects":[],"suspects":[]}', "invalid", 0),
+])
+def test_set_uses_original_support_projection_and_preserves_raw_order(content, kind, size):
+    import json
+    from werewolf.tom_llm.output import parse_task_output, validate_prediction
+    from werewolf.tom_llm.prompt import SET_PROTOCOL
+
+    task = {"observer": 0, "protocol": SET_PROTOCOL}
+    prediction = parse_task_output(content, task, finish_reason="stop")
+    validate_prediction(prediction, task)
+    assert prediction["status"] == kind
+    if size:
+        assert prediction["suspects"] == json.loads(content)["suspects"]
+        p = prediction["probability"]
+        assert p[0] == 0 and sum(p) == pytest.approx(1)
+        assert [x for x in p if x] == [1 / size] * size
+    else:
+        assert prediction["suspects"] is prediction["probability"] is None
+
+
+def test_set_scope_uses_fixed_public_smoke_and_seal_protocol(make_run, monkeypatch):
+    from tests.tom_llm.conftest import Replies
+    from werewolf.tom_llm import experiment
+    from werewolf.tom_llm.live_runner import read_predictions, run_model
+    from werewolf.tom_llm.prompt import SET_PROTOCOL
+
+    baseline = make_run()
+    monkeypatch.setattr(experiment, "SMOKE_TASKS", tuple(
+        (t["game_id"], t["boundary_id"], t["observer"]) for t in baseline.tasks[:4]))
+    smoke = make_run(protocol=SET_PROTOCOL, smoke=True)
+    run = experiment.open_run(smoke.root, protocol=SET_PROTOCOL)
+    assert run.protocol == SET_PROTOCOL and len(run.tasks) == 4
+    assert "根键 weights" not in run.tasks[0]["messages"][1]["content"]
+    replies = Replies()
+    seal = run_model(run, replies)
+    assert seal.manifest["schema_version"] == SET_PROTOCOL
+    assert read_predictions(run, seal.manifest_digest)[0].manifest["summary"]["empty_set"] == 4
+    assert all("grammar" in body["extra_body"]["structured_outputs"] and "response_format" not in body
+               for body, _ in replies.calls)
+    with pytest.raises(ValueError, match="Set requires"):
+        make_run(condition="raw-thinking", protocol=SET_PROTOCOL)

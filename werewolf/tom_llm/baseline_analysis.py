@@ -10,20 +10,22 @@ from werewolf.tom_llm.experiment import VERSION, new_destination, open_run, requ
 from werewolf.tom_llm.live_runner import read_predictions
 from werewolf.tom_llm.model_spec import BASELINE_MODEL
 from werewolf.tom_llm.multimodel import public_games, source_identity
-from werewolf.tom_llm.prompt import CONDITIONS
+from werewolf.tom_llm.prompt import CONDITIONS, SET_PROTOCOL
 from werewolf.tom_llm.provider_semantics import CloudSpec
 from werewolf.tom_llm.reference import open_development_reference
 from werewolf.tom_llm.selection import open_selection
-from werewolf.tom_llm.task import public_tasks
+from werewolf.tom_llm.task import SET_CONDITIONS, public_tasks
 
 PRIMARY_COUNTS = (1456, 1063)
 LOCAL_CONTRASTS = (("raw-thinking", "raw-non-thinking"), ("structured-non-thinking", "raw-non-thinking"))
 
 
 def analyze_runs(sealed_runs, destination, *, split_path, collection, checkpoint, reference_path, reference_digest,
-                 expected_runs=None):
+                 expected_runs=None, protocol=VERSION):
     destination = new_destination(destination)
     expected = {name: None for name in CONDITIONS} if expected_runs is None else expected_runs
+    require(protocol == VERSION or protocol == SET_PROTOCOL and set(expected) == set(SET_CONDITIONS),
+            "Set analysis must declare all six local Raw methods")
     require(expected and len(sealed_runs) == len(expected), "complete declared Development seals required")
     split, selection = open_selection(split_path, checkpoint=checkpoint)
     source = source_identity()
@@ -33,7 +35,7 @@ def analyze_runs(sealed_runs, destination, *, split_path, collection, checkpoint
     public_keys = None
     for root, seal_digest in sealed_runs.items():
         require_digest(seal_digest)
-        run = open_run(root)
+        run = open_run(root, protocol=protocol)
         record = run.record
         require(record["scope"] == "development", "smoke runs cannot enter Development analysis")
         require(record["selection"] == selection and record["source"] == source,
@@ -55,7 +57,8 @@ def analyze_runs(sealed_runs, destination, *, split_path, collection, checkpoint
             public_keys = row_keys(run.tasks)
             require_development_population(selection, public_keys)
         history = run.spec.record()["history"] if cloud else None
-        generated = [task for _, prefixes in public for task in public_tasks(prefixes, condition=name, history=history)]
+        generated = [task for _, prefixes in public
+                     for task in public_tasks(prefixes, condition=name, history=history, protocol=protocol)]
         require(generated == run.tasks and row_keys(rows) == public_keys, "sealed public task identity mismatch")
         models[name], seals[name], executions[name] = rows, seal.manifest_digest, record["execution"]
         model_specs[name] = {"digest": run.spec.digest, "spec": run.spec.record()}
@@ -116,9 +119,10 @@ def analyze_runs(sealed_runs, destination, *, split_path, collection, checkpoint
                      "epoch35_rows": coverage["public_prediction_row_count"],
                      "primary": len(primary), "nu": nu_count, "primary_identity_digest": digest(population)},
         "efficiency": efficiency,
-        **compare(primary, models, selection["game_bundles"], epoch35=True, contrasts=contrasts),
+        **compare(primary, models, selection["game_bundles"], epoch35=True, contrasts=contrasts,
+                  protocol=protocol),
     }
     return publish_artifact(destination, manifest_fields={
-        "artifact_type": "tom_baseline_analysis", "schema_version": VERSION,
+        "artifact_type": "tom_baseline_analysis", "schema_version": protocol,
         "scope": "development", "mode": mode, **evidence,
     }, files={"analysis.json": canonical_json_bytes(result)})

@@ -1,15 +1,19 @@
-"""BW100 数值与状态校验。原始回包仍由 Journal 保存。"""
+"""BW100 权重和嫌疑集合校验。原始回包仍由 Journal 保存。"""
 
 from decimal import Context, Decimal, InvalidOperation, localcontext
 import math
 
 from werewolf.tom_llm.common import observer_seat, require, strict_json
-from werewolf.tom_llm.prompt import target_seats
+from werewolf.tom_llm.prompt import SET_PROTOCOL, schema, target_seats
 
 EPSILON = 1e-6
 POSITIVE = "valid_positive_sum"
 ZERO = "valid_all_zero"
 INVALID = "invalid"
+NONEMPTY_SET = "valid_nonempty_set"
+EMPTY_SET = "valid_empty_set"
+FULL_SET = "valid_full_set"
+SET_STATUSES = (NONEMPTY_SET, EMPTY_SET, FULL_SET)
 
 
 def _prediction(values, observer):
@@ -34,9 +38,29 @@ _NO_NUMBERS = {"length", "invalid_finish", "empty_or_refusal", "invalid_json",
                "invalid_seats_or_fields", "nonfinite_or_nonnumeric"}
 
 
+def _valid_set(suspects, observer):
+    field = schema(observer, protocol=SET_PROTOCOL)["properties"]["suspects"]
+    return (type(suspects) is list and len(suspects) <= field["maxItems"]
+            and all(type(seat) is str and seat in field["items"]["enum"] for seat in suspects)
+            and len(set(suspects)) == len(suspects))
+
+
+def _set_prediction(suspects, observer):
+    from werewolf.tom.dataset import belief_target
+
+    q, _ = belief_target(observer, tuple(sorted(suspects)), "success")
+    probability = q.double()
+    probability /= probability.sum()
+    status = EMPTY_SET if not suspects else FULL_SET if len(suspects) == 6 else NONEMPTY_SET
+    return {"status": status, "failure_type": None, "suspects": suspects, "probability": probability.tolist()}
+
+
 def parse_task_output(content, task, *, finish_reason):
+    set_based = task.get("protocol") == SET_PROTOCOL
+
     def invalid(reason):
-        return {"status": INVALID, "failure_type": reason, "raw_values": None, "probability": None}
+        field = "suspects" if set_based else "raw_values"
+        return {"status": INVALID, "failure_type": reason, field: None, "probability": None}
 
     if finish_reason != "stop":
         return invalid("length" if finish_reason == "length" else "invalid_finish")
@@ -44,6 +68,14 @@ def parse_task_output(content, task, *, finish_reason):
         return invalid("empty_or_refusal")
     if type(content) is not str:
         return invalid("invalid_json")
+    if set_based:
+        try:
+            value = strict_json(content)
+        except ValueError:
+            return invalid("invalid_json")
+        if type(value) is not dict or set(value) != {"suspects"} or not _valid_set(value["suspects"], task["observer"]):
+            return invalid("invalid_seats_or_fields")
+        return _set_prediction(value["suspects"], task["observer"])
     try:
         value = strict_json(content, number=Decimal, nonfinite=Decimal)
     except InvalidOperation:
@@ -61,6 +93,16 @@ def parse_task_output(content, task, *, finish_reason):
 
 
 def validate_prediction(record, task):
+    if task.get("protocol") == SET_PROTOCOL:
+        require(set(record) == {"status", "failure_type", "suspects", "probability"}, "invalid Set prediction record")
+        suspects = record["suspects"]
+        if suspects is None:
+            require(record["status"] == INVALID and record["probability"] is None
+                    and record["failure_type"] in _NO_NUMBERS - {"nonfinite_or_nonnumeric"}, "invalid Set failure record")
+        else:
+            require(_valid_set(suspects, task["observer"]) and _set_prediction(suspects, task["observer"]) == record,
+                    "Set normalization drift")
+        return
     require(set(record) == {"status", "failure_type", "raw_values", "probability"}, "invalid prediction record")
     raw = record["raw_values"]
     if raw is None:
@@ -76,16 +118,26 @@ def validate_prediction(record, task):
             "prediction normalization drift")
 
 
-def output_counts(predictions):
-    counts = {status: 0 for status in (POSITIVE, ZERO, INVALID)}
+def output_counts(predictions, *, protocol=None):
+    set_based = protocol == SET_PROTOCOL
+    counts = dict.fromkeys((*SET_STATUSES, INVALID) if set_based else (POSITIVE, ZERO, INVALID), 0)
     failures = {}
+    sizes = dict.fromkeys(map(str, range(7)), 0)
     for pred in predictions:
         status = pred["status"]
         counts[status] += 1
         if status == INVALID:
             reason = pred["failure_type"]
             failures[reason] = failures.get(reason, 0) + 1
+        elif set_based:
+            sizes[str(len(pred["suspects"]))] += 1
     n = sum(counts.values())
+    if set_based:
+        empty, full, invalid = counts[EMPTY_SET], counts[FULL_SET], counts[INVALID]
+        return {"received": n, "nonempty_partial": counts[NONEMPTY_SET], "empty_set": empty, "full_set": full,
+                "invalid": invalid, "valid_rate": (n - invalid) / n if n else None,
+                "empty_set_rate": empty / n if n else None, "full_set_rate": full / n if n else None,
+                "set_size_counts": sizes, "invalid_by_reason": failures}
     pos, zero, invalid = counts[POSITIVE], counts[ZERO], counts[INVALID]
     return {"received": n, "positive_sum": pos, "all_zero": zero, "invalid": invalid,
             "schema_range_valid_rate": (pos + zero)/n if n else None,

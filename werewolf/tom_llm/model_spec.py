@@ -6,7 +6,7 @@ from pathlib import Path
 
 from werewolf.artifact_io import sha256_bytes
 from werewolf.tom_llm.common import digest, require, strict_json
-from werewolf.tom_llm.prompt import CONDITIONS, schema
+from werewolf.tom_llm.prompt import CONDITIONS, SET_PROTOCOL, schema, set_grammar
 from werewolf.tom_llm.provider_semantics import CloudSpec
 from werewolf.tom_llm.task import RAW_LOCAL_MODELS, validate_task
 
@@ -102,11 +102,15 @@ def wire(request, spec, execution):
              "include_reasoning": execution["include_reasoning"], "top_k": d["top_k"], "min_p": d["min_p"]}
     if row["termination"]["extra_stop_token_ids"]:
         extra["stop_token_ids"] = row["termination"]["extra_stop_token_ids"]
-    return {"model": row["model"], "messages": request["messages"], "temperature": d["temperature"],
-            "top_p": d["top_p"], "n": d["n"], "max_tokens": d["max_tokens"], "seed": d["seed"],
-            "response_format": {"type": "json_schema", "json_schema": {
-                "name": "bounded_suspicion_weights", "strict": True, "schema": schema(request["observer"])}},
-            "extra_body": extra}
+    params = {"model": row["model"], "messages": request["messages"], "temperature": d["temperature"],
+              "top_p": d["top_p"], "n": d["n"], "max_tokens": d["max_tokens"], "seed": d["seed"],
+              "extra_body": extra}
+    if request.get("protocol") == SET_PROTOCOL:
+        extra["structured_outputs"] = {"grammar": set_grammar(request["observer"])}
+    else:
+        params["response_format"] = {"type": "json_schema", "json_schema": {
+            "name": "bounded_suspicion_weights", "strict": True, "schema": schema(request["observer"])}}
+    return params
 
 
 def verify_cpu_assets(spec, directory):

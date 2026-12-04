@@ -1,7 +1,7 @@
 """唯一的 uns tom-llm 命令入口。"""
 
 def register(commands):
-    root = commands.add_parser("tom-llm", help="固定 Development 人口的 BW100 Baseline")
+    root = commands.add_parser("tom-llm", help="固定 Development 人口的 ToM Baseline")
     root.add_argument("--config", default="tom-llm.yaml")
     root.add_argument("--credentials", help="仅云端查询或生成读取的私有凭证文件")
     sub = root.add_subparsers(dest="operation", required=True)

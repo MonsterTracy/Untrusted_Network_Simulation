@@ -1,6 +1,16 @@
 # ToM Baseline 开发实验
 
-现行 `uns tom-llm` 使用 BW100。LLM 预测观察者可能提交的成功报告所对应的期望嫌疑质量。输入只含同一 Canonical PRE 的公开事件、存活席和指定观察者。Raw 保留已发生的发言原文，Structured 使用封存 V1 动作并解释动作词典。空动作发言仍保留事件。
+## 六模型 Set 主实验
+
+集合协议 `classic7_suspicion_set_prediction` 使用同一份冻结 Development 公开 PRE。六个本地 Raw 条件均预测指定观察者的主观嫌疑集合，协议配置显式声明 `raw-non-thinking`、`qwen3-raw`、`yi-raw`、`mistral-raw`、`glm4-raw` 和 `ministral-raw`。六模型合同和 Seal 都绑定集合协议，历史 BW100 配置及结果继续按原协议解释。
+
+唯一的输出字段为 `suspects`。非空合法集合在支持席位上均分质量，空集合和全六席均映射为六席均匀，观察者自身为零。两类均匀集合分别统计。重复、自身或非法席位属于非法输出，只有 System 评分使用 Uniform 回退。vLLM 使用由同一候选 Schema 生成的 xgrammar 语法约束，保留合法集合的任意顺序。
+
+集合配置为 `/data/yuxiao/TomBaseline-data/configs/set-based-development.yaml` 和 `/data/yuxiao/TomBaseline-data/configs/set-based-smoke.yaml`。分别使用独立的 `experiments/set-based-development` 和 `experiments/set-based-smoke`。每组冒烟使用同四条公开请求；正式组各 2,068 条。沿用下文的运行、恢复与 Epoch 35 操作。联合报告须提供配置声明的六份集合预测 Seal 和同人口 Epoch 35 Seal。
+
+## 历史 BW100 实验
+
+BW100 同样由 `uns tom-llm` 执行。LLM 预测观察者可能提交的成功报告所对应的期望嫌疑质量。输入只含同一 Canonical PRE 的公开事件、存活席和指定观察者。Raw 保留已发生的发言原文，Structured 使用封存 V1 动作并解释动作词典。空动作发言仍保留事件。
 
 固定人口是原 Selection 的 30 局、360 个 PRE、2,068 个公开存活观察者。正式联合报告读取 1,456 条 Primary 和 1,063 条 NU。原四组历史实验及 Analysis 按各自原 Source 追溯。新 Run、Epoch 35 预测和报告使用独立目录及合同。
 
