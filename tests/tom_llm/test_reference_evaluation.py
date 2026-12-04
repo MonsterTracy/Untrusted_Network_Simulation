@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from tests.tom.test_final_lifecycle import independent_test_case
-from tests.tom_llm.conftest import Replies
+from tests.tom_llm.conftest import NativeReplies, Replies
 from werewolf.artifact_io import sha256_bytes
 from werewolf.tom import final_evaluation
 from werewolf.tom.protocol import bootstrap_indices
@@ -20,7 +20,8 @@ from werewolf.tom_llm.live_runner import run_model
 from werewolf.tom_llm.prompt import CONDITIONS
 
 
-def test_report_checks_all_seals_before_supervision_and_publishes_game_macro(make_run, development, tmp_path, monkeypatch):
+def test_report_checks_all_seals_before_supervision_and_publishes_game_macro(
+        make_run, cloud_run, development, tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     from werewolf.tom import makto
@@ -121,6 +122,20 @@ def test_report_checks_all_seals_before_supervision_and_publishes_game_macro(mak
     assert report["bootstrap"]["replicates"] == 10000
     with pytest.raises(ValueError, match="new destination"):
         analyze_runs(sealed, destination, **kwargs)
+
+    cloud = cloud_run("gemini", smoke=False, request_limit=len(run.tasks))
+    cloud_seal = run_model(cloud, NativeReplies(cloud, ("positive",)))
+    mixed = {**sealed, cloud.root: cloud_seal.manifest_digest}
+    declared = {**dict.fromkeys(CONDITIONS), cloud.key: cloud.spec}
+    with pytest.raises(ValueError, match="report model identity drift"):
+        analyze_runs(mixed, tmp_path / "mixed", expected_runs={**declared, cloud.key: None}, **kwargs)
+    assert len(gold) == 6
+    result = analyze_runs(mixed, tmp_path / "mixed", expected_runs=declared, **kwargs)
+    mixed_report = json.loads((result.path / "analysis.json").read_bytes())
+    assert mixed_report["coverage"] == report["coverage"]
+    assert set(mixed_report["system"]["cells"]) == {*report["system"]["cells"], cloud.key}
+    assert mixed_report["model_specs"][cloud.key]["spec"]["provider"] == "gemini"
+    assert mixed_report["efficiency"][cloud.key]["cached_input_tokens"]["sum"] == len(run.tasks) * 15
 
 
 def test_shared_test_seal_check_and_selected_legal_population(independent_test_case, monkeypatch):

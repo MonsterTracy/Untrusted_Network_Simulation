@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler,HTTPServer
 import threading
 import pytest
 
-from tests.tom_llm.conftest import Replies
+from tests.tom_llm.conftest import NativeReplies, Replies
 from werewolf.artifact_io import canonical_json_bytes, canonical_jsonl_bytes, sha256_bytes
 from werewolf.tom_llm.common import digest
 from werewolf.tom_llm.experiment import open_run
@@ -429,13 +429,15 @@ def test_assistant_model_failures_still_count_as_received(make_run, finish_reaso
                for row in rows)
 
 
-def test_seal_replay_rejects_wrong_assistant_role_even_with_rehashed_evidence(make_run):
-    run = make_run()
-    seal = run_model(run, Replies())
+@pytest.mark.parametrize("cloud", (False, True))
+def test_seal_replay_rejects_wrong_assistant_role_even_with_rehashed_evidence(make_run, cloud_run, cloud):
+    run = cloud_run("openai") if cloud else make_run()
+    seal = run_model(run, NativeReplies(run, ("positive",)) if cloud else Replies())
     journal_path = run.root / "requests.jsonl"
     events = [json.loads(line) for line in journal_path.read_bytes().splitlines()]
     body = json.loads(events[1]["payload"]["body"])
-    body["choices"][0]["message"]["role"] = "user"
+    message = body["output"][1] if cloud else body["choices"][0]["message"]
+    message["role"] = "user"
     events[1]["payload"]["body"] = json.dumps(body)
     for before, event in zip(events, events[1:]):
         event["previous"] = before["event_digest"]
@@ -451,3 +453,207 @@ def test_seal_replay_rejects_wrong_assistant_role_even_with_rehashed_evidence(ma
 
     with pytest.raises(ValueError, match="assistant"):
         read_predictions(open_run(run.root), manifest["manifest_digest"])
+
+
+def test_openai_raw_wire_uses_responses_and_current_bw100(cloud_run):
+    from werewolf.tom_llm.model_spec import execution_settings, wire
+
+    run = cloud_run("openai")
+    spec, task = run.spec, run.tasks[0]
+    body = wire(task, spec, execution_settings(spec, spec.key))
+    assert body["input"] == task["messages"]
+    assert body["model"] == "gpt-6.2-sol" and body["reasoning"] == {"effort": "low"}
+    assert body["store"] is False and body["truncation"] == "disabled"
+    assert body["max_output_tokens"] == 2048 and "tools" not in body and "previous_response_id" not in body
+    weights = body["text"]["format"]["schema"]["properties"]["weights"]
+    assert len(weights["required"]) == 6 and body["text"]["format"]["strict"] is True
+
+
+@pytest.mark.parametrize("provider", ("deepseek", "openai", "gemini"))
+def test_native_responses_share_bw100_journal_and_seal(cloud_run, provider):
+    run = cloud_run(provider)
+    transport = NativeReplies(run)
+    seal = run_model(run, transport)
+    reopened = open_run(run.root)
+    _, rows = read_predictions(reopened, seal.manifest_digest)
+    request = transport.calls[0][0]
+    if provider == "deepseek":
+        assert request["messages"] == run.tasks[0]["messages"] and request["max_tokens"] == 2048
+        assert request["thinking"] == {"type": "enabled"} and request["reasoning_effort"] == "low"
+        assert request["model"] == "deepseek-flash" and request["stream"] is False and request["top_p"] == 1
+        assert "temperature" not in request
+        assert request["response_format"] == {"type": "json_object"}
+    elif provider == "gemini":
+        assert request["contents"][0]["parts"][0]["text"] == run.tasks[0]["messages"][1]["content"]
+        cfg = request["generationConfig"]
+        assert cfg["thinkingConfig"] == {"thinkingLevel": "low"} and cfg["responseMimeType"] == "application/json"
+        assert cfg["responseJsonSchema"]["required"] == ["weights"] and cfg["maxOutputTokens"] == 2048
+    assert not set(request) & {"tools", "tool_choice", "previous_response_id", "conversation", "cachedContent"}
+    assert [r["prediction"]["status"] for r in rows] == ["valid_positive_sum", "valid_all_zero", "invalid", "invalid"]
+    assert rows[2]["prediction"]["failure_type"] == "invalid_json"
+    assert rows[3]["prediction"]["failure_type"] == "length"
+    for row in rows:
+        assert row["provider_response"]["provider"] == provider
+        assert row["usage"]["input_tokens"] == 90 and row["usage"]["output_tokens"] == 10
+        assert row["usage"]["cached_input_tokens"] == 15 and row["usage"]["total_tokens"] == 100
+        assert row["usage"].get("reasoning_tokens_native") == (None if provider == "deepseek" else 4)
+    assert rows[1]["prediction"]["probability"][rows[1]["observer"]] == 0.0
+    assert "thought" not in rows[0]["final_text"]
+    summary = seal.manifest["summary"]
+    assert summary["received"] == summary["request_count"] == summary["attempts"] == 4
+    assert summary["wall_seconds"] >= 0 and summary["known_billed_requests"] is None
+
+
+@pytest.mark.parametrize("provider", ("deepseek", "openai", "gemini"))
+@pytest.mark.parametrize("failure", ("wrong_model", "wrong_role", "outer"))
+def test_native_bad_envelopes_block_recovery_and_seal(cloud_run, provider, failure):
+    run = cloud_run(provider)
+
+    class Bad(NativeReplies):
+        def send(self, *args):
+            reply = super().send(*args)
+            return {**reply, "body": "{}"} if failure == "outer" else reply
+
+    transport = Bad(run, (failure,))
+    with pytest.raises(ValueError):
+        run_model(run, transport)
+    reopened = open_run(run.root)
+    journal = Journal(reopened)
+    assert journal.summary()["received"] == 0 and journal.received["body"]
+    with pytest.raises(ValueError):
+        recover_received(reopened, journal)
+    with pytest.raises(ValueError):
+        run_model(reopened, transport, resume=True)
+    assert len(transport.calls) == 1 and not status(reopened)["seal_present"]
+
+
+@pytest.mark.parametrize("provider", ("deepseek", "openai", "gemini"))
+def test_native_refusal_and_durable_receipt_resume(cloud_run, provider):
+    run = cloud_run(provider)
+    transport = NativeReplies(run, ("refusal",))
+
+    def interrupt(_):
+        raise RuntimeError("simulated stop after fsync")
+
+    with pytest.raises(RuntimeError):
+        run_model(run, transport, after_received=interrupt)
+    reopened = open_run(run.root)
+    journal = Journal(reopened)
+    recover_received(reopened, journal)
+    seal = run_model(reopened, transport, resume=True, journal=journal)
+    _, rows = read_predictions(reopened, seal.manifest_digest)
+    assert len(transport.calls) == len(run.tasks)
+    assert all(r["prediction"]["status"] == "invalid" and r["prediction"]["probability"] is None for r in rows)
+
+
+@pytest.mark.parametrize(("provider", "code"), [
+    ("openai", 401), ("openai", 403), ("deepseek", 429), ("gemini", 503), ("openai", 302), ("gemini", None),
+])
+def test_native_https_failure_is_secret_safe_and_never_retries(cloud_run, provider, code, monkeypatch, caplog):
+    import ssl
+
+    from werewolf.tom_llm import live_runner
+
+    run = cloud_run(provider)
+    secret = "synthetic-secret-for-transport"
+    monkeypatch.setenv(run.spec.record()["credential_env"], secret)
+    requests = []
+
+    class Connection:
+        def __init__(self, host, *, timeout, context):
+            assert timeout == 120 and context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+            self.host = host
+
+        def connect(self):
+            pass
+
+        def request(self, method, path, *, body, headers):
+            requests.append((self.host, method, path, headers))
+            assert secret not in body.decode()
+
+        def getresponse(self):
+            if code is None:
+                raise TimeoutError(secret)
+            return self
+
+        @property
+        def status(self):
+            return code
+
+        def getheader(self, name):
+            return {"x-request-id": "safe-id", "retry-after": "3", "location": "https://other.example"}.get(name)
+
+        def read(self, limit):
+            raw = json.dumps({"error": {"message": "echo " + secret}})
+            if code == 403:
+                escaped = "".join("\\u" + format(ord(c), "04x") for c in secret)
+                raw = raw.replace(secret, escaped)
+            return raw.encode()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(live_runner.http.client, "HTTPSConnection", Connection)
+    transport = live_runner.HttpsTransport(run.spec)
+    definitely_rejected = code in (401, 403, 429)
+    with pytest.raises(NotExecuted if definitely_rejected else OutcomeUnknown) as err:
+        run_model(run, transport)
+    assert secret not in str(err.value) and secret not in caplog.text
+    journal = Journal(open_run(run.root))
+    assert journal.summary()["received"] == 0 and len(requests) == 1
+    assert journal.current == ("not_executed" if definitely_rejected else "unknown")
+    assert not (run.root / "seal").exists()
+    assert all(secret.encode() not in p.read_bytes() for p in run.root.rglob("*") if p.is_file())
+    if code is not None:
+        assert b"[REDACTED]" in journal.path.read_bytes()
+    assert requests[0][1] == "POST"
+    header = requests[0][3]
+    assert header.get("Authorization", header.get("x-goog-api-key")).endswith(secret)
+    if provider == "openai":
+        assert header["X-Client-Request-Id"] == run.record["task_digests"][0] + "-1"
+    if not definitely_rejected:
+        with pytest.raises(ValueError, match="unknown"):
+            run_model(open_run(run.root), transport, resume=True)
+        assert len(requests) == 1
+
+
+def test_accepted_https_response_does_not_persist_credentials(cloud_run, monkeypatch):
+    from werewolf.tom_llm import live_runner
+
+    run = cloud_run("openai")
+    native = NativeReplies(run, ("positive",))
+    secret = "synthetic-accepted-api-secret"
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+
+    class Connection:
+        status = 200
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def connect(self):
+            pass
+
+        def request(self, method, path, *, body, headers):
+            assert headers["Authorization"] == f"Bearer {secret}"
+            self.raw = native.send(json.loads(body), headers["X-Client-Request-Id"])["body"].encode()
+
+        def getresponse(self):
+            return self
+
+        def getheader(self, name):
+            return "request-id" if name == "x-request-id" else None
+
+        def read(self, limit):
+            return self.raw
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(live_runner.http.client, "HTTPSConnection", Connection)
+    seal = run_model(run, live_runner.HttpsTransport(run.spec))
+    _, rows = read_predictions(open_run(run.root), seal.manifest_digest)
+    assert len(rows) == 4
+    journal = (run.root / "requests.jsonl").read_text()
+    assert "request-id" in journal and "Authorization" not in journal
+    assert all(secret.encode() not in file.read_bytes() for file in run.root.rglob("*") if file.is_file())

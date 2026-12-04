@@ -8,9 +8,10 @@ from werewolf.tom_llm.prompt import ASSETS, CONDITIONS, messages, public_history
 ROW_FIELDS = ("game_id", "boundary_id", "prefix_digest", "plan_digest", "observer")
 
 
-def public_tasks(prefixes, *, condition):
-    require(condition in CONDITIONS, "unsupported Baseline condition")
-    history, _ = CONDITIONS[condition]
+def public_tasks(prefixes, *, condition, history=None):
+    if history is None:
+        require(condition in CONDITIONS, "unsupported Baseline condition")
+        history, _ = CONDITIONS[condition]
     system = (ASSETS / "system.txt").read_text(encoding="utf-8")
     for prefix in prefixes:
         plan = plan_structured_history(prefix)
@@ -23,13 +24,14 @@ def public_tasks(prefixes, *, condition):
                    "messages": messages(system, public, prefix.alive_observer_ids, observer, history)}
 
 
-def validate_task(task):
+def validate_task(task, *, cloud_condition=None):
     require(type(task) is dict and set(task) == set(ROW_FIELDS) | {"condition", "messages"}, "invalid public task fields")
     for field in ("prefix_digest", "plan_digest"):
         require_digest(task[field])
     require(all(type(task[k]) is str and task[k] for k in ("game_id", "boundary_id")), "missing task identity")
     observer_seat(task["observer"])
-    require(task["condition"] in CONDITIONS, "unknown Baseline condition")
+    require(task["condition"] == cloud_condition if cloud_condition is not None
+            else task["condition"] in CONDITIONS, "unknown Baseline condition")
     payload = task["messages"]
     require(type(payload) is list and len(payload) == 2 and all(
         type(message) is dict and set(message) == {"role", "content"}

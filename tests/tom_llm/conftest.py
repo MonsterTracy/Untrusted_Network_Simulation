@@ -78,3 +78,81 @@ class Replies:
                            "choices": [{"index": 0, "message": message,
                                         "finish_reason": "stop"}],
                            "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110}})
+
+
+@pytest.fixture
+def cloud_run(tmp_path, development, monkeypatch):
+    from werewolf.tom_llm.provider_semantics import CloudSpec
+
+    split, chosen = selection.open_selection(development.split.artifact.path, checkpoint="mock")
+    tasks = [t for _, prefixes in experiment.public_games(split, development.collection, chosen)
+             for t in experiment.public_tasks(prefixes, condition="raw-non-thinking")]
+    monkeypatch.setattr(experiment, "SMOKE_TASKS", tuple(
+        (t["game_id"], t["boundary_id"], t["observer"]) for t in tasks[:4]))
+
+    def create(provider, *, smoke=True, request_limit=None):
+        specs = {
+            "deepseek": ("chat_completions", "https://api.deepseek.com/chat/completions", "deepseek-flash", "DEEPSEEK_API_KEY"),
+            "openai": ("responses", "https://api.openai.com/v1/responses", "gpt-6.2-sol", "OPENAI_API_KEY"),
+            "gemini": ("generate_content",
+                       "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent",
+                       "gemini-3.8-flash", "GEMINI_API_KEY"),
+        }
+        interface, endpoint, model, credential = specs[provider]
+        name = f"{provider}-raw"
+        spec = CloudSpec(dict(run_id=name, provider=provider, interface=interface, endpoint=endpoint,
+                              request_model=model, expected_response_identity=model, history="raw", reasoning="low",
+                              input_token_budget=8000, max_output_tokens=2048, timeout_seconds=120,
+                              credential_env=credential))
+        return experiment.prepare_run(tmp_path / name, run_id=name, cloud_spec=spec, smoke=smoke,
+                                      count_tokens=lambda _: 100, request_limit=request_limit, **development.kwargs)
+    return create
+
+
+class NativeReplies:
+    """合成各厂商非流式响应，测试不访问网络。"""
+
+    def __init__(self, run, statuses=("positive", "zero", "invalid", "length")):
+        self.run = run
+        self.statuses = statuses
+        self.calls = []
+
+    def send(self, request, request_id):
+        index = len(self.calls)
+        self.calls.append((request, request_id))
+        spec = self.run.spec.record()
+        identity, provider = spec["expected_response_identity"], spec["provider"]
+        model = "different-model" if self.statuses[index % len(self.statuses)] == "wrong_model" else identity
+        state = self.statuses[index % len(self.statuses)]
+        from werewolf.tom_llm.prompt import target_seats
+
+        seats = target_seats(self.run.tasks[index]["observer"])
+        weights = dict.fromkeys(seats, 0 if state == "zero" else 1)
+        final = "bad json" if state == "invalid" else json.dumps({"weights": weights})
+        if provider == "deepseek":
+            body = {"object": "chat.completion", "model": model, "id": request_id, "system_fingerprint": "backend",
+                    "choices": [{"index": 0, "finish_reason": {"length": "length", "refusal": "content_filter"}
+                                 .get(state, "stop"), "message": {
+                                     "role": "user" if state == "wrong_role" else "assistant",
+                                     "content": final, "reasoning_content": "separate thought"}}],
+                    "usage": {"prompt_tokens": 90, "completion_tokens": 10, "total_tokens": 100,
+                              "prompt_cache_hit_tokens": 15, "prompt_cache_miss_tokens": 75}}
+        elif provider == "openai":
+            content = {"type": "refusal", "refusal": "declined"} if state == "refusal" else {
+                "type": "output_text", "text": final}
+            status = "incomplete" if state == "length" else "completed"
+            body = {"object": "response", "model": model, "id": request_id, "status": status,
+                    "incomplete_details": {"reason": "max_output_tokens"} if state == "length" else None,
+                    "output": [{"type": "reasoning"}, {"type": "message", "status": status,
+                                "role": "user" if state == "wrong_role" else "assistant", "content": [content]}],
+                    "usage": {"input_tokens": 90, "output_tokens": 10, "total_tokens": 100,
+                              "input_tokens_details": {"cached_tokens": 15},
+                              "output_tokens_details": {"reasoning_tokens": 4}}}
+        else:
+            body = {"modelVersion": model, "responseId": request_id,
+                    "candidates": [{"finishReason": {"length": "MAX_TOKENS", "refusal": "SAFETY"}.get(state, "STOP"),
+                                    "content": {"role": "user" if state == "wrong_role" else "model",
+                                                "parts": [{"thought": True, "text": "thought"}, {"text": final}]}}],
+                    "usageMetadata": {"promptTokenCount": 90, "candidatesTokenCount": 6,
+                                      "thoughtsTokenCount": 4, "totalTokenCount": 100, "cachedContentTokenCount": 15}}
+        return {"body": json.dumps(body), "http_status": 200, "response_headers": {}, "credential_redacted": False}

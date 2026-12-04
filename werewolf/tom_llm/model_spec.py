@@ -7,6 +7,7 @@ from pathlib import Path
 from werewolf.artifact_io import sha256_bytes
 from werewolf.tom_llm.common import digest, require, strict_json
 from werewolf.tom_llm.prompt import CONDITIONS, schema
+from werewolf.tom_llm.provider_semantics import CloudSpec
 from werewolf.tom_llm.task import validate_task
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -61,6 +62,9 @@ def template_bytes(spec, *, row=None, model_directory=None):
 
 def execution_settings(spec, condition):
     """此轮固定解码与候选预算。生成种子独立封存于 decoding。"""
+    if isinstance(spec, CloudSpec):
+        require(condition == spec.key, "cloud condition/model mismatch")
+        return spec.execution()
     require(spec.key == BASELINE_MODEL and condition in CONDITIONS, "unknown Baseline condition/model")
     _, thinking = CONDITIONS[condition]
     row = spec.record()
@@ -72,10 +76,16 @@ def execution_settings(spec, condition):
 
 
 def input_limit(execution):
+    if "input_token_budget" in execution:
+        return execution["input_token_budget"]
     return execution["context_length"] - execution["decoding"]["max_tokens"]
 
 
 def wire(request, spec, execution):
+    if isinstance(spec, CloudSpec):
+        validate_task(request, cloud_condition=spec.key)
+        require(execution == spec.execution(), "cloud execution settings drift")
+        return spec.request(request["messages"], schema(request["observer"]), execution)
     validate_task(request)
     row = spec.record()
     d = execution["decoding"]

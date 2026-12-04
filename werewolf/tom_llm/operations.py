@@ -7,6 +7,7 @@ from werewolf.tom_llm.common import require,strict_json
 from werewolf.tom_llm.experiment import safe_path,prepare_run,open_run
 from werewolf.tom_llm.model_spec import BASELINE_MODEL, ModelSpec, execution_settings
 from werewolf.tom_llm.prompt import CONDITIONS
+from werewolf.tom_llm.provider_semantics import CloudSpec
 
 
 def load_config(path):
@@ -22,13 +23,31 @@ def load_config(path):
                 return super().construct_mapping(node,deep=deep)
         require(path.suffix in ('.yaml','.yml'),'JSON/YAML configuration required')
         c = yaml.load(path.read_bytes(),Loader=Loader)
-    fields = {"output_root", "split", "collection", "checkpoint", "gpu_uuid", "model_directory", "environment_prefix"}
-    require(type(c) is dict and set(c) == fields, "Development Baseline configuration fields differ")
+    common = {"output_root", "split", "collection", "checkpoint"}
+    local = {"gpu_uuid", "model_directory", "environment_prefix"}
+    require(type(c) is dict and common <= set(c) <= common | local | {"cloud_runs", "report_runs"}
+            and (not set(c) & local or local <= set(c)), "Development Baseline configuration fields differ")
+    entries = c.get("cloud_runs", [])
+    require(type(entries) is list and (local <= set(c) or entries), "no Baseline runtime configured")
+    specs = [CloudSpec(entry) for entry in entries]
+    cloud_ids = {spec.key for spec in specs}
+    require(len(cloud_ids) == len(specs), "duplicate cloud run id")
+    require(len({(entry["provider"], entry["history"]) for entry in entries}) == len(entries),
+            "duplicate cloud provider/history condition")
+    if "report_runs" in c:
+        runs = c["report_runs"]
+        allowed = cloud_ids | (set(CONDITIONS) if local <= set(c) else set())
+        require(type(runs) is list and runs and all(type(name) is str and name in allowed for name in runs)
+                and len(set(runs)) == len(runs), "invalid Development report run list")
     return c
 
 
+def cloud_spec(c, run_id):
+    return next((CloudSpec(r) for r in c.get("cloud_runs", []) if r["run_id"] == run_id), None)
+
+
 def run_root(c, run_id):
-    require(run_id in CONDITIONS, 'invalid run-id')
+    require(run_id in CONDITIONS and "gpu_uuid" in c or cloud_spec(c, run_id) is not None, 'invalid run-id')
     return safe_path(c['output_root'])/run_id
 
 
@@ -42,8 +61,15 @@ def keyed(values):
 
 
 def prepare(c, args):
-    from werewolf.tom_llm.deployment import profile
+    from werewolf.tom_llm.deployment import baseline_root, profile
     root = run_root(c, args.run_id)
+    cloud = cloud_spec(c, args.run_id)
+    if cloud is not None:
+        baseline_root(root)
+        return prepare_run(root, run_id=args.run_id, split_path=safe_path(c["split"]),
+                           collection=safe_path(c["collection"]), checkpoint=safe_path(c["checkpoint"]),
+                           smoke=args.smoke, cloud_spec=cloud, request_limit=getattr(args, "request_limit", None))
+    require(getattr(args, "request_limit", None) is None, "request limit is only used for cloud runs")
     spec = ModelSpec(BASELINE_MODEL)
     runtime = profile(spec, root=root, model_directory=c["model_directory"],
                       environment_prefix=c["environment_prefix"], gpu_uuid=c["gpu_uuid"],
@@ -54,12 +80,14 @@ def prepare(c, args):
 
 
 def execute(c, args):
-    from werewolf.tom_llm.live_runner import Journal,run_lock,run_model,recover_received,read_predictions
-    from werewolf.tom_llm.service_manager import Service
+    from werewolf.tom_llm.live_runner import HttpsTransport, Journal,run_lock,run_model,recover_received,read_predictions
     require(args.execute_live and sys.platform=='linux','explicit --execute-live on Ubuntu required')
     root = run_root(c, args.run_id)
     run = open_run(root, check_source=True)
     require(run.record["mode"] == "live", "CPU/Mock Run cannot start a real model")
+    cloud = cloud_spec(c, args.run_id)
+    require(cloud == run.spec if isinstance(run.spec, CloudSpec) else cloud is None,
+            "Run provider differs from current configuration")
     with run_lock(root):
         if (root/'seal').exists():
             seal, _ = read_predictions(run)
@@ -70,6 +98,22 @@ def execute(c, args):
         require(not journal.summary()['blocked'],'unknown result; no restart/resend')
         if len(journal.rows)==run.record['request_count']:
             return run_model(run,None,resume=True,journal=journal)
+        if cloud is not None:
+            from werewolf.tom_llm.multimodel import public_games
+            from werewolf.tom_llm.selection import open_selection
+            from werewolf.tom_llm.task import public_tasks
+
+            split, selection = open_selection(safe_path(c["split"]), checkpoint=safe_path(c["checkpoint"]))
+            expected = [task for _, prefixes in public_games(split, safe_path(c["collection"]), selection)
+                        for task in public_tasks(prefixes, condition=cloud.key, history=cloud.record()["history"])]
+            if run.record["scope"] == "smoke":
+                smoke_keys = {(t["game_id"], t["boundary_id"], t["observer"]) for t in run.tasks}
+                expected = [t for t in expected if (t["game_id"], t["boundary_id"], t["observer"]) in smoke_keys]
+            require(selection == run.record["selection"] and expected == run.tasks,
+                    "cloud tasks differ from the authorized public population")
+            return run_model(run, HttpsTransport(run.spec, credentials=getattr(args, "credentials", None)),
+                             resume=args.resume, journal=journal)
+        from werewolf.tom_llm.service_manager import Service
         manager = Service(root=run.root,spec=run.spec,runtime=run.record['runtime'],
                           model_evidence=run.record['model_evidence'],
                           owner={'run_digest':run.artifact.manifest_digest})
@@ -96,12 +140,22 @@ def execute(c, args):
 
 def dispatch(args):
     c = load_config(args.config)
+    if args.operation == "metadata":
+        from werewolf.tom_llm.live_runner import HttpsTransport
+
+        spec = cloud_spec(c, args.run_id)
+        require(spec is not None, "metadata requires a configured cloud run id")
+        return HttpsTransport(spec, credentials=getattr(args, "credentials", None)).metadata()
     if args.operation == "report":
         from werewolf.tom_llm.baseline_analysis import analyze_runs
-        sealed = {run_root(c, run_id): value for run_id, value in keyed(args.sealed_run).items()}
+        planned = c.get("report_runs", list(CONDITIONS))
+        submitted = keyed(args.sealed_run)
+        require(set(submitted) == set(planned), "provided seals differ from the configured report run list")
+        sealed = {run_root(c, run_id): submitted[run_id] for run_id in planned}
         return analyze_runs(sealed, safe_path(args.output), split_path=safe_path(c["split"]),
                             collection=safe_path(c["collection"]), checkpoint=safe_path(c["checkpoint"]),
-                            reference_path=safe_path(args.epoch35), reference_digest=args.epoch35_digest)
+                            reference_path=safe_path(args.epoch35), reference_digest=args.epoch35_digest,
+                            expected_runs={name: cloud_spec(c, name) for name in planned})
     if args.operation == "predict-epoch35":
         from werewolf.tom_llm.reference import predict_development_reference
 
@@ -115,13 +169,13 @@ def dispatch(args):
     run = open_run(run_root(c,args.run_id),with_tasks=False)
     from werewolf.tom_llm.service_manager import Service
     if args.operation=='stop':
-        require(run.record['mode']=='live','real Run runtime required')
+        require(run.record['mode']=='live' and run.record["runtime"] is not None, 'owned local Run runtime required')
         return Service(root=run.root,spec=run.spec,runtime=run.record['runtime'],
                        model_evidence=run.record['model_evidence'],
                        owner={'run_digest':run.artifact.manifest_digest}).stop(execute=args.execute_live)
     from werewolf.tom_llm.live_runner import status
     result = status(run)
-    if run.record['mode']=='live':
+    if run.record['mode']=='live' and run.record["runtime"] is not None:
         result['service'] = Service(root=run.root,spec=run.spec,runtime=run.record['runtime'],
                                     model_evidence=run.record['model_evidence'],
                                     owner={'run_digest':run.artifact.manifest_digest}).status()

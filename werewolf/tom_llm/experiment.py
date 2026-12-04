@@ -10,6 +10,7 @@ from werewolf.tom_llm.common import digest, require, require_digest, strict_json
 from werewolf.tom_llm.model_spec import BASELINE_MODEL, ModelSpec, check_cpu_parity, execution_settings, input_limit
 from werewolf.tom_llm.multimodel import public_games, source_identity
 from werewolf.tom_llm.prompt import CONDITIONS
+from werewolf.tom_llm.provider_semantics import CloudSpec
 from werewolf.tom_llm.selection import open_selection
 from werewolf.tom_llm.task import ROW_FIELDS, public_tasks, validate_task
 
@@ -18,6 +19,15 @@ SELECTION_DIGEST = "0d3da7b28cf287bb52ce3713c8da33f527302da25c8436fc1e24a257e639
 PUBLIC_ROWS_DIGEST = "98838cf4aa619bb83e6ac6d46d39d28223ec6e8cae86de17acc6b4ca90492d47"
 PUBLIC_COUNTS = (30, 360, 2068)
 HISTORICAL_ROOT = Path("/data/yuxiao/TomBaseline-data/experiments/development")
+SMOKE_ROWS = (
+    ("001129-seed-2497410326214509715", "000003", 0),
+    ("004240-seed-7861661225609285074", "000017", 2),
+    ("004926-seed-4291695289986042608", "000013", 0),
+    ("005234-seed-993088438472327170", "000061", 4),
+)
+GAME_PREFIX = "paper-canonical-qwen35-9b-5800-v1-game-"
+SMOKE_TASKS = tuple((GAME_PREFIX + game, f"{GAME_PREFIX}{game}-pre-{pre}", observer)
+                    for game, pre, observer in SMOKE_ROWS)
 
 
 def safe_path(path):
@@ -42,7 +52,7 @@ class Run:
     artifact: object
     record: dict
     tasks: list | None
-    spec: ModelSpec
+    spec: ModelSpec | CloudSpec
 
     @property
     def key(self):
@@ -81,42 +91,60 @@ def smoke_positions(tasks, counts, phases):
 
 
 def prepare_run(destination, *, run_id, split_path, collection, checkpoint, smoke=False,
-                runtime=None, count_tokens=None):
+                runtime=None, count_tokens=None, cloud_spec=None, request_limit=None):
     """先核验完整公开人口与 Tokenizer 预算，再发布任务或选择独立冒烟子集。"""
     from werewolf.tom_llm.physical import verify_model
 
-    require(run_id in CONDITIONS and (not smoke or run_id == "raw-thinking"), "unknown Run condition or smoke scope")
+    cloud = cloud_spec is not None
+    if cloud:
+        require(isinstance(cloud_spec, CloudSpec) and cloud_spec.key == run_id and runtime is None,
+                "invalid cloud Run configuration")
+        require(not smoke or cloud_spec.record()["history"] == "raw", "cloud smoke requires Raw history")
+    else:
+        require(run_id in CONDITIONS and (not smoke or run_id == "raw-thinking"),
+                "unknown Run condition or smoke scope")
+        require(request_limit is None, "request limit is only used for cloud runs")
     destination = new_destination(destination)
     source = source_identity()
-    spec = ModelSpec(BASELINE_MODEL)
+    spec = cloud_spec if cloud else ModelSpec(BASELINE_MODEL)
     execution = execution_settings(spec, run_id)
-    mock = runtime is None
-    require(mock == callable(count_tokens), "provide a real runtime or an explicit Mock token counter")
+    mock = callable(count_tokens)
+    require(cloud or mock == (runtime is None), "provide a real runtime or an explicit Mock token counter")
     if not mock:
         require(source["source_inventory_clean"], "live execution requires committed Source")
     split, selection = open_selection(split_path, checkpoint=checkpoint)
     prefixes = [pre for _, pres in public_games(split, collection, selection) for pre in pres]
-    tasks = list(public_tasks(prefixes, condition=run_id))
+    tasks = list(public_tasks(prefixes, condition=run_id, history=spec.record()["history"] if cloud else None))
     keys = row_keys(tasks)
     require_development_population(selection, keys)
-    if mock:
-        token_rows = [(count_tokens(t["messages"]), None) for t in tasks]
-        model_evidence = None
+    model_evidence = None
+    if cloud:
+        if smoke:
+            lookup = {(t["game_id"], t["boundary_id"], t["observer"]): t for t in tasks}
+            require(all(k in lookup for k in SMOKE_TASKS), "missing frozen cloud smoke request")
+            tasks = [lookup[k] for k in SMOKE_TASKS]
+            keys = row_keys(tasks)
+            if request_limit is None:
+                request_limit = len(SMOKE_TASKS)
+        budget = {"status": "CLOUD_NATIVE_USAGE", "request_limit": request_limit}
     else:
-        directory = runtime["argv_options"]["model"]
-        model_evidence = verify_model(spec, directory)
-        token_rows = check_cpu_parity(tasks, spec, directory, execution)
-    if smoke:
-        phases = {(pre.game_id, pre.boundary_id): pre.public_event_history.current_state.phase.value
-                  for pre in prefixes}
-        positions = smoke_positions(tasks, [n for n, _ in token_rows], phases)
-        tasks = [tasks[i] for i in positions]
-        token_rows = [token_rows[i] for i in positions]
-        keys = row_keys(tasks)
-    counts = [n for n, _ in token_rows]
-    budget = {"status": "MOCK_NOT_CPU_PARITY" if mock else "CPU_PARITY_PASS", "input_token_counts": counts,
-              "request_count": len(counts), "maximum_input_tokens": max(counts), "input_tokens_total": sum(counts),
-              "input_ids_sequence_digest": None if mock else digest([d for _, d in token_rows])}
+        if mock:
+            token_rows = [(count_tokens(t["messages"]), None) for t in tasks]
+        else:
+            directory = runtime["argv_options"]["model"]
+            model_evidence = verify_model(spec, directory)
+            token_rows = check_cpu_parity(tasks, spec, directory, execution)
+        if smoke:
+            phases = {(pre.game_id, pre.boundary_id): pre.public_event_history.current_state.phase.value
+                      for pre in prefixes}
+            positions = smoke_positions(tasks, [n for n, _ in token_rows], phases)
+            tasks = [tasks[i] for i in positions]
+            token_rows = [token_rows[i] for i in positions]
+            keys = row_keys(tasks)
+        counts = [n for n, _ in token_rows]
+        budget = {"status": "MOCK_NOT_CPU_PARITY" if mock else "CPU_PARITY_PASS", "input_token_counts": counts,
+                  "request_count": len(counts), "maximum_input_tokens": max(counts), "input_tokens_total": sum(counts),
+                  "input_ids_sequence_digest": None if mock else digest([d for _, d in token_rows])}
     scope = "smoke" if smoke else "development"
     record = {"run_id": run_id, "scope": scope, "mode": "mock" if mock else "live", "source": source,
               "model": spec.key, "model_spec": spec.record(), "model_spec_digest": spec.digest,
@@ -132,6 +160,12 @@ def prepare_run(destination, *, run_id, split_path, collection, checkpoint, smok
 
 def _validate_budget(record):
     budget = record["budget"]
+    if "response_decoder" in record["execution"]:
+        limit = budget.get("request_limit")
+        require(set(budget) == {"status", "request_limit"} and budget["status"] == "CLOUD_NATIVE_USAGE"
+                and type(limit) is int and limit >= record["request_count"] > 0
+                and (record["scope"] != "smoke" or limit == len(SMOKE_TASKS)), "invalid cloud request limit")
+        return
     counts = budget["input_token_counts"]
     limit = input_limit(record["execution"])
     require(counts and len(counts) == budget["request_count"] == record["request_count"]
@@ -148,14 +182,16 @@ def open_run(root, *, with_tasks=True, check_source=False):
     require(set(artifact.manifest["file_table"]) == {"record.json", "requests.jsonl"}, "Run inventory drift")
     record = strict_json(read_artifact_file(artifact, "record.json"))
     require(digest(record) == artifact.manifest["record_digest"], "Run record digest drift")
-    spec = ModelSpec(BASELINE_MODEL)
+    cloud = "provider" in record["model_spec"]
+    spec = CloudSpec(record["model_spec"]) if cloud else ModelSpec(BASELINE_MODEL)
     require(record["model_spec"] == spec.record() and record["model_spec_digest"] == spec.digest
             and record["model"] == spec.key, "ModelSpec drift")
     condition = record["run_id"]
     require(record["execution"] == execution_settings(spec, condition), "execution settings drift")
     scope = record["scope"]
-    require(scope == artifact.manifest["scope"] and (scope == "development"
-            or scope == "smoke" and condition == "raw-thinking" and 3 <= record["request_count"] <= 4),
+    smoke_ok = (spec.record()["history"] == "raw" and record["request_count"] == len(SMOKE_TASKS)
+                if cloud else condition == "raw-thinking" and 3 <= record["request_count"] <= 4)
+    require(scope == artifact.manifest["scope"] and (scope == "development" or scope == "smoke" and smoke_ok),
             "unknown Run scope or condition")
     require(record["selection"]["scope"] == "development" and digest(record["selection"]) == SELECTION_DIGEST,
             "Run does not bind the frozen Development Selection")
@@ -167,7 +203,10 @@ def open_run(root, *, with_tasks=True, check_source=False):
     for task_id in ids:
         require_digest(task_id)
     _validate_budget(record)
-    if record["mode"] == "live":
+    if cloud:
+        require(record["mode"] in ("live", "mock") and record["runtime"] is None and record["model_evidence"] is None
+                and (record["mode"] == "mock" or record["source"]["source_inventory_clean"]), "invalid cloud Run mode")
+    elif record["mode"] == "live":
         require(record["source"]["source_inventory_clean"] and record["runtime"] and record["model_evidence"]
                 and record["budget"]["status"] == "CPU_PARITY_PASS", "live preparation missing")
         require_digest(record["budget"]["input_ids_sequence_digest"])
@@ -179,7 +218,11 @@ def open_run(root, *, with_tasks=True, check_source=False):
         require(record["source"] == source_identity(), "execution Source changed; no automatic migration")
     tasks = None
     if with_tasks:
-        tasks = [validate_task(strict_json(line)) for line in read_artifact_file(artifact, "requests.jsonl").splitlines()]
+        tasks = [validate_task(strict_json(line), cloud_condition=spec.key if cloud else None)
+                 for line in read_artifact_file(artifact, "requests.jsonl").splitlines()]
         require([digest(t) for t in tasks] == ids and digest(row_keys(tasks)) == record["row_identity_digest"]
                 and all(t["condition"] == condition for t in tasks), "Run public task or condition drift")
+        if cloud and scope == "smoke":
+            require(tuple((t["game_id"], t["boundary_id"], t["observer"]) for t in tasks) == SMOKE_TASKS,
+                    "cloud smoke task identity drift")
     return Run(root, artifact, record, tasks, spec)

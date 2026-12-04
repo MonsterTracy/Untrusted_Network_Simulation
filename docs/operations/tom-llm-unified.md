@@ -64,3 +64,83 @@ uns tom-llm --config "$CONFIG" report \
 ```
 
 四份 Seal 及公开身份全部通过后才连接监督。输出五方法的 System、共同合法对照、各方法合法人口、补充正和人口、Public／Primary／NU 输出可靠性、效率和指定方向的逐局配对结果。合法全零与其他非法 System 替代都得到 Uniform，但分开计数。统一评分采用 `epsilon=1e-6`，并保留同人口 `epoch35_unmixed`。Bootstrap 使用 10,000 次整局重采样和 95% 点态区间。原 Independent Test 继续使用其专属身份及评分入口。
+
+## 云端技术冒烟
+
+以下 YAML 示例使用尚待批准的 `/data/yuxiao/TomBaseline-data/configs/api-smoke.yaml` 及独立输出目录。现有 Qwen 配置照常使用。云端合同只记录凭证变量名。模型元数据核验和技术冒烟分别授权，响应身份必须填写后续实测能明确绑定的准确值。示例中的输出 2,048、输入 8,000、HTTP socket 超时 120 秒及低推理档位均为技术候选。
+
+```yaml
+output_root: /data/yuxiao/TomBaseline-data/experiments/api-smoke
+split: /data/yuxiao/Untrusted_Network_Simulation/splits/paper-canonical-qwen35-9b-5800-v1-release-v1
+collection: /data/yuxiao/Untrusted_Network_Simulation/canonical/paper-canonical-qwen35-9b-5800-v1
+checkpoint: /data/yuxiao/Untrusted_Network_Simulation/training/qwen3_large/paper-qwen3-tom-large-4500-300-v1/checkpoints/35
+cloud_runs:
+  - run_id: deepseek-raw
+    provider: deepseek
+    interface: chat_completions
+    endpoint: https://api.deepseek.com/chat/completions
+    request_model: deepseek-flash
+    expected_response_identity: deepseek-flash
+    history: raw
+    reasoning: low
+    input_token_budget: 8000
+    max_output_tokens: 2048
+    timeout_seconds: 120
+    credential_env: DEEPSEEK_API_KEY
+  - run_id: openai-raw
+    provider: openai
+    interface: responses
+    endpoint: https://api.openai.com/v1/responses
+    request_model: gpt-6.2-sol
+    expected_response_identity: gpt-6.2-sol
+    history: raw
+    reasoning: low
+    input_token_budget: 8000
+    max_output_tokens: 2048
+    timeout_seconds: 120
+    credential_env: OPENAI_API_KEY
+  - run_id: gemini-raw
+    provider: gemini
+    interface: generate_content
+    endpoint: https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent
+    request_model: gemini-3.8-flash
+    expected_response_identity: gemini-3.8-flash
+    history: raw
+    reasoning: low
+    input_token_budget: 8000
+    max_output_tokens: 2048
+    timeout_seconds: 120
+    credential_env: GEMINI_API_KEY
+```
+
+DeepSeek 官方目录当前将 `deepseek-flash` 对应到 `DeepSeek-V4.1-Flash-1017`。这是目录中的当前映射。Wire 固定 `top_p=1`、`stream=false` 和 JSON Object，Thinking 初始档位为 low，不发送 `temperature`。
+
+在同步干净 Source 后，用已有 `tom-llm metadata` 查询单家账户模型元数据。指定 `--run-id deepseek-raw` 只使用 DeepSeek 凭证，只发送 GET 模型查询。凭证目录及文件需由执行用户所有，权限分别为 700 和 600。已有对应环境变量优先，否则由 `--credentials` 的文件加载对应变量。其他两家凭证可留空，`prepare`、`status` 和本地 Qwen 均无需云端凭证。
+
+```bash
+cd /home/dell/yuxiao/Untrusted_Network_Simulation
+PY=/data/yuxiao/envs/untrusted-network-simulation/bin/python
+CFG=/data/yuxiao/TomBaseline-data/configs/api-smoke.yaml
+KEYS=/data/yuxiao/TomBaseline-data/credentials/providers.env
+
+# 账户元数据核验获批后
+"$PY" -B -m werewolf.cli tom-llm --config "$CFG" --credentials "$KEYS" metadata --run-id deepseek-raw
+```
+
+冒烟 `prepare` 不读取凭证，只封存指定四条公开任务。合同已经存在时直接查 `status`，避免重新发布。三家复用同一批公开 PRE，以下只执行 DeepSeek 并要求另行获得真实调用授权。
+
+```bash
+# 仅当合同尚未发布
+"$PY" -B -m werewolf.cli tom-llm --config "$CFG" prepare --run-id deepseek-raw --smoke
+# 授权后真实执行
+"$PY" -B -m werewolf.cli tom-llm --config "$CFG" --credentials "$KEYS" run --run-id deepseek-raw --execute-live
+"$PY" -B -m werewolf.cli tom-llm --config "$CFG" status --run-id deepseek-raw
+```
+
+每组计划上限为 4，从已经锁定的短、中、最长和 PK 样本选择。认证或限流回复只有足够证据说明未执行时才可能显式 `--resume`，网络未知或损坏回包须先保留证据。云端没有本地 `stop` 服务，终止已发送的调用会产生待核验状态。任何冒烟 Seal 均禁止进入 Development 评分。
+
+云端输入上限由配置声明，适配器按原生返回 usage 检查，技术冒烟尚无服务端预先 Token 计数。生成上限使用厂商原生字段。整组合同要求经批准的显式 `prepare --request-limit`，上限须覆盖整组，不裁剪实际评价人口。技术冒烟前，按请求上限与当前费率计算预算，另由研究者确认账户支出限制。运行报告汇总已观测 Token，未知缓存或推理细分保留缺失。使用 Journal 时间戳、原生 usage、适用服务档位与账单手动核算费用。原生总输出已经计入的 reasoning 不重复计价。
+
+离线核算以每笔请求的计费时间、币种、费率生效日和档位为准：各互斥计费类 token 数乘对应每百万 token 价格，再除以一百万。DeepSeek 区分峰谷和缓存命中、未命中；OpenAI 分开普通输入、缓存读取与写入的实际档位；Gemini 区分普通、缓存输入和累计付费输出。账单未确认的请求数保留未知，发生未知执行状态时也单列可能费用。
+
+联合 Development 报告使用单独获批的配置和运行目录。可保留默认三组 Qwen，或设 `report_runs` 为所声明的各运行 ID，为每组传一次 `--sealed-run RUN_ID=DIGEST`，并提供同人口的 Epoch 35 Seal。云端逐组核验模型合同，共享公开身份与评分口径。正式 Independent Test 仍使用其现有读取边界。

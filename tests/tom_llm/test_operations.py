@@ -184,3 +184,146 @@ def test_old_directory_cannot_receive_new_outputs(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="historical"):
         ex.new_destination(root / "raw-thinking")
     assert not root.exists()
+
+
+def test_cloud_configuration_and_fixed_smoke_population(cloud_run, tmp_path):
+    from werewolf.tom_llm.experiment import open_run
+
+    run = cloud_run("openai")
+    another = cloud_run("deepseek")
+    keys = lambda artifact: [(t["game_id"], t["boundary_id"], t["observer"]) for t in artifact.tasks]
+    assert tuple(keys(open_run(run.root))) == tuple(keys(open_run(another.root))) == ex.SMOKE_TASKS
+    assert len(run.tasks) == run.record["budget"]["request_limit"] == 4
+    with pytest.raises(ValueError, match="request limit"):
+        cloud_run("gemini", smoke=False, request_limit=4)
+    assert not (tmp_path / "gemini-raw").exists()
+    c = {k: v for k, v in config_for(run).items() if k not in ("gpu_uuid", "model_directory", "environment_prefix")}
+    spec = run.spec.record()
+    c["cloud_runs"] = [spec]
+    c["report_runs"] = [run.key]
+    file = tmp_path / "cloud.json"
+    file.write_text(json.dumps(c))
+    assert ops.load_config(file) == c
+    for changes in ({"endpoint": "https://other.example/v1/responses"}, {"credential_env": "OTHER_KEY"},
+                    {"api_key": "unexpected"}, {"request_model": "different-model"}):
+        file.write_text(json.dumps({**c, "cloud_runs": [{**spec, **changes}]}))
+        with pytest.raises(ValueError):
+            ops.load_config(file)
+
+
+def test_deepseek_flash_metadata_reads_only_selected_credential(cloud_run, tmp_path, monkeypatch, capsys):
+    from werewolf.tom_llm import live_runner
+
+    run = cloud_run("deepseek")
+    credentials = tmp_path / "credentials"
+    credentials.mkdir(mode=0o700)
+    env_file = credentials / "providers.env"
+    env_file.write_text("DEEPSEEK_API_KEY='test-flash-token'\nOPENAI_API_KEY=''\nGEMINI_API_KEY=''\n")
+    env_file.chmod(0o600)
+    for name in ("DEEPSEEK_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    calls = []
+
+    class Connection:
+        status = 200
+
+        def __init__(self, host, **_):
+            assert host == "api.deepseek.com"
+
+        def connect(self):
+            pass
+
+        def request(self, method, path, *, body, headers):
+            assert (method, path, body) == ("GET", "/models", None)
+            assert headers["Authorization"] == "Bearer test-flash-token"
+            calls.append(path)
+
+        def getresponse(self):
+            return self
+
+        def getheader(self, _):
+            return None
+
+        def read(self, _):
+            return b'{"data":[{"id":"deepseek-flash","name":"DeepSeek-V4.1-Flash-1017"}]}'
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(live_runner.http.client, "HTTPSConnection", Connection)
+    c = {**config_for(run), "cloud_runs": [run.spec.record(), cloud_run("openai").spec.record()]}
+    path = tmp_path / "cloud-config.json"
+    path.write_text(json.dumps(c))
+    args = SimpleNamespace(config=str(path), operation="metadata", run_id=run.key, credentials=str(env_file))
+    assert ops.invoke(args) == 0
+    result = capsys.readouterr().out
+    assert "DeepSeek-V4.1-Flash-1017" in result and "deepseek-flash" in result
+    assert "test-flash-token" not in result and calls == ["/models"]
+    with pytest.raises(ValueError, match="openai-raw.*OPENAI_API_KEY"):
+        ops.invoke(SimpleNamespace(**{**vars(args), "run_id": "openai-raw"}))
+    assert calls == ["/models"]
+
+
+def test_deepseek_flash_prepare_and_run_independently(development, cloud_run, tmp_path, monkeypatch):
+    from tests.tom_llm.conftest import NativeReplies
+    from werewolf.tom_llm import deployment, live_runner
+
+    spec = cloud_run("deepseek").spec
+    others = [cloud_run(provider).spec.record() for provider in ("openai", "gemini")]
+    root = tmp_path / "api"
+    c = {**{k: str(v) for k, v in development.kwargs.items() if k != "split_path"},
+         "split": str(development.kwargs["split_path"]), "output_root": str(root),
+         "cloud_runs": [spec.record(), *others], "report_runs": [spec.key, "openai-raw", "gemini-raw"]}
+    clean = {**ex.source_identity(), "source_inventory_clean": True}
+    for module in (ex, live_runner):
+        monkeypatch.setattr(module, "source_identity", lambda: clean)
+    monkeypatch.setattr(deployment, "baseline_root", lambda _: root)
+    for var in ("DEEPSEEK_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    run = ops.prepare(c, SimpleNamespace(run_id=spec.key, smoke=True))
+    assert run.record["request_count"] == 4
+    monkeypatch.setattr(ops.sys, "platform", "linux")
+    args = SimpleNamespace(run_id=spec.key, execute_live=True, resume=False)
+    with pytest.raises(ValueError, match="deepseek-raw.*DEEPSEEK_API_KEY"):
+        ops.execute(c, args)
+    assert not (run.root / "requests.jsonl").exists()
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "only-mock-flash")
+    native = NativeReplies(run, ("positive",))
+
+    class Connection:
+        status = 200
+
+        def __init__(self, host, **_):
+            assert host == "api.deepseek.com"
+
+        def connect(self):
+            pass
+
+        def request(self, method, path, *, body, headers):
+            assert (method, path) == ("POST", "/chat/completions")
+            assert headers["Authorization"] == "Bearer only-mock-flash"
+            wire = json.loads(body)
+            assert wire["model"] == "deepseek-flash"
+            self.raw = native.send(wire, f"mock-{len(native.calls)}")["body"].encode()
+
+        def getresponse(self):
+            return self
+
+        def getheader(self, _):
+            return None
+
+        def read(self, _):
+            return self.raw
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(live_runner.http.client, "HTTPSConnection", Connection)
+    seal = ops.execute(c, args)
+    assert seal.manifest["scope"] == "smoke" and len(native.calls) == 4
+    assert all(b"only-mock-flash" not in path.read_bytes() for path in run.root.rglob("*") if path.is_file())
+    monkeypatch.setattr(ops, "load_config", lambda _: c)
+    with pytest.raises(ValueError, match="configured report run list"):
+        ops.dispatch(SimpleNamespace(config="unused", operation="report",
+                                     sealed_run=[f"{spec.key}={seal.manifest_digest}"]))

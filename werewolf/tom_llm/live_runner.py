@@ -7,6 +7,9 @@ import fcntl
 import http.client
 import math
 import os
+import re
+import ssl
+import stat
 import time
 from urllib.parse import urlparse
 
@@ -18,7 +21,9 @@ from werewolf.tom_llm.multimodel import source_identity
 from werewolf.tom_llm.model_spec import input_limit, wire
 from werewolf.tom_llm.output import output_counts, parse_task_output, validate_prediction
 from werewolf.tom_llm.task import ROW_FIELDS
-from werewolf.tom_llm.provider_semantics import NotExecuted,OutcomeUnknown
+from werewolf.tom_llm.provider_semantics import (
+    CloudSpec, DEEPSEEK_DOCUMENTED_VERSION, NotExecuted, OutcomeUnknown, decode_response,
+)
 
 
 class HttpTransport:
@@ -85,8 +90,160 @@ class HttpTransport:
                 pinned.close()
 
 
-def prediction_row(raw, task, spec, execution, elapsed):
+SAFE_RESPONSE_HEADERS = ("x-request-id", "x-goog-request-id", "openai-version", "date", "retry-after")
+
+
+def _redact_credential(raw, secret):
+    if secret in raw:
+        raw, redacted = raw.replace(secret, b"[REDACTED]"), True
+    else:
+        redacted = False
+    if b"\\u" in raw:
+        try:
+            decoded = canonical_json_bytes(strict_json(raw))
+        except (ValueError, UnicodeError, RecursionError):
+            return raw, redacted
+        if secret in decoded:
+            return decoded.replace(secret, b"[REDACTED]"), True
+    return raw, redacted
+
+
+class HttpsTransport:
+    """官方单一 HTTPS 交换，仅将安全元数据交给日志。"""
+
+    def __init__(self, spec, *, credentials=None):
+        require(isinstance(spec, CloudSpec), "validated cloud configuration required")
+        r = spec.record()
+        self.endpoint = urlparse(r["endpoint"])
+        self.timeout = r["timeout_seconds"]
+        self.provider = r["provider"]
+        self.model = r["request_model"]
+        name = r["credential_env"]
+        self._key = os.environ.get(name, "")
+        if not self._key and credentials is not None:
+            from dotenv import dotenv_values
+
+            path = safe_path(credentials)
+            try:
+                parent = path.parent.stat()
+                require(parent.st_uid == os.getuid() and stat.S_IMODE(parent.st_mode) == 0o700,
+                        "credential directory must be owned by the execution user with mode 700")
+                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), encoding="utf-8") as stream:
+                    mode = os.fstat(stream.fileno())
+                    require(stat.S_ISREG(mode.st_mode) and mode.st_uid == os.getuid()
+                            and stat.S_IMODE(mode.st_mode) == 0o600,
+                            "credential file must be owned by the execution user with mode 600")
+                    self._key = dotenv_values(stream=stream, interpolate=False).get(name) or ""
+            except (OSError, UnicodeError):
+                raise ValueError(f"{spec.key}: cannot load credential file for {name}") from None
+        require(re.fullmatch(r"[A-Za-z0-9_.~-]+", self._key) is not None,
+                f"{spec.key}: credential {name} is missing or invalid")
+
+    def send(self, request, task_id):
+        return self._exchange("POST", self.endpoint.path, body=canonical_json_bytes(request), task_id=task_id)
+
+    def metadata(self):
+        """只做本厂商模型目录查询，输出可追溯的非敏感模型字段。"""
+        path = {
+            "deepseek": "/models", "openai": f"/v1/models/{self.model}", "gemini": f"/v1beta/models/{self.model}",
+        }[self.provider]
+        reply = self._exchange("GET", path)
+        require(not reply["credential_redacted"], "untrusted provider metadata")
+        body = strict_json(reply["body"])
+        require(type(body) is dict, "invalid provider metadata response")
+        if self.provider == "deepseek":
+            candidates = body.get("data")
+            require(type(candidates) is list, "invalid DeepSeek model list")
+            matching = [row for row in candidates if type(row) is dict and row.get("id") == self.model]
+            require(len(matching) == 1, "configured DeepSeek model is absent from the account model list")
+            body = matching[0]
+        field, expected = ("name", f"models/{self.model}") if self.provider == "gemini" else ("id", self.model)
+        require(body.get(field) == expected, "provider metadata model identity mismatch")
+        fields = ("id", "name", "version", "displayName", "context_window", "max_output_tokens",
+                  "inputTokenLimit", "outputTokenLimit")
+        result = {k: body[k] for k in fields if k in body and type(body[k]) in (int, str)}
+        if self.provider == "deepseek":
+            result["documented_version"] = DEEPSEEK_DOCUMENTED_VERSION
+        return {"provider": self.provider, "request_model": self.model, "metadata": result}
+
+    def _exchange(self, method, path, *, body=None, task_id=None):
+        auth = {"x-goog-api-key": self._key} if self.provider == "gemini" else {"Authorization": "Bearer " + self._key}
+        headers = {"Content-Type": "application/json", **auth}
+        if self.provider == "openai" and task_id is not None:
+            headers["X-Client-Request-Id"] = task_id
+        connection = http.client.HTTPSConnection(self.endpoint.hostname, timeout=self.timeout,
+                                                 context=ssl.create_default_context())
+        try:
+            connection.connect()
+        except OSError:
+            connection.close()
+            raise NotExecuted("cloud connection failed before sending") from None
+        connection.auto_open = 0
+        receipt = {"response_headers": {}, "credential_redacted": False}
+        secret = self._key.encode("ascii")
+        try:
+            connection.request(method, path, body=body, headers=headers)
+            response = connection.getresponse()
+            receipt["http_status"] = response.status
+            for name in SAFE_RESPONSE_HEADERS:
+                value = response.getheader(name)
+                if value is not None:
+                    receipt["credential_redacted"] |= self._key in value
+                    receipt["response_headers"][name] = value.replace(self._key, "[REDACTED]")
+            max_bytes = 8 * 1024**2
+            partial = False
+            try:
+                raw = response.read(max_bytes + 1)
+            except http.client.IncompleteRead as error:
+                raw, partial = error.partial, True
+            too_large = len(raw) > max_bytes
+            safe_raw, redacted = _redact_credential(raw, secret)
+            receipt["credential_redacted"] |= redacted
+            safe_raw = safe_raw[:max_bytes]
+            try:
+                receipt["body"] = safe_raw.decode("utf-8")
+            except UnicodeDecodeError:
+                receipt["response_body_base64"] = b64encode(safe_raw).decode("ascii")
+                raise ValueError("non-UTF8 provider response") from None
+            if partial or too_large:
+                receipt["body_incomplete"] = True
+                raise ValueError("incomplete or oversized provider response")
+        except Exception:
+            error = OutcomeUnknown("cloud response unavailable after send; no automatic resend")
+            error.evidence = receipt
+            raise error from None
+        finally:
+            connection.close()
+        if receipt["http_status"] != 200:
+            error_cls = OutcomeUnknown
+            if response.status in (401, 403, 429):
+                try:
+                    rejection = strict_json(receipt["body"])
+                except ValueError:
+                    rejection = None
+                if type(rejection) is dict and type(rejection.get("error")) is dict:
+                    error_cls = NotExecuted
+            error = error_cls(f"cloud HTTP status {response.status}")
+            error.evidence = receipt
+            raise error
+        return receipt
+
+
+def prediction_row(raw, task, spec, execution, elapsed, *, receipt=None):
     """只接纳与当前单请求链路对应、模型及记账可验证的回包。"""
+    if isinstance(spec, CloudSpec):
+        require(receipt is not None and receipt.get("http_status") == 200
+                and receipt.get("credential_redacted") is False
+                and not receipt.get("body_incomplete")
+                and type(receipt.get("response_headers")) is dict
+                and set(receipt["response_headers"]) <= set(SAFE_RESPONSE_HEADERS)
+                and all(type(v) is str for v in receipt["response_headers"].values()),
+                "untrusted cloud response metadata")
+        reply_id, content, finish, usage, provider_response = decode_response(raw, spec, execution)
+        return {**{k: task[k] for k in ROW_FIELDS}, "task_digest": digest(task),
+                "prediction": parse_task_output(content, task, finish_reason=finish), "usage": usage,
+                "elapsed_seconds": elapsed, "reply_id": reply_id, "provider_response": provider_response,
+                "final_text": content}
     body = strict_json(raw)
     require(type(body) is dict and body.get("model") == spec.record()["model"]
             and type(body.get("id")) is str and bool(body["id"])
@@ -130,6 +287,7 @@ class Journal:
     """每进程只读一次历史，之后在内存维护状态；每条事件追加并 fsync。"""
     def __init__(self, run):
         self.run = run
+        self.cloud = isinstance(run.spec, CloudSpec)
         self.path = safe_path(run.root/'requests.jsonl')
         self.ids = run.record['task_digests']
         self.rows = []
@@ -141,6 +299,8 @@ class Journal:
         self.outcomes = Counter()
         self.sequence = 0
         self.previous = '0'*64
+        self.first_dispatch_at_ns = None
+        self.last_event_at_ns = None
         raw = self.path.read_bytes() if self.path.exists() else b''
         require(not raw or raw.endswith(b'\n'),'partial journal tail; stop without automatic repair/resend')
         for line in raw.splitlines():
@@ -155,10 +315,20 @@ class Journal:
         require(len(self.rows)<len(self.ids) and event['task_id']==self.ids[len(self.rows)],
                 'journal task coverage/order drift')
         kind = event['kind'];payload = event['payload']
+        if self.cloud:
+            at = payload.get("at_unix_ns")
+            require(type(at) is int and at > 0, "missing cloud event timestamp")
+            self.last_event_at_ns = at
         if kind=='dispatch':
             require(self.current in ('pending','not_executed') and event['attempt']==self.attempt+1,
                     'unknown/received/completed task cannot be dispatched again')
-            require(set(payload)=={'wire_digest'},'dispatch wire identity missing')
+            fields = {"wire_digest", "at_unix_ns"} if self.cloud else {"wire_digest"}
+            require(set(payload) == fields, 'dispatch wire identity missing')
+            if self.cloud:
+                limit = self.run.record["budget"]["request_limit"]
+                require(self.attempts - self.outcomes["not_executed"] < limit, "cloud request limit reached")
+                if self.first_dispatch_at_ns is None:
+                    self.first_dispatch_at_ns = at
             if replay and self.run.tasks is not None:
                 require(payload['wire_digest']==digest(wire(self.run.tasks[len(self.rows)],self.run.spec,self.run.record["execution"])),
                         'dispatched wire differs from task/model')
@@ -177,13 +347,16 @@ class Journal:
                 require(self.current=='received' and payload['task_digest']==event['task_id'],'completion without receipt')
                 validate_prediction(payload['prediction'],
                                     {'observer': payload['observer']})
-                require(payload['usage']['input_tokens']==self.run.record['budget']['input_token_counts'][len(self.rows)],
-                        'actual input tokens differ from native budget')
+                if not self.cloud:
+                    require(payload['usage']['input_tokens']==self.run.record['budget']['input_token_counts'][len(self.rows)],
+                            'actual input tokens differ from native budget')
                 require(payload["reply_id"] not in self.reply_ids, "duplicate service reply identity")
                 if replay and self.run.tasks is not None:
                     task = self.run.tasks[len(self.rows)]
-                    require(payload==prediction_row(self.received['body'],task,self.run.spec,self.run.record['execution'],self.received['elapsed_seconds']),
-                            'completion differs from durable response')
+                    row = _received_prediction(self.run, task, self.received)
+                    if self.cloud:
+                        row["at_unix_ns"] = at
+                    require(payload == row, 'completion differs from durable response')
                 self.reply_ids.add(payload['reply_id'])
                 self.rows.append(payload);self.current = 'pending';self.attempt = 0;self.received = None
             else:
@@ -191,6 +364,8 @@ class Journal:
         self.previous = event['event_digest'];self.sequence += 1
 
     def append(self, kind, payload):
+        if self.cloud:
+            payload = {**payload, "at_unix_ns": time.time_ns()}
         event = {'sequence':self.sequence,'previous':self.previous,'run_digest':self.run.artifact.manifest_digest,
                  'task_id':self.ids[len(self.rows)],'kind':kind,
                  'attempt':self.attempt+1 if kind=='dispatch' else self.attempt,'payload':payload}
@@ -212,10 +387,16 @@ class Journal:
 
     def summary(self):
         counts = output_counts(r["prediction"] for r in self.rows)
-        return {"completed_requests": len(self.rows), "request_count": len(self.ids), **counts,
+        summary = {"completed_requests": len(self.rows), "request_count": len(self.ids), **counts,
                 "attempts": self.attempts, "transport_outcomes": dict(self.outcomes),
                 "state": self.current, "blocked": self.current in ("dispatched", "unknown"),
                 "elapsed_seconds": sum(r["elapsed_seconds"] for r in self.rows), "output_directory": str(self.run.root)}
+        if self.cloud:
+            start, end = self.first_dispatch_at_ns, self.last_event_at_ns
+            summary.update(first_dispatch_unix_ns=start, last_event_unix_ns=end,
+                           wall_seconds=(end - start) / 1e9 if start is not None and end >= start else None,
+                           usage_reported_requests=len(self.rows), known_billed_requests=None)
+        return summary
 
 
 
@@ -231,13 +412,18 @@ def run_lock(root):
             fcntl.flock(stream,fcntl.LOCK_UN)
 
 
+def _received_prediction(run, task, receipt):
+    return prediction_row(receipt["body"], task, run.spec, run.record["execution"], receipt["elapsed_seconds"],
+                          receipt=receipt)
+
+
 def recover_received(run, journal):
     """离线恢复已经持久化的响应，不启动模型、不发送请求。"""
     require(not journal.summary()['blocked'],'unknown result; no automatic resend')
     if journal.current=='received':
         task = run.tasks[len(journal.rows)]
         received = journal.received
-        row = prediction_row(received['body'],task,run.spec,run.record['execution'],received['elapsed_seconds'])
+        row = _received_prediction(run, task, received)
         journal.append('completed',row)
 
 
@@ -255,23 +441,34 @@ def run_model(run, transport, *, resume=False, journal=None, after_received=None
             request = wire(task,run.spec,run.record['execution'])
             journal.append('dispatch',{'wire_digest':digest(request)})
             start = time.perf_counter()
+            cloud = isinstance(run.spec, CloudSpec)
             try:
-                raw = transport.send(request,task_id)
+                request_id = f"{task_id}-{journal.attempt}" if cloud else task_id
+                raw = transport.send(request, request_id)
             except NotExecuted as error:
-                journal.append('not_executed',{'error':str(error)})
+                evidence = {"error": str(error)}
+                if cloud:
+                    evidence.update(getattr(error, "evidence", {}), elapsed_seconds=time.perf_counter() - start)
+                journal.append('not_executed', evidence)
                 raise
             except Exception as error:
-                evidence = {"error": str(error)}
-                if getattr(error, "response_body", None) is not None:
+                if cloud:
+                    evidence = {"error": "cloud execution outcome unknown", **getattr(error, "evidence", {}),
+                                "elapsed_seconds": time.perf_counter() - start}
+                else:
+                    evidence = {"error": str(error)}
+                if not cloud and getattr(error, "response_body", None) is not None:
                     evidence.update(http_status=error.http_status,
                                     response_body_base64=b64encode(error.response_body).decode("ascii"))
                 journal.append("unknown", evidence)
+                if cloud:
+                    raise OutcomeUnknown('execution stopped; unknown result; no resend') from None
                 raise OutcomeUnknown('execution stopped; unknown result; no resend') from error
-            received = {'body':raw,'elapsed_seconds':time.perf_counter()-start}
+            received = {**(raw if cloud else {"body": raw}), "elapsed_seconds": time.perf_counter() - start}
             journal.append('received',received)
             if after_received:
                 after_received(task)
-        row = prediction_row(received['body'],task,run.spec,run.record['execution'],received['elapsed_seconds'])
+        row = _received_prediction(run, task, received)
         journal.append('completed',row)
         if after_completed:
             after_completed(task)
