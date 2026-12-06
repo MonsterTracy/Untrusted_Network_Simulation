@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from copy import deepcopy
+import json
 import os
 from pathlib import Path
 import signal
@@ -255,6 +256,11 @@ def _runtime_paths(tmp_path,monkeypatch):
         assert opts["load-format"] == "safetensors" and opts["max-num-seqs"] == 1
         assert opts.get("language-model-only", False) is special
         assert opts.get("attention-backend") == ("TRITON_ATTN" if special else None)
+        expected_overrides = {"text_config": {
+            "allow_global_per_layer_attribute_access": True, "global_head_dim": 512,
+        }} if special else None
+        assert opts.get("hf-overrides") == expected_overrides
+        assert json.loads(dep.vllm_config_bytes(opts)).get("hf-overrides") == expected_overrides
         assert not opts.get("trust-remote-code", False)
 
 

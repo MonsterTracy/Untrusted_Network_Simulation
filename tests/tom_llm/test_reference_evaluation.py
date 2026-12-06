@@ -206,6 +206,21 @@ def test_report_checks_all_seals_before_supervision_and_publishes_game_macro(
     assert report["source_compatibility"]["prediction_sources"]["gemma4-raw"] == source
     assert report["excluded_methods"]["yi-raw"] == "smoke_length_4_of_4"
 
+    prior_source = {**source, "source_revision": multimodel.SET_EXPANSION_REVISION}
+    prior = _republish(epoch.path, tmp_path / "expansion-ref", manifest_updates={"source": prior_source})
+    prior_kwargs = {**expanded_kwargs, "reference_path": prior.path, "reference_digest": prior.manifest_digest}
+    with pytest.raises(ValueError, match="unapproved expansion Epoch 35 Seal"):
+        analyze_runs(expanded, tmp_path / "unapproved-expansion", **prior_kwargs)
+    monkeypatch.setattr(reference, "SET_EXPANSION_EPOCH35_SEAL", prior.manifest_digest)
+    monkeypatch.setattr(multimodel, "audit_set_epoch35_source", lambda _: {**prior_source, "commit_tree": "wrong"})
+    with pytest.raises(ValueError, match="Epoch 35 Development model/Selection/Source mismatch"):
+        analyze_runs(expanded, tmp_path / "altered-expansion-source", **prior_kwargs)
+    monkeypatch.setattr(multimodel, "audit_set_epoch35_source", lambda _: prior_source)
+    preserved = analyze_runs(expanded, tmp_path / "preserved-epoch35", **prior_kwargs)
+    preserved_report = json.loads((preserved.path / "analysis.json").read_bytes())
+    assert preserved_report["source_compatibility"]["epoch35_source"] == prior_source
+    assert preserved_report["system"] == report["system"]
+
 
 def test_set_source_audit_checks_attestation_git_inventory_and_frozen_science(tmp_path, monkeypatch):
     import subprocess
@@ -247,9 +262,18 @@ def test_set_source_audit_checks_attestation_git_inventory_and_frozen_science(tm
     assert historical == old and set(changes) == {"werewolf/tom_llm/model_spec.py"}
     with pytest.raises(ValueError, match="does not match its Git commit"):
         multimodel.audit_set_compatibility({**accepted, "commit_tree": old["commit_tree"]})
+    monkeypatch.setattr(multimodel, "SET_EXPANSION_REVISION", accepted["source_revision"])
+    (base / "deployment.py").write_text("# Gemma deployment fix\n")
+    repaired = attested(commit("repair Gemma"))
+    assert multimodel.audit_set_epoch35_source(repaired) == accepted
+    with pytest.raises(ValueError, match="not an ancestor"):
+        multimodel.audit_set_epoch35_source(old)
     frozen.write_text("# altered science\n")
+    altered = attested(commit("changes prompt"))
     with pytest.raises(ValueError, match="unaudited scientific"):
-        multimodel.audit_set_compatibility(attested(commit("changes prompt")))
+        multimodel.audit_set_compatibility(altered)
+    with pytest.raises(ValueError, match="unaudited Epoch 35"):
+        multimodel.audit_set_epoch35_source(altered)
 
 
 def test_shared_test_seal_check_and_selected_legal_population(independent_test_case, monkeypatch):

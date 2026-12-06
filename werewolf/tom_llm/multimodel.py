@@ -11,6 +11,7 @@ from werewolf.canonical_collection.game_bundle import open_split_game_bundle, re
 from werewolf.tom_llm.common import digest, require
 
 SET_HISTORICAL_REVISION = "c0f60e0a47a00e11bb7557048bd6247db823c5fe"
+SET_EXPANSION_REVISION = "d22201db3e38aff31a1fed7c35b044b0fcb9d0b9"
 SET_AUDITED_FILES = {
     "configs/paper/tom-llm-models-v1.json",
     "configs/paper/tom-llm-physical-assets-v1.json",
@@ -90,11 +91,26 @@ def audit_set_compatibility(current):
     require(_git('merge-base', SET_HISTORICAL_REVISION, revision).decode().strip() == SET_HISTORICAL_REVISION,
             "historical Source is not an ancestor")
     historical = committed_source(SET_HISTORICAL_REVISION)
-    before, after = historical["file_digests"], current["file_digests"]
-    changed = {k: [before.get(k), after.get(k)] for k in sorted(before.keys() | after.keys())
-               if before.get(k) != after.get(k)}
+    changed = _source_diff(historical, current)
     require(set(changed) <= SET_AUDITED_FILES, "unaudited scientific Source change")
     return historical, changed
+
+
+def _source_diff(previous, current):
+    before, after = previous["file_digests"], current["file_digests"]
+    return {k: [before.get(k), after.get(k)] for k in sorted(before.keys() | after.keys())
+            if before.get(k) != after.get(k)}
+
+
+def audit_set_epoch35_source(current):
+    """仅核验部署修复前已封存的 Set Development Epoch 35 来源。"""
+    require(_git("merge-base", SET_EXPANSION_REVISION, current["source_revision"]).decode().strip()
+            == SET_EXPANSION_REVISION, "Epoch 35 expansion Source is not an ancestor")
+    previous = committed_source(SET_EXPANSION_REVISION)
+    require(set(_source_diff(previous, current)) <= {
+        "werewolf/tom_llm/deployment.py", "werewolf/tom_llm/multimodel.py", "werewolf/tom_llm/reference.py",
+    }, "unaudited Epoch 35 Source change")
+    return previous
 
 
 def public_games(split, collection, selection):

@@ -83,6 +83,11 @@ def profile(spec, *, root, model_directory, environment_prefix, gpu_uuid, cache_
         options.update({"load-format": "safetensors", "generation-config": "vllm"})
     if spec.key == "gemma4":
         options.update({"language-model-only": True, "enforce-eager": True, "attention-backend": "TRITON_ATTN"})
+        # Transformers 5.17 将全局头维度移到逐层配置；vLLM 0.27 仍读取旧字段。
+        options["hf-overrides"] = {"text_config": {
+            "allow_global_per_layer_attribute_access": True,
+            "global_head_dim": 512,
+        }}
     if spec.key == "ministral":
         # 本地同时保留了两种权重格式。HF索引会排除consolidated分片。
         options.update({"config-format": "hf", "load-format": "safetensors", "tokenizer-mode": "mistral",
