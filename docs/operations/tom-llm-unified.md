@@ -8,6 +8,10 @@
 
 集合配置为 `/data/yuxiao/TomBaseline-data/configs/set-based-development.yaml` 和 `/data/yuxiao/TomBaseline-data/configs/set-based-smoke.yaml`。分别使用独立的 `experiments/set-based-development` 和 `experiments/set-based-smoke`。每组冒烟使用同四条公开请求；正式组各 2,068 条。沿用下文的运行、恢复与 Epoch 35 操作。联合报告须提供配置声明的六份集合预测 Seal 和同人口 Epoch 35 Seal。
 
+Gemma 与 Hunyuan 使用独立的 `set-based-expansion-smoke.yaml` 和 `set-based-expansion-development.yaml`，对应各自独立实验根。Gemma 使用纯文本模式、Triton attention 和显式非思考模板参数。固定 Hunyuan 模板不消费 Thinking 开关，保留原生模板和冻结消息，由同一集合语法约束输出。
+
+扩展报告的六个 Run ID 预先固定为 `raw-non-thinking`、`qwen3-raw`、`mistral-raw`、`glm4-raw`、`gemma4-raw` 和 `hunyuan7b-raw`。前四组从原目录按批准的 Seal 摘要回读。报告重建新旧提交的 Source 文件摘要、校验旧模型参数与物理资产、再生成同人口公开请求并重放 Journal。评分提交的 `TomBaseline-Set-Compatibility` Git trailer 绑定经审阅的受控文件摘要。该兼容路径只用于报告，执行依旧要求与合同相同的 Source。
+
 ## 历史 BW100 实验
 
 BW100 同样由 `uns tom-llm` 执行。LLM 预测观察者可能提交的成功报告所对应的期望嫌疑质量。输入只含同一 Canonical PRE 的公开事件、存活席和指定观察者。Raw 保留已发生的发言原文，Structured 使用封存 V1 动作并解释动作词典。空动作发言仍保留事件。

@@ -39,9 +39,16 @@ def verify_model(spec, directory):
         marker = root / 'HF_REVISION'
         require(marker.is_file() and not marker.is_symlink()
                 and marker.read_text()==expected['revision']+'\n', 'registered model revision mismatch')
-    index = strict_json((root/'model.safetensors.index.json').read_bytes())
-    require(set(index['weight_map'].values())=={n for n in files if n.endswith('.safetensors')},
-            'model shard/index mismatch')
+    weights = {n for n in files if n.endswith('.safetensors')}
+    if expected.get("single_safetensors"):
+        require(weights == {"model.safetensors"}
+                and {p.name for p in root.glob("*.safetensors")} == weights
+                and not (root / "model.safetensors.index.json").exists()
+                and not (root / "model.safetensors.index.json").is_symlink(),
+                "single safetensors layout drift")
+    else:
+        index = strict_json((root/'model.safetensors.index.json').read_bytes())
+        require(set(index['weight_map'].values())==weights, 'model shard/index mismatch')
     return {'directory':str(root),'revision':expected['revision'],'files':stats,
             'verification':'revision_index_and_stat','full_weight_sha_verified':False,
             'registered_asset_spec_digest':digest(expected),'weights_loaded':False}

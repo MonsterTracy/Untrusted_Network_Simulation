@@ -12,7 +12,7 @@ from werewolf.tom_llm.task import RAW_LOCAL_MODELS, validate_task
 
 ROOT = Path(__file__).resolve().parents[2]
 REGISTRY = ROOT / 'configs/paper/tom-llm-models-v1.json'
-REGISTRY_SHA256 = "d32c0b3e7854cb7ea55a24dce9bb967e9d855ae762bbb13d542d9ff6fa930861"
+REGISTRY_SHA256 = "2cacfa555cfc4d49aa8fda2ae780d320d5423bca7f654efd0c9e0759551b63af"
 BASELINE_MODEL = "qwen35"
 LOCAL_MODELS = {**dict.fromkeys(CONDITIONS, BASELINE_MODEL), **RAW_LOCAL_MODELS}
 
@@ -54,6 +54,10 @@ def template_bytes(spec, *, row=None, model_directory=None):
         p = Path(model_directory) / source["path"]
         require(p.is_file() and not any(x.is_symlink() for x in (p, *p.parents)), "native template missing/symlink")
         raw = p.read_bytes()
+        if "json_key" in source:
+            native = strict_json(raw)[source["json_key"]]
+            require(type(native) is str and native, "invalid embedded native chat template")
+            raw = native.encode("utf-8")
         require("sha256" not in source or sha256_bytes(raw) == source["sha256"], "native model template drift")
         return raw
     if row is None:

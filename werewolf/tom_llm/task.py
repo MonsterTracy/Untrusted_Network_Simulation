@@ -12,8 +12,13 @@ RAW_LOCAL_MODELS = {
     "mistral-raw": "mistral",
     "glm4-raw": "glm4",
     "ministral-raw": "ministral",
+    "gemma4-raw": "gemma4",
+    "hunyuan7b-raw": "hunyuan7b",
 }
 SET_CONDITIONS = ("raw-non-thinking", *RAW_LOCAL_MODELS)
+EXPANSION_RUNS = ("gemma4-raw", "hunyuan7b-raw")
+SET_REPORT_METHODS = ("raw-non-thinking", "qwen3-raw", "mistral-raw", "glm4-raw", *EXPANSION_RUNS)
+ORIGINAL_SET_REPORT = ("raw-non-thinking", "qwen3-raw", "yi-raw", "mistral-raw", "glm4-raw", "ministral-raw")
 
 
 def public_tasks(prefixes, *, condition, history=None, protocol=None):

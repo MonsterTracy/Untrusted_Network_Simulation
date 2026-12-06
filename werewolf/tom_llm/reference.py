@@ -72,21 +72,27 @@ def predict_development_reference(split_path, collection, checkpoint, temporal, 
     }, files={"predictions.jsonl": canonical_jsonl_bytes(rows)})
 
 
-def open_development_reference(path, expected, public, selection, *, public_keys, source):
+def open_development_reference(path, expected, public, selection, *, public_keys, source, historical_source=None):
     """只核验公开预测。监督由报告在所有方法身份通过后连接。"""
     from werewolf.artifact_io import open_artifact_envelope
     from werewolf.tom.final_evaluation import epoch35_model_identity, align_epoch35_public_predictions
     from werewolf.tom_llm.common import require_digest
     from werewolf.tom_llm.experiment import VERSION, row_keys, safe_path
+    from werewolf.tom_llm.multimodel import SET_HISTORICAL_REVISION
 
     artifact = open_artifact_envelope(safe_path(path), expected_artifact_type=DEVELOPMENT_PREDICTIONS,
                                       expected_schema_version=VERSION)
     m = artifact.manifest
     require(artifact.manifest_digest == require_digest(expected)
             and set(m["file_table"]) == {"predictions.jsonl"}, "Epoch 35 Development Seal mismatch")
-    expected_fields = {**epoch35_model_identity(), "selection": selection, "source": source,
+    expected_fields = {**epoch35_model_identity(), "selection": selection,
                        "game_bundles": selection["game_bundles"]}
+    allowed_sources = [source]
+    if historical_source is not None:
+        require(historical_source["source_revision"] == SET_HISTORICAL_REVISION, "unapproved Epoch 35 Source")
+        allowed_sources.append(historical_source)
     require(all(m.get(k) == v for k, v in expected_fields.items())
+            and m.get("source") in allowed_sources
             and m["device"] in ("cpu", "cuda"), "Epoch 35 Development model/Selection/Source mismatch")
     inputs, coverage = align_epoch35_public_predictions(artifact, public)
     keys = row_keys(r for _, _, rows in inputs for r in rows if r["observer_alive"])

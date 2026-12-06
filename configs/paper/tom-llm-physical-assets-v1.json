@@ -313,5 +313,80 @@
         "sha256": "f59f7294e4f26383d0ea93840fe21cf197784be0842a8301a0343e8c34ed0d6d"
       }
     }
+  },
+  "gemma4": {
+    "revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
+    "single_safetensors": true,
+    "files": {
+      "chat_template.jinja": {
+        "bytes": 18569,
+        "sha256": "0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5"
+      },
+      "config.json": {
+        "bytes": 5145,
+        "sha256": "33b10c02df3c2e8536cf323d29d53262aaa2f4d11dbe19bc729373fbe90295d4"
+      },
+      "generation_config.json": {
+        "bytes": 208,
+        "sha256": "d4226bbe3117d2d253ba4609720ba82c6c4ce4627a9a6ae05387c78983ac03de"
+      },
+      "processor_config.json": {
+        "bytes": 1689,
+        "sha256": "32bdf45d2ad4cc29a0822ddd157a182de76644f0419a6228d151495256e9813c"
+      },
+      "tokenizer.json": {
+        "bytes": 32156428,
+        "sha256": "91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc"
+      },
+      "tokenizer_config.json": {
+        "bytes": 3082,
+        "sha256": "9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633"
+      },
+      "model.safetensors": {
+        "bytes": 15992595884,
+        "sha256": "cfbd3d2f1cd71bd471c37fe2bf8546d5028d41e5736f64e1ca6c6b8893125503"
+      }
+    }
+  },
+  "hunyuan7b": {
+    "revision": "6fd6ecb05e76589bc43b79f49e3619445c6b4593",
+    "files": {
+      "config.json": {
+        "bytes": 1369,
+        "sha256": "8c8192aca763cc6246aa4cb196cc1d27a79f6403fe6093b31c77abc3ff753ee8"
+      },
+      "generation_config.json": {
+        "bytes": 205,
+        "sha256": "c6b34deeebf0428323229729a4c9deae8b7f679e16446f1b70bf53b907427ee4"
+      },
+      "model.safetensors.index.json": {
+        "bytes": 29732,
+        "sha256": "ed7a4df213ba38158fc55e6b961afc0dcc11744b270bc1a1d614a66f631de111"
+      },
+      "tokenizer.json": {
+        "bytes": 16388221,
+        "sha256": "4185389a69284fdd3ebf737c6120bbeee36cbed9763151fa5bac5986a39e05d4"
+      },
+      "tokenizer_config.json": {
+        "bytes": 1023,
+        "sha256": "b2e1225428746d48b9fa435a918b7684622bbe0212ce6f822fc6005b157b2bad"
+      },
+      "model-00001-of-00004.safetensors": {
+        "bytes": 4975976336,
+        "sha256": "2c684f35f63b0a6a2749d04f8385e902be71a37e4042391de642e6d67e6249b5"
+      },
+      "model-00002-of-00004.safetensors": {
+        "bytes": 4999811728,
+        "sha256": "110b72c63814f9405003d80abefbb5ce5e7b98eb23db733322075be4b7857f8c"
+      },
+      "model-00003-of-00004.safetensors": {
+        "bytes": 4915924448,
+        "sha256": "6e4051b331f0078631868f9e30704ee1e8481b417b8675d1c183e3b5f12a3856"
+      },
+      "model-00004-of-00004.safetensors": {
+        "bytes": 117465544,
+        "sha256": "9ba9fb4b8ccdf3190b69a594cab77662f26a163256b0efb7611cffd4f96c63b8"
+      }
+    }
   }
 }

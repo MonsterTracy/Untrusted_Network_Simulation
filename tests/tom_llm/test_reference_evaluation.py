@@ -28,7 +28,7 @@ def test_report_checks_all_seals_before_supervision_and_publishes_game_macro(
     from werewolf.tom_llm import baseline_analysis, deployment, experiment, multimodel
 
     identity = final_evaluation.epoch35_model_identity()
-    source = {**experiment.source_identity(), "source_inventory_clean": True}
+    source = {**experiment.source_identity(), "source_revision": "9" * 40, "source_inventory_clean": True}
     for module in (baseline_analysis, experiment, multimodel):
         monkeypatch.setattr(module, "source_identity", lambda: source)
     monkeypatch.setattr(deployment, "baseline_root", lambda path: tmp_path)
@@ -140,15 +140,15 @@ def test_report_checks_all_seals_before_supervision_and_publishes_game_macro(
     assert mixed_report["efficiency"][cloud.key]["cached_input_tokens"]["sum"] == len(run.tasks) * 15
 
     from werewolf.tom_llm.prompt import SET_PROTOCOL
-    from werewolf.tom_llm.task import SET_CONDITIONS
+    from werewolf.tom_llm.task import ORIGINAL_SET_REPORT
 
     set_seals = {}
     # 复用合成公开输入和同一个 Epoch 35 参考。
-    for name in SET_CONDITIONS:
+    for name in ORIGINAL_SET_REPORT:
         item = experiment.prepare_run(tmp_path / "set" / name, run_id=name, protocol=SET_PROTOCOL,
                                       count_tokens=lambda _: 100, **development.kwargs)
         set_seals[item.root] = run_model(item, Replies()).manifest_digest
-    declared_set = dict.fromkeys(SET_CONDITIONS)
+    declared_set = dict.fromkeys(ORIGINAL_SET_REPORT)
     wrong = {path: value for path, value in set_seals.items() if path.name != "raw-non-thinking"}
     wrong.update({path: value for path, value in sealed.items() if path.name == "raw-non-thinking"})
     with pytest.raises(ValueError, match="unsupported schema_version"):
@@ -157,9 +157,99 @@ def test_report_checks_all_seals_before_supervision_and_publishes_game_macro(
                           protocol=SET_PROTOCOL, **kwargs)
     set_report = json.loads((result.path / "analysis.json").read_bytes())
     assert result.manifest["schema_version"] == SET_PROTOCOL
-    assert set(set_report["system"]["cells"]) == {*SET_CONDITIONS, "epoch35", "uniform"}
+    assert set(set_report["system"]["cells"]) == {*ORIGINAL_SET_REPORT, "epoch35", "uniform"}
     assert set_report["common_legal"]["row_count"] == set_report["coverage"]["primary"]
     assert set_report["diagnostics"]["raw-non-thinking"]["public"]["empty_set_rate"] == 1
+
+    from werewolf.tom_llm.task import SET_REPORT_METHODS
+    from werewolf.tom_llm import physical
+    old_source = {**source, "source_revision": multimodel.SET_HISTORICAL_REVISION}
+    registry = {}
+    runtime = {"argv_options": {"model": "/model"}, "environment_prefix": "/env", "gpu_uuid": "GPU-fixed"}
+    monkeypatch.setattr(physical, "verify_model", lambda *_: {"pinned": True})
+    monkeypatch.setattr(deployment, "profile", lambda *_a, **_kw: runtime)
+    monkeypatch.setattr(experiment, "check_cpu_parity", lambda tasks, *_: [(100, "1" * 64)] * len(tasks))
+    monkeypatch.setattr(baseline_analysis, "HISTORICAL_SET_ROOT", tmp_path / "original")
+    monkeypatch.setattr(baseline_analysis, "HISTORICAL_SET_SEALS", registry)
+    monkeypatch.setattr(baseline_analysis, "audit_set_compatibility", lambda _: (old_source, {"registry": ["old", "new"]}))
+    expanded = {}
+    for name in SET_REPORT_METHODS:
+        historic = name not in ("gemma4-raw", "hunyuan7b-raw")
+        run_source = old_source if historic else source
+        monkeypatch.setattr(experiment, "source_identity", lambda: run_source)
+        monkeypatch.setattr("werewolf.tom_llm.live_runner.source_identity", lambda: run_source)
+        root = tmp_path / ("original" if historic else "expansion") / name
+        item = experiment.prepare_run(root, run_id=name, protocol=SET_PROTOCOL, runtime=runtime,
+                                      **development.kwargs)
+        seal = run_model(item, Replies())
+        expanded[root] = seal.manifest_digest
+        if historic:
+            registry[name] = seal.manifest_digest
+
+    expanded_kwargs = {**kwargs, "expected_runs": dict.fromkeys(SET_REPORT_METHODS), "protocol": SET_PROTOCOL}
+    first, *other = expanded
+    with pytest.raises(ValueError, match="complete declared"):
+        analyze_runs({p: expanded[p] for p in other}, tmp_path / "short", **expanded_kwargs)
+    with pytest.raises(ValueError, match="unapproved historical Set Seal"):
+        analyze_runs({**expanded, first: "0" * 64}, tmp_path / "unapproved", **expanded_kwargs)
+    monkeypatch.setattr(baseline_analysis, "audit_set_compatibility", lambda _: (source, {}))
+    with pytest.raises(ValueError, match="historical Set Source"):
+        analyze_runs(expanded, tmp_path / "wrong-source", **expanded_kwargs)
+    monkeypatch.setattr(baseline_analysis, "audit_set_compatibility", lambda _: (old_source, {"registry": ["old", "new"]}))
+    historical_ref = _republish(epoch.path, tmp_path / "historical-ref", manifest_updates={"source": old_source})
+    result = analyze_runs(expanded, tmp_path / "expansion-report", **{
+        **expanded_kwargs, "reference_path": historical_ref.path, "reference_digest": historical_ref.manifest_digest})
+    report = json.loads((result.path / "analysis.json").read_bytes())
+    assert set(report["system"]["cells"]) == {*SET_REPORT_METHODS, "epoch35", "uniform"}
+    assert report["source"] == source and report["source_compatibility"]["epoch35_source"] == old_source
+    assert report["source_compatibility"]["prediction_sources"]["glm4-raw"] == old_source
+    assert report["source_compatibility"]["prediction_sources"]["gemma4-raw"] == source
+    assert report["excluded_methods"]["yi-raw"] == "smoke_length_4_of_4"
+
+
+def test_set_source_audit_checks_attestation_git_inventory_and_frozen_science(tmp_path, monkeypatch):
+    import subprocess
+    from werewolf.tom_llm import multimodel
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args])
+
+    monkeypatch.setattr(multimodel, "_git", git)
+    git("init", "-q")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "Test")
+    base = tmp_path / "werewolf/tom_llm"
+    base.mkdir(parents=True)
+    (tmp_path / "configs/paper").mkdir(parents=True)
+    (tmp_path / "configs/paper/tom-llm-models-v1.json").write_text("{}")
+    (tmp_path / "setup.py").write_text("# package\n")
+    audited, frozen = base / "model_spec.py", base / "prompt.py"
+    audited.write_text("# old models\n")
+    frozen.write_text("# frozen prompt\n")
+
+    def commit(message):
+        git("add", "--", "werewolf", "configs", "setup.py")
+        git("commit", "-qm", message)
+        return multimodel.committed_source(git("rev-parse", "HEAD").decode().strip())
+
+    old = commit("frozen")
+    monkeypatch.setattr(multimodel, "SET_HISTORICAL_REVISION", old["source_revision"])
+    audited.write_text("# new models only\n")
+    unsigned = commit("unsigned")
+    with pytest.raises(ValueError, match="lacks the Set audit"):
+        multimodel.audit_set_compatibility(unsigned)
+    def attested(source):
+        git("commit", "--allow-empty", "-qm",
+            "audited\n\nTomBaseline-Set-Compatibility: " + source["implementation_digest"])
+        return multimodel.committed_source(git("rev-parse", "HEAD").decode().strip())
+    accepted = attested(unsigned)
+    historical, changes = multimodel.audit_set_compatibility(accepted)
+    assert historical == old and set(changes) == {"werewolf/tom_llm/model_spec.py"}
+    with pytest.raises(ValueError, match="does not match its Git commit"):
+        multimodel.audit_set_compatibility({**accepted, "commit_tree": old["commit_tree"]})
+    frozen.write_text("# altered science\n")
+    with pytest.raises(ValueError, match="unaudited scientific"):
+        multimodel.audit_set_compatibility(attested(commit("changes prompt")))
 
 
 def test_shared_test_seal_check_and_selected_legal_population(independent_test_case, monkeypatch):

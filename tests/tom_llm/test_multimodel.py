@@ -122,6 +122,34 @@ def test_ministral_budget_uses_native_server_tokenizer(tmp_path, monkeypatch):
     assert check_cpu_parity([task], model, tmp_path, execution_settings(model, "ministral-raw"))[0][0] == 3
 
 
+@pytest.mark.parametrize(("key", "stops", "kwargs"), [
+    ("gemma4", [106, 50], {"enable_thinking": False}),
+    ("hunyuan7b", [127967], {}),
+])
+def test_expansion_native_templates_and_stop_tokens_in_set_wire(tmp_path, key, stops, kwargs, monkeypatch):
+    import hashlib
+    import json
+    from werewolf.tom_llm import model_spec
+    from werewolf.tom_llm.prompt import SET_PROTOCOL
+
+    rows = model_spec.registry()
+    template = rows[key]["chat_template"]
+    raw = "native chat template"
+    template["sha256"] = hashlib.sha256(raw.encode()).hexdigest()
+    p = tmp_path / template["path"]
+    p.write_text(json.dumps({"chat_template": raw}) if "json_key" in template else raw)
+    monkeypatch.setattr(model_spec, "registry", lambda: rows)
+    spec = ModelSpec(key)
+    task = next(public_tasks([_prefix()], condition=key + "-raw", protocol=SET_PROTOCOL))
+    settings = execution_settings(spec, task["condition"])
+    request = wire(task, spec, settings)
+    assert model_spec.template_bytes(spec, model_directory=tmp_path) == raw.encode()
+    assert request["messages"] == task["messages"]
+    assert request["extra_body"]["chat_template_kwargs"] == kwargs
+    assert request["extra_body"]["stop_token_ids"] == stops
+    assert "grammar" in request["extra_body"]["structured_outputs"]
+
+
 @pytest.mark.parametrize(("content", "kind", "size"), [
     ('{"suspects":[]}', "valid_empty_set", 6),
     ('{"suspects":["player5","player2"]}', "valid_nonempty_set", 2),

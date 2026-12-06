@@ -39,6 +39,31 @@ def test_weight_verification_reads_only_small_index_revision_and_stats(tmp_path,
     assert physical.verify_model(spec,root)!=first
 
 
+@pytest.mark.parametrize("key", ["gemma4", "hunyuan7b"])
+def test_expansion_checks_the_registered_weight_layout(tmp_path, monkeypatch, key):
+    spec = ModelSpec(key)
+    revision = spec.record()["revision"]
+    old = physical.strict_json(physical.ASSET_PATH.read_bytes())[key]
+    monolithic = old.get("single_safetensors", False)
+    (tmp_path / "HF_REVISION").write_text(revision + "\n")
+    weights = ["model.safetensors"] if monolithic else [f"part-{i}.safetensors" for i in range(4)]
+    index = tmp_path / "model.safetensors.index.json"
+    if not monolithic:
+        index.write_bytes(canonical_json_bytes({"weight_map": dict(zip(map(str, range(4)), weights))}))
+    for name in weights:
+        (tmp_path / name).write_bytes(b"test")
+    manifest = tmp_path / "assets.json"
+    manifest.write_bytes(canonical_json_bytes({key: {**old, "files": dict.fromkeys(weights, {"bytes": 4})}}))
+    monkeypatch.setattr(physical, "ASSET_PATH", manifest)
+    assert set(physical.verify_model(spec, tmp_path)["files"]) == set(weights)
+    if monolithic:
+        index.touch()
+    else:
+        index.write_bytes(canonical_json_bytes({"weight_map": {"0": weights[0]}}))
+    with pytest.raises(ValueError, match="layout drift|shard/index mismatch"):
+        physical.verify_model(spec, tmp_path)
+
+
 @pytest.mark.parametrize('processes,free,util',[('42',24000,0),('',100,0),('',24000,10)])
 def test_busy_selected_gpu_never_signals(processes,free,util,monkeypatch):
     calls = []
@@ -221,6 +246,16 @@ def _runtime_paths(tmp_path,monkeypatch):
     assert opts["tokenizer-mode"] == "mistral" and opts["config-format"] == "hf"
     assert opts["load-format"] == "safetensors" and opts["language-model-only"]
     assert "chat-template" not in opts and opts["max-num-seqs"] == 1
+    for key, special in (("gemma4", True), ("hunyuan7b", False)):
+        model_spec = ModelSpec(key)
+        runtime = dep.profile(model_spec, root=root, model_directory=model, environment_prefix=prefix,
+                              gpu_uuid="GPU-example", execution=execution_settings(model_spec, key + "-raw"))
+        opts = runtime["argv_options"]
+        assert opts["dtype"] == "bfloat16" and opts["generation-config"] == "vllm"
+        assert opts["load-format"] == "safetensors" and opts["max-num-seqs"] == 1
+        assert opts.get("language-model-only", False) is special
+        assert opts.get("attention-backend") == ("TRITON_ATTN" if special else None)
+        assert not opts.get("trust-remote-code", False)
 
 
 def test_request_owned_service_cannot_adopt_a_baseline_ownership_record(make_run,tmp_path,monkeypatch):

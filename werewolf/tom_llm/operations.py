@@ -8,7 +8,7 @@ from werewolf.tom_llm.experiment import VERSION,safe_path,prepare_run,open_run
 from werewolf.tom_llm.model_spec import BASELINE_MODEL, LOCAL_MODELS, ModelSpec, execution_settings
 from werewolf.tom_llm.prompt import CONDITIONS, SET_PROTOCOL
 from werewolf.tom_llm.provider_semantics import CloudSpec
-from werewolf.tom_llm.task import RAW_LOCAL_MODELS, SET_CONDITIONS
+from werewolf.tom_llm.task import ORIGINAL_SET_REPORT, RAW_LOCAL_MODELS, SET_CONDITIONS, SET_REPORT_METHODS
 
 
 def load_config(path):
@@ -48,8 +48,8 @@ def load_config(path):
     protocol = c.get("protocol", VERSION)
     require(protocol in (VERSION, SET_PROTOCOL), "unknown Baseline protocol")
     if protocol == SET_PROTOCOL:
-        require(not entries and set(c.get("report_runs", ())) == set(SET_CONDITIONS),
-                "Set configuration must declare all six local Raw methods")
+        require(not entries and set(c.get("report_runs", ())) in (set(ORIGINAL_SET_REPORT), set(SET_REPORT_METHODS)),
+                "Set configuration requires a frozen six-method report list")
     return c
 
 
@@ -166,11 +166,13 @@ def dispatch(args):
         require(spec is not None, "metadata requires a configured cloud run id")
         return HttpsTransport(spec, credentials=getattr(args, "credentials", None)).metadata()
     if args.operation == "report":
-        from werewolf.tom_llm.baseline_analysis import analyze_runs
+        from werewolf.tom_llm.baseline_analysis import HISTORICAL_SET_ROOT, HISTORICAL_SET_SEALS, analyze_runs
         planned = c.get("report_runs", list(CONDITIONS))
         submitted = keyed(args.sealed_run)
         require(set(submitted) == set(planned), "provided seals differ from the configured report run list")
-        sealed = {run_root(c, run_id): submitted[run_id] for run_id in planned}
+        expansion = c.get("protocol") == SET_PROTOCOL and set(planned) == set(SET_REPORT_METHODS)
+        sealed = {(HISTORICAL_SET_ROOT / run_id if expansion and run_id in HISTORICAL_SET_SEALS else run_root(c, run_id)):
+                  submitted[run_id] for run_id in planned}
         return analyze_runs(sealed, safe_path(args.output), split_path=safe_path(c["split"]),
                             collection=safe_path(c["collection"]), checkpoint=safe_path(c["checkpoint"]),
                             reference_path=safe_path(args.epoch35), reference_digest=args.epoch35_digest,

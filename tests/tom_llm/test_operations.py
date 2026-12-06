@@ -213,10 +213,10 @@ def test_cloud_configuration_and_fixed_smoke_population(cloud_run, tmp_path):
 
 def test_multimodel_example_declares_nine_independent_runs_without_credentials():
     from werewolf.tom_llm.model_spec import ROOT
-    from werewolf.tom_llm.task import RAW_LOCAL_MODELS
+    from werewolf.tom_llm.task import ORIGINAL_SET_REPORT
 
     config = ops.load_config(ROOT / "configs/paper/tom-llm-operations.example.yaml")
-    names = ["raw-non-thinking", *RAW_LOCAL_MODELS, "deepseek-raw", "openai-raw", "gemini-raw"]
+    names = [*ORIGINAL_SET_REPORT, "deepseek-raw", "openai-raw", "gemini-raw"]
     assert config["report_runs"] == names
     assert [ops.run_root(config, name).name for name in names] == names
     assert len({ops.local_directory(config, name) for name in names[:6]}) == 6

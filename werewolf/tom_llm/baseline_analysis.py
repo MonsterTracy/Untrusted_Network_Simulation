@@ -1,6 +1,7 @@
 """声明的预测 Seal 全部通过后才连接固定 Development 监督。"""
 
 from collections import Counter
+from pathlib import Path
 
 from werewolf.artifact_io import canonical_json_bytes, publish_artifact
 from werewolf.tom.final_evaluation import primary_prediction_rows
@@ -9,28 +10,58 @@ from werewolf.tom_llm.evaluation import compare
 from werewolf.tom_llm.experiment import VERSION, new_destination, open_run, require_development_population, row_keys
 from werewolf.tom_llm.live_runner import read_predictions
 from werewolf.tom_llm.model_spec import BASELINE_MODEL
-from werewolf.tom_llm.multimodel import public_games, source_identity
+from werewolf.tom_llm.multimodel import audit_set_compatibility, public_games, source_identity
 from werewolf.tom_llm.prompt import CONDITIONS, SET_PROTOCOL
 from werewolf.tom_llm.provider_semantics import CloudSpec
 from werewolf.tom_llm.reference import open_development_reference
 from werewolf.tom_llm.selection import open_selection
-from werewolf.tom_llm.task import SET_CONDITIONS, public_tasks
+from werewolf.tom_llm.task import ORIGINAL_SET_REPORT, SET_REPORT_METHODS, public_tasks
 
 PRIMARY_COUNTS = (1456, 1063)
 LOCAL_CONTRASTS = (("raw-thinking", "raw-non-thinking"), ("structured-non-thinking", "raw-non-thinking"))
+HISTORICAL_SET_ROOT = Path("/data/yuxiao/TomBaseline-data/experiments/set-based-development")
+HISTORICAL_SET_SEALS = {
+    "raw-non-thinking": "fe42563a6bfc1447be4970b751759e56ecad92aa2522c2d2266f35905acf4a5e",
+    "qwen3-raw": "bd7f10742f6a90113a4b5eff3f49c56a0ea09da539ff0ffcb83143e1805eb253",
+    "mistral-raw": "6e940605854d21b69c818978dd196e6c0935f8563aab9de967b0b7510b87e6dc",
+    "glm4-raw": "d3132662611587919de1dfd9ec29c202af1e0c51eeba696f4640e1b57b84607c",
+}
+
+
+def verify_historical_set_run(run, seal_digest, historical_source):
+    """旧模型保留原合同，并按当前部署实现复核其参数与物理身份。"""
+    from werewolf.tom_llm.deployment import profile
+    from werewolf.tom_llm.physical import verify_model
+
+    record = run.record
+    name = record["run_id"]
+    require(run.protocol == SET_PROTOCOL and name in HISTORICAL_SET_SEALS
+            and run.root == HISTORICAL_SET_ROOT / name and seal_digest == HISTORICAL_SET_SEALS[name],
+            "unapproved historical Set Seal")
+    require(record["source"] == historical_source and record["mode"] == "live"
+            and record["scope"] == "development", "historical Set Source/scope mismatch")
+    runtime = record["runtime"]
+    model = runtime["argv_options"]["model"]
+    require(runtime == profile(run.spec, root=run.root, model_directory=model,
+                               environment_prefix=runtime["environment_prefix"], gpu_uuid=runtime["gpu_uuid"],
+                               execution=record["execution"]), "historical Set runtime differs")
+    require(record["model_evidence"] == verify_model(run.spec, model), "historical Set model assets differ")
 
 
 def analyze_runs(sealed_runs, destination, *, split_path, collection, checkpoint, reference_path, reference_digest,
                  expected_runs=None, protocol=VERSION):
     destination = new_destination(destination)
     expected = {name: None for name in CONDITIONS} if expected_runs is None else expected_runs
-    require(protocol == VERSION or protocol == SET_PROTOCOL and set(expected) == set(SET_CONDITIONS),
-            "Set analysis must declare all six local Raw methods")
+    expansion = protocol == SET_PROTOCOL and set(expected) == set(SET_REPORT_METHODS)
+    require(protocol == VERSION or protocol == SET_PROTOCOL and (expansion or set(expected) == set(ORIGINAL_SET_REPORT)),
+            "Set analysis requires a frozen six-method report list")
     require(expected and len(sealed_runs) == len(expected), "complete declared Development seals required")
     split, selection = open_selection(split_path, checkpoint=checkpoint)
     source = source_identity()
+    historical_source, changed = audit_set_compatibility(source) if expansion else (None, None)
     public = list(public_games(split, collection, selection))
     models, seals, executions, efficiency, model_specs = {}, {}, {}, {}, {}
+    input_sources = {}
     local_bindings, mode = {}, None
     public_keys = None
     for root, seal_digest in sealed_runs.items():
@@ -38,10 +69,13 @@ def analyze_runs(sealed_runs, destination, *, split_path, collection, checkpoint
         run = open_run(root, protocol=protocol)
         record = run.record
         require(record["scope"] == "development", "smoke runs cannot enter Development analysis")
-        require(record["selection"] == selection and record["source"] == source,
-                "sealed Run Selection/Source does not match Development")
+        require(record["selection"] == selection, "sealed Run Selection does not match Development")
         name = record["run_id"]
         require(name in expected and name not in models, "undeclared or duplicate Development condition")
+        if expansion and name in HISTORICAL_SET_SEALS:
+            verify_historical_set_run(run, seal_digest, historical_source)
+        else:
+            require(record["source"] == source, "sealed Run Source does not match Development")
         cloud = isinstance(run.spec, CloudSpec)
         require(expected[name] == run.spec if cloud else expected[name] is None, "report model identity drift")
         require(mode is None or record["mode"] == mode, "cannot combine Mock and live Runs")
@@ -61,6 +95,7 @@ def analyze_runs(sealed_runs, destination, *, split_path, collection, checkpoint
                      for task in public_tasks(prefixes, condition=name, history=history, protocol=protocol)]
         require(generated == run.tasks and row_keys(rows) == public_keys, "sealed public task identity mismatch")
         models[name], seals[name], executions[name] = rows, seal.manifest_digest, record["execution"]
+        input_sources[name] = record["source"]
         model_specs[name] = {"digest": run.spec.digest, "spec": run.spec.record()}
         journal = seal.manifest["summary"]
         efficiency[name] = {
@@ -86,7 +121,8 @@ def analyze_runs(sealed_runs, destination, *, split_path, collection, checkpoint
         from werewolf.tom_llm.deployment import baseline_root
         baseline_root(destination)
     reference, inputs, coverage = open_development_reference(
-        reference_path, reference_digest, public, selection, public_keys=public_keys, source=source)
+        reference_path, reference_digest, public, selection, public_keys=public_keys, source=source,
+        historical_source=historical_source)
     primary, population = primary_prediction_rows(inputs)
     nu_count = sum(row["nu"] for row in population)
     require((len(primary), nu_count) == PRIMARY_COUNTS, "frozen Primary or NU population drift")
@@ -122,6 +158,13 @@ def analyze_runs(sealed_runs, destination, *, split_path, collection, checkpoint
         **compare(primary, models, selection["game_bundles"], epoch35=True, contrasts=contrasts,
                   protocol=protocol),
     }
+    if expansion:
+        result["report_runs"] = list(SET_REPORT_METHODS)
+        result["excluded_methods"] = {"yi-raw": "smoke_length_4_of_4", "ministral-raw": "smoke_not_sent"}
+        result["source_compatibility"] = {
+            "prediction_sources": input_sources, "epoch35_source": reference.manifest["source"],
+            "audited_file_differences": changed, "historical_set_seals": HISTORICAL_SET_SEALS,
+        }
     return publish_artifact(destination, manifest_fields={
         "artifact_type": "tom_baseline_analysis", "schema_version": protocol,
         "scope": "development", "mode": mode, **evidence,
