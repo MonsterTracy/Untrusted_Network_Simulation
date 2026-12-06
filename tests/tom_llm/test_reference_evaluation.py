@@ -303,6 +303,7 @@ def test_shared_test_seal_check_and_selected_legal_population(independent_test_c
     with pytest.raises(ValueError, match="Seal mismatch"):
         load(chosen, keys)
     monkeypatch.setattr(reference, "PREDICTION_SEAL", seal.manifest_digest)
+    monkeypatch.setattr(reference, "TEST_PREDICTION_SOURCE", case.source["source_revision"])
     with pytest.raises(ValueError, match="Selection mismatch"):
         load({**chosen, "seed": 1729}, keys)
     with pytest.raises(ValueError, match="do not align"):
@@ -342,3 +343,150 @@ def test_game_macro_uniform_fallback_and_paired_nu_are_population_exact():
         compare(gold, {"A": a[1:]}, ["a", "b"])
     with pytest.raises(ValueError, match="coverage"):
         compare(gold, {"A": [*a, a[0]]}, ["a", "b"])
+
+
+def test_independent_set_report_requires_six_aligned_seals_before_supervision(
+        independent_test_case, make_run, tmp_path, monkeypatch):
+    import shutil
+
+    from tests.development_publication.test_development_publication import _republish
+    from werewolf.artifact_io import canonical_json_bytes, canonical_jsonl_bytes
+    from werewolf.tom_llm import baseline_analysis, deployment, experiment, live_runner, operations, physical
+    from werewolf.tom_llm.common import digest
+    from werewolf.tom_llm.evaluation import TEST_EVALUATION_DIGEST
+    from werewolf.tom_llm.model_spec import LOCAL_MODELS, ModelSpec
+    from werewolf.tom_llm.prompt import SET_PROTOCOL
+    from werewolf.tom_llm.task import SET_REPORT_METHODS, public_tasks
+
+    case = independent_test_case
+    source = {**case.source, "source_inventory_clean": True}
+    for module in (baseline_analysis, experiment, live_runner):
+        monkeypatch.setattr(module, "source_identity", lambda: source)
+    monkeypatch.setattr(deployment, "baseline_root", lambda _: tmp_path)
+    old = make_run(protocol=SET_PROTOCOL)
+    old_seal = run_model(old, Replies())
+
+    split_path = case.split.artifact.path
+    epoch = final_evaluation.predict_independent_test(split_path, case.collection, "checkpoint", "temporal",
+                                                      tmp_path / "test-reference")
+    monkeypatch.setattr(selection, "TEST_SPLIT_DIGEST", case.split.digest)
+    monkeypatch.setattr(selection, "TEST_SIZE", 2)
+    monkeypatch.setattr(selection, "TEST_COUNT", 2)
+    split, frozen = selection.open_selection(split_path, scope=experiment.TEST_SCOPE)
+    tasks = [task for _, pres in experiment.public_games(split, case.collection, frozen)
+             for task in public_tasks(pres, condition="raw-non-thinking", protocol=SET_PROTOCOL)]
+    keys = row_keys(tasks)
+    monkeypatch.setattr(experiment, "TEST_SELECTION_DIGEST", digest(frozen))
+    monkeypatch.setattr(experiment, "TEST_PUBLIC_ROWS_DIGEST", digest(keys))
+    monkeypatch.setattr(experiment, "TEST_PUBLIC_COUNTS", (2, 2, len(keys)))
+    monkeypatch.setattr(reference, "PREDICTION_SEAL", epoch.manifest_digest)
+    monkeypatch.setattr(reference, "TEST_PREDICTION_SOURCE", case.source["source_revision"])
+    monkeypatch.setattr(physical, "verify_model", lambda spec, _: {"model": spec.key})
+    monkeypatch.setattr(experiment, "check_cpu_parity", lambda tasks, *_: [(100, "1"*64)] * len(tasks))
+    monkeypatch.setattr(experiment, "TEST_MODEL_BINDINGS", {
+        name: (ModelSpec(LOCAL_MODELS[name]).digest, digest({"model": LOCAL_MODELS[name]}))
+        for name in SET_REPORT_METHODS})
+
+    opened = []
+    original = Path.open
+    def checked(path, *args, **kwargs):
+        if path.name in {"belief_observations.jsonl", "private_replay_evidence.json"}:
+            opened.append(path)
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", checked)
+
+    prepared, seals = {}, {}
+    runtime = {"argv_options": {"model": "/models/mock"}, "gpu_uuid": experiment.TEST_GPU,
+               "environment_prefix": experiment.TEST_ENV}
+    args = {"split_path": split_path, "collection": case.collection, "checkpoint": tmp_path / "checkpoint",
+            "scope": experiment.TEST_SCOPE, "protocol": SET_PROTOCOL}
+    for name in SET_REPORT_METHODS:
+        run = experiment.prepare_run(tmp_path / "test-runs" / name, run_id=name, runtime=runtime, **args)
+        prepared[name] = experiment.open_run(run.root, protocol=SET_PROTOCOL, check_source=True)
+        assert run.record["evaluation_protocol_digest"] == TEST_EVALUATION_DIGEST
+        if name == SET_REPORT_METHODS[0]:
+            def interrupted(_):
+                raise RuntimeError("interrupted after receipt")
+            with pytest.raises(RuntimeError, match="interrupted"):
+                run_model(run, Replies(), after_received=interrupted)
+            resumed = Replies()
+            sealed = run_model(run, resumed, resume=True)
+            assert len(resumed.calls) == len(keys) - 1
+        else:
+            sealed = run_model(run, Replies())
+        assert sealed.manifest["scope"] == experiment.TEST_SCOPE
+        seals[run.root] = sealed.manifest_digest
+
+    first = prepared[SET_REPORT_METHODS[0]]
+    others = {p: d for p, d in seals.items() if p != first.root}
+    cfg = {"output_root": str(first.root.parent), "protocol": SET_PROTOCOL,
+           "model_directory": "/models/mock", "scope": "development"}
+    with pytest.raises(ValueError, match="scope differs"):
+        operations.configured_run(cfg, first.record["run_id"], with_tasks=False)
+    cfg["scope"] = experiment.TEST_SCOPE
+    assert operations.configured_run(cfg, first.record["run_id"], with_tasks=False).record == first.record
+
+    destination = tmp_path / "test-report"
+    kwargs = {**args, "reference_path": epoch.path, "reference_digest": epoch.manifest_digest,
+              "expected_runs": dict.fromkeys(SET_REPORT_METHODS)}
+
+    def rejected(submitted, reason, **changes):
+        with pytest.raises(ValueError, match=reason):
+            analyze_runs(submitted, destination, **{**kwargs, **changes})
+        assert not opened and not destination.exists()
+
+    rejected(others, "complete declared")
+    rejected(seals, "six-model list", expected_runs=dict.fromkeys(SET_REPORT_METHODS[:-1]))
+    rejected({**others, first.root: "0"*64}, "seal identity")
+    rejected({**others, old.root: old_seal.manifest_digest}, "Run scope")
+    rejected(seals, "Reference Seal mismatch", reference_digest="0"*64)
+
+    for field, value, reason in (
+        ("selection", {**frozen, "seed": 0}, "Selection"),
+        ("model_spec_digest", "0"*64, "ModelSpec drift"),
+        ("evaluation_protocol_digest", "0"*64, "evaluation protocol"),
+        ("wire_digest", "0"*64, "Wire drift"),
+    ):
+        root = tmp_path / field / first.root.name
+        record = {**first.record, field: value}
+        _republish(first.artifact.path, root / "contract", files={
+            "record.json": canonical_json_bytes(record), "requests.jsonl": canonical_jsonl_bytes(first.tasks),
+        }, manifest_updates={"record_digest": digest(record)})
+        rejected({**others, root: seals[first.root]}, reason)
+
+    root = tmp_path / "incomplete" / first.root.name
+    shutil.copytree(first.root / "contract", root / "contract")
+    shutil.copyfile(first.root / "requests.jsonl", root / "requests.jsonl")
+    rows = [json.loads(line) for line in (first.root / "seal/predictions.jsonl").read_bytes().splitlines()][:-1]
+    broken = _republish(first.root / "seal", root / "seal", files={
+        "predictions.jsonl": canonical_jsonl_bytes(rows)}, manifest_updates={"rows_digest": digest(rows)})
+    rejected({**others, root: broken.manifest_digest}, "coverage drift")
+
+    result = analyze_runs(seals, destination, **kwargs)
+    r = json.loads((result.path / "analysis.json").read_bytes())
+    assert result.manifest["scope"] == experiment.TEST_SCOPE
+    assert set(result.manifest["file_table"]) == {"analysis.json", "metrics.csv", "paired.csv",
+                                                   "per-game.csv", "population.csv"}
+    assert r["test_identity"]["evaluation_protocol_digest"] == TEST_EVALUATION_DIGEST
+    assert len(opened) == 4 and {p.parents[1].name for p in opened} == set(case.games)
+    assert r["coverage"]["primary"] == sum(g["primary"] for g in r["coverage"]["per_game"].values())
+    assert 0 < r["coverage"]["nu"] < r["coverage"]["primary"]
+    assert len(r["system"]["games"]) == 2 and len(r["system"]["nu_games"]) == 1
+    assert r["supplement"]["r1"]["sensitivity"]["1e-06"]["kl"]["metrics"]["uniform"] == r["system"]["cells"]["uniform"]["kl"]
+    assert r["supplement"]["r3"]["by_epsilon"]["0.0"]["pairs"]["epoch35"]["uniform"]["wins"] in (0, 1, 2)
+
+
+def test_independent_supplement_ties_jsd_and_position_invariance():
+    import numpy as np
+
+    from werewolf.tom_llm.evaluation import jensen_shannon, tie_aware_hit
+
+    q = np.array([[1., 0., 0., 0., 0., 0.], [.5, .5, 0., 0., 0., 0.]])
+    p = np.array([[0., 1., 0., 0., 0., 0.], [1 / 6] * 6])
+    hits, sizes = tie_aware_hit(q, p)
+    assert hits.tolist() == [0., 2 / 6] and sizes.tolist() == [1, 6]
+    assert jensen_shannon(q, p)[0] == pytest.approx(math.log(2))
+    perm = [2, 1, 5, 0, 3, 4]
+    assert np.array_equal(tie_aware_hit(q[:, perm], p[:, perm])[0], hits)
+    assert np.allclose(jensen_shannon(q[:, perm], p[:, perm]), jensen_shannon(p, q))
+    assert np.array_equal(jensen_shannon(q, q), [0., 0.])

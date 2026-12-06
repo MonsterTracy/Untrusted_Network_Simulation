@@ -213,3 +213,28 @@ time "$PY" -B -m werewolf.cli tom-llm --config "$CFG" --credentials "$KEYS" run 
 ```
 
 独立终端用同一配置及 `status --run-id RUN_ID` 查状态。先核对已有 Journal，只有明确可继续时使用 `run --resume --execute-live`。同一 Run 的 Journal 接受一个在途请求，未知结果会阻断后续执行。各本地模型和云端使用各自的 Run 锁。当前 `max-num-seqs=1` 与串行客户端匹配，单独调大该值不会形成连续批处理。全部九组 Seal 和 Epoch 35 Seal 到齐后，再按配置声明逐组传入已记录的可信摘要执行 `report`。
+## 正式 Set Independent Test
+
+正式配置为 `/data/yuxiao/TomBaseline-data/configs/set-based-independent-test.yaml`，设置
+`scope: independent_test`，并只声明 `raw-non-thinking`、`qwen3-raw`、`mistral-raw`、
+`glm4-raw`、`gemma4-raw`、`hunyuan7b-raw` 六组。输出根为
+`/data/yuxiao/TomBaseline-data/experiments/set-based-independent-test`。合同记录冻结
+150 局、2,027 个 PRE 和每组 11,614 条存活观察者请求。原生模板、模型、解码和 GPU 沿用
+Development。Test 无 Smoke 条件。
+
+取得正式运行授权后，使用现有 `prepare`、`run --execute-live`、`status` 和
+`report`。六组按同一张 GPU 串行执行。已封存的 Run 回读原 Seal。中断后先看
+`status` 和所属服务状态。服务已退出并且状态为 `pending`、`not_executed` 或
+`received` 时，可显式使用 `run --resume --execute-live`。原 Journal 会保留
+已完成请求，已持久化但未完成解析的回包会重解析。遇到 `dispatched`、`unknown`、
+损坏回包或服务归属异常，保留证据，停止派发。收到授权且确认服务归属后，可通过
+`stop` 退出所属服务。GPU 释放核验继续使用原空闲条件。
+
+六份正式 Test Seal 全部就绪后，通过 `report` 为每组提供明确的
+`--sealed-run RUN_ID=DIGEST`，并绑定 `--epoch35` 到原千局 `predictions`、
+`--epoch35-digest` 到 `a6e7ddecbb47f3c7798d886340a4a6f8493c9170e5f9737fee56d7bb6afb509c`。
+评分先核验六 Seal、冻结评价身份与 Epoch 35 公开对齐，再读取入选游戏的监督并计算
+实际 Primary、NU。正式 System KL 使用 `epsilon=1e-6`，报告同时封存 TV、固定
+Top-1 NU、Tie-aware Top-1 NU、未平滑 JSD 和平滑敏感性。联合 Analysis 直接提供
+`analysis.json`、`metrics.csv`、`paired.csv`、`per-game.csv`、`population.csv`。
+旧 Development 报告按其原 Source 追溯。

@@ -6,12 +6,16 @@ from werewolf.tom_llm import selection as selection_rules
 from werewolf.tom_llm.task import ROW_FIELDS
 
 PREDICTION_SEAL = "a6e7ddecbb47f3c7798d886340a4a6f8493c9170e5f9737fee56d7bb6afb509c"
+TEST_PREDICTION_SOURCE = "ffea5ba23968b0b8bda943b47a243831383ec42e"
+TEST_PARENT_ANALYSIS = "bc471578c108a9b61666138063994e8054253107cedb17c7030b13d60e8170a8"
 
 
-def open_reference(split_path, collection, predictions, selection, *, public_keys):
-    """核验既有 Seal 与完整公开人口后，仅读入选游戏的 Test 监督。"""
-    seal, binding, model, inputs, _ = open_independent_test_predictions(
-        split_path, collection, predictions, PREDICTION_SEAL)
+def open_test_public_reference(split_path, collection, predictions, selection, *, public_keys, expected):
+    """核验千局预测 Seal 并返回固定子集的公开对齐结果。"""
+    require(expected == PREDICTION_SEAL, "Independent Test Reference Seal mismatch")
+    seal, binding, model, inputs, _ = open_independent_test_predictions(split_path, collection, predictions, expected)
+    require(seal.manifest["source"]["source_revision"] == TEST_PREDICTION_SOURCE,
+            "Independent Test Reference Source mismatch")
     games = selection["game_bundles"]
     sealed_games = binding["game_bundles"]
     selected_ids = selection_rules.select_games(sealed_games, scope="independent_test",
@@ -22,9 +26,19 @@ def open_reference(split_path, collection, predictions, selection, *, public_key
             and selection["parent"]["independent_test_identity_digest"] == binding["independent_test_identity_digest"]
             and all(binding["game_bundles"].get(g) == v for g, v in games.items()), "Reference/Selection mismatch")
     selected = [item for item in inputs if item[0].manifest["game_id"] in games]
-    expected = [tuple(row[k] for k in ROW_FIELDS) for _, _, rows in selected
-                for row in rows if row["observer_alive"]]
-    require(expected == public_keys, "LLM requests do not align with all selected public observations")
+    matched_keys = [tuple(row[k] for k in ROW_FIELDS) for _, _, rows in selected
+                    for row in rows if row["observer_alive"]]
+    require(matched_keys == public_keys, "LLM requests do not align with all selected public observations")
+    coverage = {"game_count": len(selected), "pre_count": sum(len(pres) for _, pres, _ in selected),
+                "public_prediction_row_count": sum(len(rows) for _, _, rows in selected),
+                "public_alive_row_count": len(public_keys)}
+    return seal, model, selected, coverage
+
+
+def open_reference(split_path, collection, predictions, selection, *, public_keys):
+    """核验既有 Seal 与完整公开人口后，仅读入选游戏的 Test 监督。"""
+    seal, model, selected, _ = open_test_public_reference(
+        split_path, collection, predictions, selection, public_keys=public_keys, expected=PREDICTION_SEAL)
     primary, population = primary_prediction_rows(selected)
     return {"seal_digest": seal.manifest_digest, **model}, primary, population
 

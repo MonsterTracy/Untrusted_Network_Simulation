@@ -6,14 +6,18 @@ from pathlib import Path
 from werewolf.artifact_io import canonical_json_bytes, publish_artifact
 from werewolf.tom.final_evaluation import primary_prediction_rows
 from werewolf.tom_llm.common import digest, require, require_digest
-from werewolf.tom_llm.evaluation import compare
-from werewolf.tom_llm.experiment import VERSION, new_destination, open_run, require_development_population, row_keys
+from werewolf.tom_llm.evaluation import (
+    TEST_EVALUATION_DIGEST, TEST_EVALUATION_PROTOCOL, compare, independent_test_csv, independent_test_diagnostics,
+)
+from werewolf.tom_llm.experiment import (
+    TEST_SCOPE, VERSION, new_destination, open_run, require_development_population, require_test_population, row_keys,
+)
 from werewolf.tom_llm.live_runner import read_predictions
 from werewolf.tom_llm.model_spec import BASELINE_MODEL
 from werewolf.tom_llm.multimodel import audit_set_compatibility, public_games, source_identity
 from werewolf.tom_llm.prompt import CONDITIONS, SET_PROTOCOL
 from werewolf.tom_llm.provider_semantics import CloudSpec
-from werewolf.tom_llm.reference import open_development_reference
+from werewolf.tom_llm.reference import TEST_PARENT_ANALYSIS, open_development_reference, open_test_public_reference
 from werewolf.tom_llm.selection import open_selection
 from werewolf.tom_llm.task import ORIGINAL_SET_REPORT, SET_REPORT_METHODS, public_tasks
 
@@ -49,14 +53,18 @@ def verify_historical_set_run(run, seal_digest, historical_source):
 
 
 def analyze_runs(sealed_runs, destination, *, split_path, collection, checkpoint, reference_path, reference_digest,
-                 expected_runs=None, protocol=VERSION):
+                 expected_runs=None, protocol=VERSION, scope="development"):
     destination = new_destination(destination)
     expected = {name: None for name in CONDITIONS} if expected_runs is None else expected_runs
-    expansion = protocol == SET_PROTOCOL and set(expected) == set(SET_REPORT_METHODS)
-    require(protocol == VERSION or protocol == SET_PROTOCOL and (expansion or set(expected) == set(ORIGINAL_SET_REPORT)),
+    test = scope == TEST_SCOPE
+    require(scope == "development" or test and protocol == SET_PROTOCOL
+            and set(expected) == set(SET_REPORT_METHODS), "Independent Test requires the frozen six-model list")
+    expansion = not test and protocol == SET_PROTOCOL and set(expected) == set(SET_REPORT_METHODS)
+    require(test or protocol == VERSION or protocol == SET_PROTOCOL and (expansion or set(expected) == set(ORIGINAL_SET_REPORT)),
             "Set analysis requires a frozen six-method report list")
-    require(expected and len(sealed_runs) == len(expected), "complete declared Development seals required")
-    split, selection = open_selection(split_path, checkpoint=checkpoint)
+    require(expected and len(sealed_runs) == len(expected), "complete declared seals required")
+    split, selection = (open_selection(split_path, scope=TEST_SCOPE) if test
+                        else open_selection(split_path, checkpoint=checkpoint))
     source = source_identity()
     historical_source, changed = audit_set_compatibility(source) if expansion else (None, None)
     public = list(public_games(split, collection, selection))
@@ -68,8 +76,11 @@ def analyze_runs(sealed_runs, destination, *, split_path, collection, checkpoint
         require_digest(seal_digest)
         run = open_run(root, protocol=protocol)
         record = run.record
-        require(record["scope"] == "development", "smoke runs cannot enter Development analysis")
-        require(record["selection"] == selection, "sealed Run Selection does not match Development")
+        require(record["scope"] == scope, "sealed Run scope mismatch; smoke cannot enter formal analysis")
+        require(record["selection"] == selection, "sealed Run Selection does not match analysis")
+        if test:
+            require(record["mode"] == "live" and record["evaluation_protocol_digest"] == TEST_EVALUATION_DIGEST,
+                    "Independent Test requires a live Run and the frozen evaluation protocol")
         name = record["run_id"]
         require(name in expected and name not in models, "undeclared or duplicate Development condition")
         if expansion and name in HISTORICAL_SET_SEALS:
@@ -89,7 +100,7 @@ def analyze_runs(sealed_runs, destination, *, split_path, collection, checkpoint
         seal, rows = read_predictions(run, seal_digest)
         if public_keys is None:
             public_keys = row_keys(run.tasks)
-            require_development_population(selection, public_keys)
+            (require_test_population if test else require_development_population)(selection, public_keys)
         history = run.spec.record()["history"] if cloud else None
         generated = [task for _, prefixes in public
                      for task in public_tasks(prefixes, condition=name, history=history, protocol=protocol)]
@@ -120,13 +131,22 @@ def analyze_runs(sealed_runs, destination, *, split_path, collection, checkpoint
     if mode == "live":
         from werewolf.tom_llm.deployment import baseline_root
         baseline_root(destination)
-    reference, inputs, coverage = open_development_reference(
-        reference_path, reference_digest, public, selection, public_keys=public_keys, source=source,
-        historical_source=historical_source)
+    if test:
+        reference, _, inputs, coverage = open_test_public_reference(
+            split_path, collection, reference_path, selection, public_keys=public_keys, expected=reference_digest)
+    else:
+        reference, inputs, coverage = open_development_reference(
+            reference_path, reference_digest, public, selection, public_keys=public_keys, source=source,
+            historical_source=historical_source)
     primary, population = primary_prediction_rows(inputs)
     nu_count = sum(row["nu"] for row in population)
-    require((len(primary), nu_count) == PRIMARY_COUNTS, "frozen Primary or NU population drift")
-    efficiency["epoch35"] = {**reference.manifest["timing"], "device": reference.manifest["device"]}
+    if test:
+        missing = set(selection["game_bundles"]) - {row["game_id"] for row in primary}
+        require(not missing, f"Independent Test games without Primary rows: {sorted(missing)}")
+        require(nu_count > 0, "Independent Test has no NU rows")
+    else:
+        require((len(primary), nu_count) == PRIMARY_COUNTS, "frozen Primary or NU population drift")
+    efficiency["epoch35"] = {**reference.manifest.get("timing", {}), "device": reference.manifest["device"]}
     evidence = {"prediction_seals": seals, "epoch35_seal": reference.manifest_digest}
     deepseek = {m["spec"]["history"]: name for name, m in model_specs.items()
                 if m["spec"].get("provider") == "deepseek"}
@@ -165,7 +185,29 @@ def analyze_runs(sealed_runs, destination, *, split_path, collection, checkpoint
             "prediction_sources": input_sources, "epoch35_source": reference.manifest["source"],
             "audited_file_differences": changed, "historical_set_seals": HISTORICAL_SET_SEALS,
         }
-    return publish_artifact(destination, manifest_fields={
-        "artifact_type": "tom_baseline_analysis", "schema_version": protocol,
-        "scope": "development", "mode": mode, **evidence,
-    }, files={"analysis.json": canonical_json_bytes(result)})
+    fields = {"artifact_type": "tom_baseline_analysis", "schema_version": protocol,
+              "scope": scope, "mode": mode, **evidence}
+    if test:
+        fields.update(selection_digest=digest(selection), public_identity_digest=digest(public_keys),
+                      primary_identity_digest=digest(population), evaluation_protocol_digest=TEST_EVALUATION_DIGEST)
+        result.update(
+            report_runs=list(SET_REPORT_METHODS), scope=scope, test_identity=fields,
+            evaluation_protocol=TEST_EVALUATION_PROTOCOL,
+            prediction_sources=input_sources, epoch35_source=reference.manifest["source"],
+            epoch35_parent_analysis_seal=TEST_PARENT_ANALYSIS,
+            epoch35_model={k: reference.manifest[k] for k in ("checkpoint_digest", "graph_digest",
+                                                            "temporal_artifact_digest")},
+            excluded_methods={"yi-raw": "smoke_length_4_of_4", "ministral-raw": "smoke_not_sent"},
+        )
+        result["coverage"]["per_game"] = {
+            game: {"pre": len(prefixes), "epoch35_rows": len(rows),
+                   "public_requests": sum(row["observer_alive"] for row in rows),
+                   "primary": result["system"]["cells"]["epoch35"]["game_scores"][game]["row_count"],
+                   "nu": sum(row["game_id"] == game and row["nu"] for row in population)}
+            for bundle, prefixes, rows in inputs for game in (bundle.manifest["game_id"],)
+        }
+        result["supplement"] = independent_test_diagnostics(primary, models, result["system"])
+    files = {"analysis.json": canonical_json_bytes(result)}
+    if test:
+        files.update(independent_test_csv(result))
+    return publish_artifact(destination, manifest_fields=fields, files=files)

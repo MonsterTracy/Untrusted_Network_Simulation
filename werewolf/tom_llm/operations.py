@@ -4,7 +4,7 @@ import json
 import sys
 
 from werewolf.tom_llm.common import require,strict_json
-from werewolf.tom_llm.experiment import VERSION,safe_path,prepare_run,open_run
+from werewolf.tom_llm.experiment import TEST_SCOPE, VERSION,safe_path,prepare_run,open_run
 from werewolf.tom_llm.model_spec import BASELINE_MODEL, LOCAL_MODELS, ModelSpec, execution_settings
 from werewolf.tom_llm.prompt import CONDITIONS, SET_PROTOCOL
 from werewolf.tom_llm.provider_semantics import CloudSpec
@@ -27,7 +27,7 @@ def load_config(path):
     common = {"output_root", "split", "collection", "checkpoint"}
     local = {"gpu_uuid", "model_directory", "environment_prefix"}
     all_local = local | {"local_model_directories"}
-    require(type(c) is dict and common <= set(c) <= common | all_local | {"cloud_runs", "report_runs", "protocol"}
+    require(type(c) is dict and common <= set(c) <= common | all_local | {"cloud_runs", "report_runs", "protocol", "scope"}
             and (not set(c) & all_local or local <= set(c)), "Development Baseline configuration fields differ")
     extra_models = c.get("local_model_directories", {})
     require(type(extra_models) is dict and set(extra_models) <= set(RAW_LOCAL_MODELS.values())
@@ -50,6 +50,9 @@ def load_config(path):
     if protocol == SET_PROTOCOL:
         require(not entries and set(c.get("report_runs", ())) in (set(ORIGINAL_SET_REPORT), set(SET_REPORT_METHODS)),
                 "Set configuration requires a frozen six-method report list")
+    scope = c.get("scope", "development")
+    require(scope == "development" or scope == TEST_SCOPE and protocol == SET_PROTOCOL
+            and set(c.get("report_runs", ())) == set(SET_REPORT_METHODS), "invalid Independent Test setup")
     return c
 
 
@@ -67,7 +70,15 @@ def local_directory(c, run_id):
 def run_root(c, run_id):
     require(c.get("protocol") != SET_PROTOCOL or run_id in SET_CONDITIONS, "Set requires a local Raw condition")
     require(local_directory(c, run_id) is not None or cloud_spec(c, run_id) is not None, 'invalid run-id')
+    require(c.get("scope") != TEST_SCOPE or run_id in SET_REPORT_METHODS, "run is outside the frozen Test model list")
     return safe_path(c['output_root'])/run_id
+
+
+def configured_run(c, run_id, **kwargs):
+    run = open_run(run_root(c, run_id), protocol=c.get("protocol", VERSION), **kwargs)
+    require((run.record["scope"] == TEST_SCOPE) == (c.get("scope") == TEST_SCOPE),
+            "Run scope differs from configuration")
+    return run
 
 
 def keyed(values):
@@ -95,14 +106,15 @@ def prepare(c, args):
                       execution=execution_settings(spec, args.run_id))
     return prepare_run(root, run_id=args.run_id, split_path=safe_path(c["split"]),
                        collection=safe_path(c["collection"]), checkpoint=safe_path(c["checkpoint"]),
-                       smoke=args.smoke, runtime=runtime, protocol=c.get("protocol", VERSION))
+                       smoke=args.smoke, runtime=runtime, protocol=c.get("protocol", VERSION),
+                       scope=c.get("scope", "development"))
 
 
 def execute(c, args):
     from werewolf.tom_llm.live_runner import HttpsTransport, Journal,run_lock,run_model,recover_received,read_predictions
     require(args.execute_live and sys.platform=='linux','explicit --execute-live on Ubuntu required')
     root = run_root(c, args.run_id)
-    run = open_run(root, check_source=True, protocol=c.get("protocol", VERSION))
+    run = configured_run(c, args.run_id, check_source=True)
     require(run.record["mode"] == "live", "CPU/Mock Run cannot start a real model")
     cloud = cloud_spec(c, args.run_id)
     require(cloud == run.spec if isinstance(run.spec, CloudSpec) else cloud is None,
@@ -170,17 +182,19 @@ def dispatch(args):
         planned = c.get("report_runs", list(CONDITIONS))
         submitted = keyed(args.sealed_run)
         require(set(submitted) == set(planned), "provided seals differ from the configured report run list")
-        expansion = c.get("protocol") == SET_PROTOCOL and set(planned) == set(SET_REPORT_METHODS)
+        scope = c.get("scope", "development")
+        expansion = scope == "development" and c.get("protocol") == SET_PROTOCOL and set(planned) == set(SET_REPORT_METHODS)
         sealed = {(HISTORICAL_SET_ROOT / run_id if expansion and run_id in HISTORICAL_SET_SEALS else run_root(c, run_id)):
                   submitted[run_id] for run_id in planned}
         return analyze_runs(sealed, safe_path(args.output), split_path=safe_path(c["split"]),
                             collection=safe_path(c["collection"]), checkpoint=safe_path(c["checkpoint"]),
                             reference_path=safe_path(args.epoch35), reference_digest=args.epoch35_digest,
                             expected_runs={name: cloud_spec(c, name) for name in planned},
-                            protocol=c.get("protocol", VERSION))
+                            protocol=c.get("protocol", VERSION), scope=scope)
     if args.operation == "predict-epoch35":
         from werewolf.tom_llm.reference import predict_development_reference
 
+        require(c.get("scope") != TEST_SCOPE, "Independent Test reuses the frozen Epoch 35 prediction Seal")
         return predict_development_reference(safe_path(c["split"]), safe_path(c["collection"]),
             safe_path(c["checkpoint"]), safe_path(args.temporal), safe_path(c["output_root"])/"epoch35",
             device=args.device)
@@ -188,7 +202,7 @@ def dispatch(args):
         return prepare(c, args).artifact
     if args.operation=='run':
         return execute(c,args)
-    run = open_run(run_root(c,args.run_id),with_tasks=False,protocol=c.get("protocol", VERSION))
+    run = configured_run(c, args.run_id, with_tasks=False)
     from werewolf.tom_llm.service_manager import Service
     if args.operation=='stop':
         require(run.record['mode']=='live' and run.record["runtime"] is not None, 'owned local Run runtime required')

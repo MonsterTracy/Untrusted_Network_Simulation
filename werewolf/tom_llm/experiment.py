@@ -1,4 +1,4 @@
-"""开发 Run 合同，公开任务与执行元数据同一次封存。"""
+"""Run 合同，公开任务与执行元数据同一次封存。"""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -7,17 +7,44 @@ from werewolf.artifact_io import (
     canonical_json_bytes, canonical_jsonl_bytes, open_artifact_envelope, publish_artifact, read_artifact_file,
 )
 from werewolf.tom_llm.common import digest, require, require_digest, strict_json
-from werewolf.tom_llm.model_spec import LOCAL_MODELS, ModelSpec, check_cpu_parity, execution_settings, input_limit
+from werewolf.tom_llm.model_spec import LOCAL_MODELS, ModelSpec, check_cpu_parity, execution_settings, input_limit, wire
 from werewolf.tom_llm.multimodel import public_games, source_identity
 from werewolf.tom_llm.prompt import SET_PROTOCOL
 from werewolf.tom_llm.provider_semantics import CloudSpec
 from werewolf.tom_llm.selection import open_selection
-from werewolf.tom_llm.task import RAW_LOCAL_MODELS, ROW_FIELDS, SET_CONDITIONS, public_tasks, validate_task
+from werewolf.tom_llm.task import RAW_LOCAL_MODELS, ROW_FIELDS, SET_CONDITIONS, SET_REPORT_METHODS, public_tasks, validate_task
 
 VERSION = "classic7_bounded_weight_execution"
 SELECTION_DIGEST = "0d3da7b28cf287bb52ce3713c8da33f527302da25c8436fc1e24a257e6393a11"
 PUBLIC_ROWS_DIGEST = "98838cf4aa619bb83e6ac6d46d39d28223ec6e8cae86de17acc6b4ca90492d47"
 PUBLIC_COUNTS = (30, 360, 2068)
+TEST_SCOPE = "independent_test"
+TEST_SELECTION_DIGEST = "519d71c647d6d20e46071807f59a89e798a296e77f08d839d3487ff1981f2ebe"
+TEST_PUBLIC_ROWS_DIGEST = "07c3a78dc0ff7ab0644cab8f526af48dc033cc57f1ca2b8d815bbd17051920d8"
+TEST_PUBLIC_COUNTS = (150, 2027, 11614)
+TEST_GPU = "GPU-e8d88dbd-c81d-e4b4-5475-d0b226b41721"
+TEST_ENV = "/data/yuxiao/envs/untrusted-network-simulation-vllm"
+# 顺序为已验收 Development 的 ModelSpec 和物理模型资产摘要。
+TEST_MODEL_BINDINGS = {
+    "raw-non-thinking": (
+        "bb3eb3aead8d02745633e1533c4cefc0c5e031737f023a29498769032da19592",
+        "fad06301222a9159f22237ee4dc34b83dc2268b2f14587ee30965e7e4caa6e3b"),
+    "qwen3-raw": (
+        "ab75993727ba93f1756f7d034f75939e176a4dca6bf0330a2004580a4c03b964",
+        "6d1c2d52d4ffa89101c0d7d39c9d4b95f5808d43732ee7b1cbe8f889f59e3866"),
+    "mistral-raw": (
+        "441d6602634e3af5975aaf65289186c74121f40253f0b79d5cafea311b589ef0",
+        "4d8891881a20b60b6be865cf787ec7666e8cf8e5ceea3440453087a48fae4bb4"),
+    "glm4-raw": (
+        "f7d04df9833f9cc308a763f2a212b10f13c4d797ddd3f536a3c286b1149e8672",
+        "99e08f110e243b4b70d4fbb603564be9eaa4aa316541fa372817ad18b66c332e"),
+    "gemma4-raw": (
+        "3a60d04fc7199efaff7c1ecd7a619ec8ee20d4497aa386e093f7c9166d02657a",
+        "55760226a10bdf9eb5b2e5aae774932db347eb215f7737914d2b9f75570f6b00"),
+    "hunyuan7b-raw": (
+        "b4526abbffd60558c62c6be62d1bea46f3af3ebbfceb4adbc037fe93dcdef69d",
+        "aca1776489093dc6d376bbae6551f200172b3dbc17641c74cf4ed329acede79e"),
+}
 HISTORICAL_ROOT = Path("/data/yuxiao/TomBaseline-data/experiments/development")
 SMOKE_ROWS = (
     ("001129-seed-2497410326214509715", "000003", 0),
@@ -76,6 +103,26 @@ def require_development_population(selection, keys):
             "incomplete or different frozen Development population")
 
 
+def require_test_population(selection, keys):
+    require(selection["scope"] == TEST_SCOPE and digest(selection) == TEST_SELECTION_DIGEST
+            and (len(selection["game_bundles"]), len({key[:2] for key in keys}), len(keys)) == TEST_PUBLIC_COUNTS
+            and len(set(keys)) == len(keys) and digest(keys) == TEST_PUBLIC_ROWS_DIGEST,
+            "incomplete or different frozen Independent Test population")
+
+
+def _require_test_record(record):
+    from werewolf.tom_llm.evaluation import TEST_EVALUATION_DIGEST
+
+    runtime = record["runtime"]
+    require(record["mode"] == "live" and runtime is not None
+            and runtime["gpu_uuid"] == TEST_GPU and runtime["environment_prefix"] == TEST_ENV
+            and (record["model_spec_digest"], digest(record["model_evidence"]))
+            == TEST_MODEL_BINDINGS[record["run_id"]], "Independent Test model or runtime binding drift")
+    require(record.get("evaluation_protocol_digest") == TEST_EVALUATION_DIGEST,
+            "Independent Test evaluation protocol mismatch")
+    require_digest(record.get("wire_digest"))
+
+
 def smoke_positions(tasks, counts, phases):
     """按完整 Raw 输入长度挑选不同 PRE，补一个尚未覆盖的公开阶段。"""
     ranked = sorted(range(len(tasks)), key=lambda i: (counts[i], i))
@@ -96,11 +143,15 @@ def smoke_positions(tasks, counts, phases):
 
 
 def prepare_run(destination, *, run_id, split_path, collection, checkpoint, smoke=False,
-                runtime=None, count_tokens=None, cloud_spec=None, request_limit=None, protocol=VERSION):
+                runtime=None, count_tokens=None, cloud_spec=None, request_limit=None, protocol=VERSION,
+                scope="development"):
     """先核验完整公开人口与 Tokenizer 预算，再发布任务或选择独立冒烟子集。"""
     from werewolf.tom_llm.physical import verify_model
 
     cloud = cloud_spec is not None
+    require(scope == "development" or scope == TEST_SCOPE and protocol == SET_PROTOCOL
+            and run_id in SET_REPORT_METHODS and not smoke and runtime is not None,
+            "unsupported Independent Test preparation")
     require(protocol == VERSION or protocol == SET_PROTOCOL and not cloud and run_id in SET_CONDITIONS,
             "Set requires a local Raw condition")
     if cloud:
@@ -120,12 +171,16 @@ def prepare_run(destination, *, run_id, split_path, collection, checkpoint, smok
     require(cloud or mock == (runtime is None), "provide a real runtime or an explicit Mock token counter")
     if not mock:
         require(source["source_inventory_clean"], "live execution requires committed Source")
-    split, selection = open_selection(split_path, checkpoint=checkpoint)
+    split, selection = (open_selection(split_path, scope=TEST_SCOPE) if scope == TEST_SCOPE
+                        else open_selection(split_path, checkpoint=checkpoint))
     prefixes = [pre for _, pres in public_games(split, collection, selection) for pre in pres]
     tasks = list(public_tasks(prefixes, condition=run_id, history=spec.record()["history"] if cloud else None,
                               protocol=protocol))
     keys = row_keys(tasks)
-    require_development_population(selection, keys)
+    if scope == TEST_SCOPE:
+        require_test_population(selection, keys)
+    else:
+        require_development_population(selection, keys)
     model_evidence = None
     if cloud:
         if smoke:
@@ -159,12 +214,18 @@ def prepare_run(destination, *, run_id, split_path, collection, checkpoint, smok
         budget = {"status": "MOCK_NOT_CPU_PARITY" if mock else "CPU_PARITY_PASS", "input_token_counts": counts,
                   "request_count": len(counts), "maximum_input_tokens": max(counts), "input_tokens_total": sum(counts),
                   "input_ids_sequence_digest": None if mock else digest([d for _, d in token_rows])}
-    scope = "smoke" if smoke else "development"
+    scope = "smoke" if smoke else scope
     record = {"run_id": run_id, "scope": scope, "mode": "mock" if mock else "live", "source": source,
               "model": spec.key, "model_spec": spec.record(), "model_spec_digest": spec.digest,
               "selection": selection, "execution": execution,
               "request_count": len(tasks), "task_digests": [digest(task) for task in tasks],
               "row_identity_digest": digest(keys), "runtime": runtime, "model_evidence": model_evidence, "budget": budget}
+    if scope == TEST_SCOPE:
+        from werewolf.tom_llm.evaluation import TEST_EVALUATION_DIGEST
+
+        record.update(evaluation_protocol_digest=TEST_EVALUATION_DIGEST,
+                      wire_digest=digest([digest(wire(t, spec, execution)) for t in tasks]))
+        _require_test_record(record)
     _validate_budget(record)
     artifact = publish_artifact(destination / "contract", manifest_fields={
         "artifact_type": "tom_baseline_run", "schema_version": protocol, "scope": scope, "record_digest": digest(record),
@@ -209,13 +270,20 @@ def open_run(root, *, with_tasks=True, check_source=False, protocol=VERSION):
     smoke_ok = (record["request_count"] == len(SMOKE_TASKS) if cloud or protocol == SET_PROTOCOL
                 else condition in LOCAL_SMOKE and 3 <= record["request_count"] <= 4)
     require(not cloud or scope != "smoke" or spec.record()["history"] == "raw", "cloud smoke requires Raw history")
-    require(scope == artifact.manifest["scope"] and (scope == "development" or scope == "smoke" and smoke_ok),
+    require(scope == artifact.manifest["scope"] and (scope == "development" or scope == "smoke" and smoke_ok
+            or scope == TEST_SCOPE and protocol == SET_PROTOCOL and condition in SET_REPORT_METHODS),
             "unknown Run scope or condition")
-    require(record["selection"]["scope"] == "development" and digest(record["selection"]) == SELECTION_DIGEST,
-            "Run does not bind the frozen Development Selection")
+    parent = TEST_SCOPE if scope == TEST_SCOPE else "development"
+    expected_selection = TEST_SELECTION_DIGEST if scope == TEST_SCOPE else SELECTION_DIGEST
+    require(record["selection"]["scope"] == parent and digest(record["selection"]) == expected_selection,
+            f"Run does not bind the frozen {parent} Selection")
     if scope == "development":
         require(record["request_count"] == PUBLIC_COUNTS[2] and record["row_identity_digest"] == PUBLIC_ROWS_DIGEST,
                 "incomplete Development population")
+    if scope == TEST_SCOPE:
+        require(record["request_count"] == TEST_PUBLIC_COUNTS[2]
+                and record["row_identity_digest"] == TEST_PUBLIC_ROWS_DIGEST, "incomplete Independent Test population")
+        _require_test_record(record)
     ids = record["task_digests"]
     require(len(ids) == record["request_count"] == len(set(ids)), "Run task identities drift")
     for task_id in ids:
@@ -241,6 +309,10 @@ def open_run(root, *, with_tasks=True, check_source=False, protocol=VERSION):
         require([digest(t) for t in tasks] == ids and digest(row_keys(tasks)) == record["row_identity_digest"]
                 and all(t["condition"] == condition and t.get("protocol", VERSION) == protocol for t in tasks),
                 "Run public task or condition drift")
+        if scope == TEST_SCOPE:
+            require_test_population(record["selection"], row_keys(tasks))
+            require(record["wire_digest"] == digest([digest(wire(t, spec, record["execution"])) for t in tasks]),
+                    "Independent Test Wire drift")
         if (cloud or protocol == SET_PROTOCOL) and scope == "smoke":
             require(tuple((t["game_id"], t["boundary_id"], t["observer"]) for t in tasks) == SMOKE_TASKS,
                     "cloud smoke task identity drift")
