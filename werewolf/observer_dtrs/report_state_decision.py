@@ -4,6 +4,8 @@ from dataclasses import asdict, dataclass
 import json
 from math import fsum, isclose
 
+import numpy as np
+
 from werewolf.artifact_io import open_artifact_envelope, read_artifact_file
 from werewolf.observer_dtrs.decision import Region
 
@@ -14,6 +16,9 @@ EVENTS = ("speaker_hit", "team_hit")
 NEG, BND, POS = Region.NEG.value, Region.BND.value, Region.POS.value
 REGIONS = (NEG, BND, POS)
 JOINT_REGIONS = ("NN", "NB", "NP", "BB", "BP", "PP")
+SELECTION_TYPE = "threshold_selection_manifest"
+DIAGNOSTIC_TYPE = "fold4_diagnostic_report"
+EVENT_TYPES = ("Self", "Mate", "Team")
 
 
 def _is_probability(value):
@@ -32,11 +37,74 @@ def event_probabilities(record, wolf_count):
 
 
 def _region(p, beta, alpha):
-    if p <= beta:
+    if beta is not None and p <= beta:
         return NEG
     if p >= alpha:
         return POS
     return BND
+
+
+def dual_thresholds_valid(beta, alpha):
+    return _is_probability(beta) and _is_probability(alpha) and 0 <= beta < alpha <= 1 and 2 * beta < alpha
+
+
+@dataclass(frozen=True, slots=True)
+class RiskPoint:
+    """第 3 层共享工作点。单狼允许显式关闭 NEG。"""
+
+    wolf_count: int
+    beta: float | None
+    alpha: float
+    neg_enabled: bool = True
+    pos_enabled: bool = True
+
+    def __post_init__(self):
+        if (type(self.wolf_count) is not int or self.wolf_count not in (1, 2)
+                or type(self.neg_enabled) is not bool or self.pos_enabled is not True
+                or not _is_probability(self.alpha)):
+            raise ValueError("工作点狼数、方向或概率无效")
+        if self.wolf_count == 2:
+            if not self.neg_enabled or not dual_thresholds_valid(self.beta, self.alpha):
+                raise ValueError("双狼工作点要求 0 ≤ beta < alpha ≤ 1 且 2*beta < alpha")
+        elif self.neg_enabled:
+            if not _is_probability(self.beta) or not self.beta < self.alpha:
+                raise ValueError("单狼双向工作点要求 0 ≤ beta < alpha ≤ 1")
+        elif self.beta is not None:
+            raise ValueError("禁用单狼 NEG 时 beta 必须为 null")
+
+    def region(self, probability):
+        return _region(probability, self.beta, self.alpha)
+
+    def to_record(self):
+        return asdict(self)
+
+
+def label_conflicts(labels):
+    """直接审计三列实际判断，独立于工作点合法性。"""
+    labels = np.asarray(labels).reshape(-1, 3)
+    if not np.isin(labels, REGIONS).all():
+        raise ValueError("双狼输出包含无效区域")
+    order = np.where(labels == POS, 2, np.where(labels == BND, 1, 0))
+    return ((labels[:, :2] == NEG).all(axis=1) & (labels[:, 2] == POS),
+            (order[:, :2] > order[:, 2:]).any(axis=1))
+
+
+def pre_regions(panel, point, *, alive_wolves, day):
+    """给出绝对命题及直接许可，单狼 Team 保留为 Self 的同义展示。"""
+    wolves = tuple(sorted(alive_wolves))
+    if len(wolves) != point.wolf_count:
+        raise ValueError("工作点狼数与 PRE 不一致")
+    records = {}
+    for seat, row in panel.items():
+        ds = point.region(row["ps"])
+        directions = ((ds, point.region(row["pm"]), point.region(row["pT"]))
+                      if point.wolf_count == 2 else (ds, "N/A", ds))
+        for event, region in zip(EVENT_TYPES, directions, strict=True):
+            counted = point.wolf_count == 2 or event == "Self"
+            records[(seat, wolves, day, event)] = {
+                "region": region, "counted": counted, "direct_permission": region in (NEG, POS),
+            }
+    return records
 
 
 @dataclass(frozen=True, slots=True)

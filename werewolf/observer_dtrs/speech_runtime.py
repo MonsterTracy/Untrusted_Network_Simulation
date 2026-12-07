@@ -718,6 +718,16 @@ class CognitionConditionedSpeechPolicy:
                 evidence = matrix_planner.public_basis_records(pre, active)
                 audit.update(cognition=panel, permitted_premises=sorted(allowed),
                              active_tasks=matrix_planner.task_records(active), public_basis=evidence)
+                if self._arm == "3wd" and self._matrix_thresholds is not None:
+                    from werewolf.observer_dtrs.report_state_decision import RiskPoint, pre_regions
+
+                    point = self._matrix_thresholds[0 if len(alive) == 2 else 1]
+                    if isinstance(point, RiskPoint):
+                        audit["pre_regions"] = [
+                            {"proposition": identity, **value}
+                            for identity, value in pre_regions(
+                                panel, point, alive_wolves=alive, day=audit["day"]).items()
+                        ]
             else:
                 decisions = decide_pre(probability.predict_pre(pre, team, q, self._model), self._rule)
                 cognition = _conditioned_cognition(decisions, self._arm)

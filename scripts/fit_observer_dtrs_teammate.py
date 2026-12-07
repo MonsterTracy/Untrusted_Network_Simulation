@@ -218,10 +218,7 @@ def risk_report(pop, state4, labels, *, thresholds=THRESHOLDS):
                 unsupported.append(f"{event}/{direction}")
             elif not met:
                 unmet.append(f"{event}/{direction}")
-    ranked = np.where(labels == POS, 2, np.where(labels == BND, 1, 0))
-    violations = (ranked[:, :2] > ranked[:, 2:]).any(axis=1)
-    union_violations = ((thresholds.alpha_s > 2 * thresholds.beta_s)
-                        & (labels[:, :2] == NEG).all(axis=1) & (labels[:, 2] == POS))
+    union_violations, violations = decision.label_conflicts(labels)
     return {"events": events, "all_six_budgets_met": not (unmet or unsupported),
             "over_budget": unmet, "no_support": unsupported, "consistent": not bool((violations | union_violations).any()),
             "order_violations": pop.support(violations),

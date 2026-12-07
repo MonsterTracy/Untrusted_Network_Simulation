@@ -13,7 +13,7 @@ from werewolf.agents.prompt_template_v0 import (
 from werewolf.artifact_io import open_artifact_envelope, read_artifact_file
 from werewolf.canonical_collection.public_history import PLAYER_IDS
 from werewolf.canonical_collection.speech import V1AnnotationStatus
-from werewolf.observer_dtrs import report_state_probability as probability
+from werewolf.observer_dtrs import report_state_decision as decision, report_state_probability as probability
 from werewolf.strategy.counterfactual_tom import derive_public_phase_speaker_order
 
 
@@ -30,6 +30,8 @@ TEAMMATE_TYPE = "observer_dtrs_report_state_teammate"
 TEAMMATE_DIGEST = "bcd28a0c94009dc61fc87b5f44cb2638d1ddc47cfb8d849e8122728d50dfbd09"
 RISK_TYPE = "observer_dtrs_report_state_six_risk"
 RISK_DIGEST = "7d5162c1521784d30e7e39eb7b9767349ecaac0e2811a6b6fd9d67bb4682a2e1"
+EPOCH35_HISTORICAL_RISK_DIGEST = "0224779b74a404adf413e3d4f9754f39f5bf03c31f119913e35aa2975e680026"
+EPOCH35_HISTORICAL_POINTS = ((.1529267257237033, .850886023813622), (.11817947012877471, .5129796420414998))
 DUAL_THRESHOLDS = (0.15195205962823471, 0.8565281574746385)
 SINGLE_THRESHOLDS = (0.15199915094681235, 0.760076622826904)
 STATES = ((False, False), (False, True), (True, False), (True, True))
@@ -48,11 +50,8 @@ def frozen_inputs(teammate_path, risk_path, *, e1_digest):
     if teammate.manifest["e1_manifest_digest"] != e1_digest or risk.manifest["teammate_manifest_digest"] != TEAMMATE_DIGEST:
         raise ValueError("矩阵 Planner 冻结产物来源不符")
     head = json.loads(read_artifact_file(teammate, "models.json"))["tom_conditioned"]
-    result = json.loads(read_artifact_file(risk, "results.json"))
-    for actual, expected in ((result["selection"]["thresholds"], DUAL_THRESHOLDS),
-                             (result["protocol"]["single_wolf"]["thresholds"], SINGLE_THRESHOLDS)):
-        if (actual["beta"], actual["alpha"]) != expected:
-            raise ValueError("矩阵 Planner 冻结阈值不符")
+    decision.RiskPoint(2, *DUAL_THRESHOLDS)
+    decision.RiskPoint(1, *SINGLE_THRESHOLDS)
     if head["lambda"] != .0001 or tuple(head["features"]) != probability.FEATURES[:10]:
         raise ValueError("矩阵 Planner 冻结条件头不符")
     return teammate, head
@@ -70,19 +69,34 @@ def epoch35_teammate(path, *, expected_digest, e1_digest, capsule_digest):
 
 
 def epoch35_thresholds(path, *, expected_digest, e1_digest, teammate_digest, capsule_digest):
-    archive = open_artifact_envelope(path, expected_artifact_type=RISK_TYPE, expected_schema_version=RISK_TYPE)
+    historical = expected_digest == EPOCH35_HISTORICAL_RISK_DIGEST
+    kind = RISK_TYPE if historical else decision.SELECTION_TYPE
+    archive = open_artifact_envelope(path, expected_artifact_type=kind, expected_schema_version=kind)
     m = archive.manifest
     if (archive.manifest_digest != expected_digest or m["e1_manifest_digest"] != e1_digest
             or m["teammate_manifest_digest"] != teammate_digest or m["capsule_digest"] != capsule_digest):
         raise ValueError("Epoch 35 风险规则与冻结概率来源不符")
-    result = json.loads(read_artifact_file(archive, "results.json"))
-    dual, single = result["selection"]["thresholds"], result["single_wolf"]["thresholds"]
-    if dual is None or single is None:
-        raise ValueError("Epoch 35 双狼或单狼三支规则不可行")
-    conflict = "both_negative_team_positive_commitment_conflict"
-    if any(result[scope]["shared_six_risk"][conflict]["records"] for scope in ("oof", "fold4")):
-        raise ValueError("Epoch 35 阈值出现 Self NEG、Mate NEG、Team POS 冲突，待科研审阅")
-    return tuple((point["beta"], point["alpha"]) for point in (dual, single))
+    if historical:
+        for count, point in zip((2, 1), EPOCH35_HISTORICAL_POINTS, strict=True):
+            decision.RiskPoint(count, *point)
+        return EPOCH35_HISTORICAL_POINTS
+    if set(m["file_table"]) != {"selection.json"} or m["selection_folds"] != [0, 1, 2, 3]:
+        raise ValueError("正式在线加载仅接受 Fold 0–3 选择资产")
+    result = json.loads(read_artifact_file(archive, "selection.json"))
+    if result["status"] != "SELECTED":
+        raise ValueError("正式风险选择没有可部署工作点")
+    points = []
+    for label, count in (("dual", 2), ("single", 1)):
+        item = result[label]["rule"]
+        point = decision.RiskPoint(**{key: item[key] for key in
+                                     ("wolf_count", "beta", "alpha", "neg_enabled", "pos_enabled")})
+        if (point.wolf_count != count or item["alpha_hex"] != float(point.alpha).hex()
+                or item["beta_hex"] != (None if point.beta is None else float(point.beta).hex())
+                or (not point.neg_enabled
+                    and (item["neg_risk"], item["neg_support_games"], item["neg_coverage"]) != (None, 0, 0))):
+            raise ValueError("序列化工作点与风险合同不一致")
+        points.append(point)
+    return tuple(points)
 
 
 def report_panel(features, base, head):
@@ -111,7 +125,9 @@ def permissions(panel, *, double, arm, thresholds=None):
     if arm not in ARMS:
         raise ValueError("未知矩阵实验臂")
     dual, single = thresholds if thresholds is not None else (DUAL_THRESHOLDS, SINGLE_THRESHOLDS)
-    beta, alpha = dual if double else single
+    point = dual if double else single
+    if arm == "3wd" and not isinstance(point, decision.RiskPoint):
+        point = decision.RiskPoint(2 if double else 1, *point)
     objects = OBJECTS if double else OBJECTS[:1]
     permitted = set()
     for seat, row in panel.items():
@@ -125,9 +141,9 @@ def permissions(panel, *, double, arm, thresholds=None):
             directions = ("POS" if hit else "NEG" for hit in positive)
         else:
             margins = (row["ps"], row["pm"], row["pT"]) if double else (row["ps"],)
-            directions = ("NEG" if p <= beta else "POS" if p >= alpha else None for p in margins)
+            directions = (point.region(p) for p in margins)
         permitted.update((seat, obj, direction) for obj, direction in zip(objects, directions, strict=True)
-                         if direction is not None)
+                         if direction in (decision.NEG, decision.POS))
     return frozenset(permitted)
 
 

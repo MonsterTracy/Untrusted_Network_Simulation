@@ -456,7 +456,8 @@ def main(argv=None):
         method = {"method": matrix.METHOD, "arm": args.arm, "seed_namespace": args.seed_namespace,
                   "probability_source": source, "final_tom": predictor.identity,
                   "teammate_manifest_digest": args.teammate_digest, "six_risk_manifest_digest": args.six_risk_digest,
-                  "dual_thresholds": dual, "single_thresholds": single}
+                  "dual_thresholds": dual.to_record() if hasattr(dual, "to_record") else dual,
+                  "single_thresholds": single.to_record() if hasattr(single, "to_record") else single}
         if args.rerun_original:
             method["optimize"] = True
         factory = partial(CognitionConditionedSpeechPolicy, arm=args.arm, matrix_head=head, matrix_thresholds=(dual, single),
