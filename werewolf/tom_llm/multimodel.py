@@ -12,6 +12,7 @@ from werewolf.tom_llm.common import digest, require
 
 SET_HISTORICAL_REVISION = "c0f60e0a47a00e11bb7557048bd6247db823c5fe"
 SET_EXPANSION_REVISION = "d22201db3e38aff31a1fed7c35b044b0fcb9d0b9"
+SET_TEST_REVISION = "9c25b1d71267a00ca2e4d30419706ccdca04246a"
 SET_AUDITED_FILES = {
     "configs/paper/tom-llm-models-v1.json",
     "configs/paper/tom-llm-physical-assets-v1.json",
@@ -111,6 +112,20 @@ def audit_set_epoch35_source(current):
         "werewolf/tom_llm/deployment.py", "werewolf/tom_llm/multimodel.py", "werewolf/tom_llm/reference.py",
     }, "unaudited Epoch 35 Source change")
     return previous
+
+
+def audit_set_test_source(current):
+    """只允许已审阅的输出协议变更复用原 Set Test。"""
+    revision = current["source_revision"]
+    require(current == committed_source(revision), "Distribution scoring Source does not match its Git commit")
+    require(_git("merge-base", SET_TEST_REVISION, revision).decode().strip() == SET_TEST_REVISION,
+            "Set Test Source is not an ancestor")
+    previous = committed_source(SET_TEST_REVISION)
+    changed = _source_diff(previous, current)
+    allowed = {"baseline_analysis", "evaluation", "experiment", "multimodel", "operations", "prompt", "task"}
+    require(set(changed) <= {f"werewolf/tom_llm/{name}.py" for name in allowed},
+            "unaudited Set Test Source change")
+    return previous, changed
 
 
 def public_games(split, collection, selection):

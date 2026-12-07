@@ -6,7 +6,7 @@ import sys
 from werewolf.tom_llm.common import require,strict_json
 from werewolf.tom_llm.experiment import TEST_SCOPE, VERSION,safe_path,prepare_run,open_run
 from werewolf.tom_llm.model_spec import BASELINE_MODEL, LOCAL_MODELS, ModelSpec, execution_settings
-from werewolf.tom_llm.prompt import CONDITIONS, SET_PROTOCOL
+from werewolf.tom_llm.prompt import CONDITIONS, DISTRIBUTION_PROTOCOL, SET_PROTOCOL
 from werewolf.tom_llm.provider_semantics import CloudSpec
 from werewolf.tom_llm.task import ORIGINAL_SET_REPORT, RAW_LOCAL_MODELS, SET_CONDITIONS, SET_REPORT_METHODS
 
@@ -46,12 +46,14 @@ def load_config(path):
         require(type(runs) is list and runs and all(type(name) is str and name in allowed for name in runs)
                 and len(set(runs)) == len(runs), "invalid Development report run list")
     protocol = c.get("protocol", VERSION)
-    require(protocol in (VERSION, SET_PROTOCOL), "unknown Baseline protocol")
+    require(protocol in (VERSION, SET_PROTOCOL, DISTRIBUTION_PROTOCOL), "unknown Baseline protocol")
     if protocol == SET_PROTOCOL:
         require(not entries and set(c.get("report_runs", ())) in (set(ORIGINAL_SET_REPORT), set(SET_REPORT_METHODS)),
                 "Set configuration requires a frozen six-method report list")
     scope = c.get("scope", "development")
-    require(scope == "development" or scope == TEST_SCOPE and protocol == SET_PROTOCOL
+    require(protocol != DISTRIBUTION_PROTOCOL or not entries and set(c.get("report_runs", ())) == set(SET_REPORT_METHODS),
+            "Distribution configuration requires the frozen six-model list")
+    require(scope == "development" or scope == TEST_SCOPE and protocol in (SET_PROTOCOL, DISTRIBUTION_PROTOCOL)
             and set(c.get("report_runs", ())) == set(SET_REPORT_METHODS), "invalid Independent Test setup")
     return c
 
@@ -70,7 +72,8 @@ def local_directory(c, run_id):
 def run_root(c, run_id):
     require(c.get("protocol") != SET_PROTOCOL or run_id in SET_CONDITIONS, "Set requires a local Raw condition")
     require(local_directory(c, run_id) is not None or cloud_spec(c, run_id) is not None, 'invalid run-id')
-    require(c.get("scope") != TEST_SCOPE or run_id in SET_REPORT_METHODS, "run is outside the frozen Test model list")
+    require((c.get("scope") != TEST_SCOPE and c.get("protocol") != DISTRIBUTION_PROTOCOL)
+            or run_id in SET_REPORT_METHODS, "run is outside the frozen model list")
     return safe_path(c['output_root'])/run_id
 
 

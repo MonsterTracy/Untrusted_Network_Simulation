@@ -77,6 +77,82 @@ def test_makto_qwen3_registry_and_template_still_available():
     assert len(template_bytes(model)) > 100
 
 
+def test_distribution_wire_reuses_public_history_decoding_and_bw100_validation():
+    import json
+
+    from werewolf.tom_llm.evaluation import distribution_diagnostics
+    from werewolf.tom_llm.model_spec import LOCAL_MODELS
+    from werewolf.tom_llm.output import INVALID, POSITIVE, ZERO, parse_task_output
+    from werewolf.tom_llm.prompt import DISTRIBUTION_PROTOCOL, SET_PROTOCOL, target_seats
+    from werewolf.tom_llm.task import SET_REPORT_METHODS
+
+    for condition in SET_REPORT_METHODS:
+        model = ModelSpec(LOCAL_MODELS[condition])
+        execution = execution_settings(model, condition)
+        prefix = _prefix()
+        dist = next(public_tasks([prefix], condition=condition, protocol=DISTRIBUTION_PROTOCOL))
+        baseline = next(public_tasks([prefix], condition=condition, protocol=SET_PROTOCOL))
+        historical = next(public_tasks([prefix], condition=condition))
+        assert dist["messages"][1]["content"].rsplit("\n\n", 1)[0] == baseline["messages"][1]["content"].rsplit("\n\n", 1)[0]
+        assert dist["messages"][0] != historical["messages"][0]
+        request = wire(dist, model, execution)
+        assert {**request, "messages": historical["messages"]} == wire(historical, model, execution)
+        assert not execution["include_reasoning"] and execution["reasoning_parser"] is None
+        assert execution["chat_template_kwargs"] == (
+            {"enable_thinking": False} if model.key in {"qwen35", "qwen3", "gemma4"} else {})
+        assert input_limit(execution) == 7680
+        seats = target_seats(dist["observer"])
+        weights = dict.fromkeys(seats, 0)
+        payload = json.dumps({"weights": weights})
+        zero = parse_task_output(payload, dist, finish_reason="stop")
+        assert zero["status"] == ZERO and zero["probability"].count(1/6) == 6
+        first = seats[0]
+        good = parse_task_output(json.dumps({"weights": {**weights, first: 100}}), dist, finish_reason="stop")
+        assert good["status"] == POSITIVE and max(good["probability"]) == 1
+        for invalid in (payload.replace(f'"{first}": 0', f'"{first}":0,"{first}":1'),
+                        json.dumps({"weights": {**weights, first: 100.01}}),
+                        json.dumps({"weights": {**weights, first: float("nan")}}),
+                        json.dumps({"weights": {**weights, first: True}}),
+                        json.dumps({"weights": {**weights, "unknown": 0}})):
+            assert parse_task_output(invalid, dist, finish_reason="stop")["status"] == INVALID
+        result = distribution_diagnostics([{"prediction": x, "usage": {"output_tokens": 12}, "elapsed_seconds": .1}
+                                           for x in (zero, good)])
+        assert result["all_zero"] == result["positive_sum"] == 1
+        assert result["weight_sum"]["mean"] == 50 and result["zero_weight_coordinates"] == 11
+        assert result["tied_max_rows"] == 1
+
+
+def test_distribution_smoke_uses_the_same_four_development_rows(development, tmp_path, monkeypatch):
+    from werewolf.tom_llm import experiment, physical
+    from werewolf.tom_llm.common import digest
+    from werewolf.tom_llm.prompt import DISTRIBUTION_PROTOCOL, SET_PROTOCOL
+
+    name = "raw-non-thinking"
+    spec = ModelSpec(BASELINE_MODEL)
+    tasks = [t for _, pres in experiment.public_games(
+        development.split, development.collection,
+        experiment.open_selection(development.split.artifact.path, checkpoint="mock")[1])
+        for t in public_tasks(pres, condition=name, protocol=SET_PROTOCOL)]
+    keys = tuple((t["game_id"], t["boundary_id"], t["observer"]) for t in tasks[:4])
+    monkeypatch.setattr(experiment, "SMOKE_TASKS", keys)
+    monkeypatch.setattr(experiment, "source_identity", lambda: {"source_inventory_clean": True})
+    assets = {"identity": "physical"}
+    monkeypatch.setattr(physical, "verify_model", lambda *_: assets)
+    monkeypatch.setattr(experiment, "check_cpu_parity", lambda rows, *_: [(100, "1"*64)] * len(rows))
+    monkeypatch.setattr(experiment, "TEST_MODEL_BINDINGS", {name: (spec.digest, digest(assets))})
+    runtime = {"gpu_uuid": experiment.TEST_GPU, "environment_prefix": experiment.TEST_ENV,
+               "argv_options": {"model": "/models/mock"}}
+    args = dict(run_id=name, runtime=runtime, protocol=DISTRIBUTION_PROTOCOL, **development.kwargs)
+    with pytest.raises(ValueError, match="fixed Smoke or Independent Test"):
+        experiment.prepare_run(tmp_path / "unsupported", **args)
+    run = experiment.prepare_run(tmp_path / "distribution-smoke" / name, smoke=True, **args)
+    opened = experiment.open_run(run.root, protocol=DISTRIBUTION_PROTOCOL)
+    assert tuple((t["game_id"], t["boundary_id"], t["observer"]) for t in opened.tasks) == keys
+    assert opened.record["scope"] == "smoke" and opened.record["selection"]["scope"] == "development"
+    with pytest.raises(ValueError, match="schema_version"):
+        experiment.open_run(run.root, protocol=SET_PROTOCOL)
+
+
 @pytest.mark.parametrize(("condition", "key"), [
     ("qwen3-raw", "qwen3"), ("yi-raw", "yi"), ("mistral-raw", "mistral"),
     ("glm4-raw", "glm4"), ("ministral-raw", "ministral"),

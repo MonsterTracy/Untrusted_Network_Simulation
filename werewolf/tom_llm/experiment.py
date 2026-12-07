@@ -9,7 +9,7 @@ from werewolf.artifact_io import (
 from werewolf.tom_llm.common import digest, require, require_digest, strict_json
 from werewolf.tom_llm.model_spec import LOCAL_MODELS, ModelSpec, check_cpu_parity, execution_settings, input_limit, wire
 from werewolf.tom_llm.multimodel import public_games, source_identity
-from werewolf.tom_llm.prompt import SET_PROTOCOL
+from werewolf.tom_llm.prompt import DISTRIBUTION_PROTOCOL, SET_PROTOCOL
 from werewolf.tom_llm.provider_semantics import CloudSpec
 from werewolf.tom_llm.selection import open_selection
 from werewolf.tom_llm.task import RAW_LOCAL_MODELS, ROW_FIELDS, SET_CONDITIONS, SET_REPORT_METHODS, public_tasks, validate_task
@@ -110,16 +110,18 @@ def require_test_population(selection, keys):
             "incomplete or different frozen Independent Test population")
 
 
-def _require_test_record(record):
-    from werewolf.tom_llm.evaluation import TEST_EVALUATION_DIGEST
+def _require_test_record(record, protocol):
 
     runtime = record["runtime"]
     require(record["mode"] == "live" and runtime is not None
             and runtime["gpu_uuid"] == TEST_GPU and runtime["environment_prefix"] == TEST_ENV
             and (record["model_spec_digest"], digest(record["model_evidence"]))
             == TEST_MODEL_BINDINGS[record["run_id"]], "Independent Test model or runtime binding drift")
-    require(record.get("evaluation_protocol_digest") == TEST_EVALUATION_DIGEST,
-            "Independent Test evaluation protocol mismatch")
+    if record["scope"] == TEST_SCOPE:
+        from werewolf.tom_llm.evaluation import DISTRIBUTION_EVALUATION_DIGEST, TEST_EVALUATION_DIGEST
+
+        expected = DISTRIBUTION_EVALUATION_DIGEST if protocol == DISTRIBUTION_PROTOCOL else TEST_EVALUATION_DIGEST
+        require(record.get("evaluation_protocol_digest") == expected, "Independent Test evaluation protocol mismatch")
     require_digest(record.get("wire_digest"))
 
 
@@ -149,10 +151,14 @@ def prepare_run(destination, *, run_id, split_path, collection, checkpoint, smok
     from werewolf.tom_llm.physical import verify_model
 
     cloud = cloud_spec is not None
-    require(scope == "development" or scope == TEST_SCOPE and protocol == SET_PROTOCOL
+    distribution = protocol == DISTRIBUTION_PROTOCOL
+    require(scope == "development" or scope == TEST_SCOPE and protocol in (SET_PROTOCOL, DISTRIBUTION_PROTOCOL)
             and run_id in SET_REPORT_METHODS and not smoke and runtime is not None,
             "unsupported Independent Test preparation")
-    require(protocol == VERSION or protocol == SET_PROTOCOL and not cloud and run_id in SET_CONDITIONS,
+    require(not distribution or not cloud and run_id in SET_REPORT_METHODS
+            and (smoke or scope == TEST_SCOPE), "Distribution requires the fixed Smoke or Independent Test")
+    require(protocol in (VERSION, DISTRIBUTION_PROTOCOL)
+            or protocol == SET_PROTOCOL and not cloud and run_id in SET_CONDITIONS,
             "Set requires a local Raw condition")
     if cloud:
         require(isinstance(cloud_spec, CloudSpec) and cloud_spec.key == run_id
@@ -198,7 +204,7 @@ def prepare_run(destination, *, run_id, split_path, collection, checkpoint, smok
             directory = runtime["argv_options"]["model"]
             model_evidence = verify_model(spec, directory)
             token_rows = check_cpu_parity(tasks, spec, directory, execution)
-        if smoke and protocol == SET_PROTOCOL:
+        if smoke and protocol in (SET_PROTOCOL, DISTRIBUTION_PROTOCOL):
             lookup = {(t["game_id"], t["boundary_id"], t["observer"]): i for i, t in enumerate(tasks)}
             require(all(k in lookup for k in SMOKE_TASKS), "missing frozen Set smoke request")
             positions = [lookup[k] for k in SMOKE_TASKS]
@@ -220,12 +226,13 @@ def prepare_run(destination, *, run_id, split_path, collection, checkpoint, smok
               "selection": selection, "execution": execution,
               "request_count": len(tasks), "task_digests": [digest(task) for task in tasks],
               "row_identity_digest": digest(keys), "runtime": runtime, "model_evidence": model_evidence, "budget": budget}
-    if scope == TEST_SCOPE:
-        from werewolf.tom_llm.evaluation import TEST_EVALUATION_DIGEST
+    if scope == TEST_SCOPE or distribution:
+        record["wire_digest"] = digest([digest(wire(t, spec, execution)) for t in tasks])
+        if scope == TEST_SCOPE:
+            from werewolf.tom_llm.evaluation import DISTRIBUTION_EVALUATION_DIGEST, TEST_EVALUATION_DIGEST
 
-        record.update(evaluation_protocol_digest=TEST_EVALUATION_DIGEST,
-                      wire_digest=digest([digest(wire(t, spec, execution)) for t in tasks]))
-        _require_test_record(record)
+            record["evaluation_protocol_digest"] = DISTRIBUTION_EVALUATION_DIGEST if distribution else TEST_EVALUATION_DIGEST
+        _require_test_record(record, protocol)
     _validate_budget(record)
     artifact = publish_artifact(destination / "contract", manifest_fields={
         "artifact_type": "tom_baseline_run", "schema_version": protocol, "scope": scope, "record_digest": digest(record),
@@ -252,7 +259,7 @@ def _validate_budget(record):
 def open_run(root, *, with_tasks=True, check_source=False, protocol=VERSION):
     """status/stop 只消费合同元数据。"""
     root = safe_path(root)
-    require(protocol in (VERSION, SET_PROTOCOL), "unsupported Run protocol")
+    require(protocol in (VERSION, SET_PROTOCOL, DISTRIBUTION_PROTOCOL), "unsupported Run protocol")
     artifact = open_artifact_envelope(root / "contract", expected_artifact_type="tom_baseline_run",
                                      expected_schema_version=protocol)
     require(set(artifact.manifest["file_table"]) == {"record.json", "requests.jsonl"}, "Run inventory drift")
@@ -267,11 +274,15 @@ def open_run(root, *, with_tasks=True, check_source=False, protocol=VERSION):
             and record["model"] == spec.key, "ModelSpec drift")
     require(record["execution"] == execution_settings(spec, condition), "execution settings drift")
     scope = record["scope"]
-    smoke_ok = (record["request_count"] == len(SMOKE_TASKS) if cloud or protocol == SET_PROTOCOL
+    distribution = protocol == DISTRIBUTION_PROTOCOL
+    require(not distribution or not cloud and condition in SET_REPORT_METHODS and scope in ("smoke", TEST_SCOPE),
+            "invalid Distribution Run condition or scope")
+    fixed_smoke = cloud or protocol in (SET_PROTOCOL, DISTRIBUTION_PROTOCOL)
+    smoke_ok = (record["request_count"] == len(SMOKE_TASKS) if fixed_smoke
                 else condition in LOCAL_SMOKE and 3 <= record["request_count"] <= 4)
     require(not cloud or scope != "smoke" or spec.record()["history"] == "raw", "cloud smoke requires Raw history")
     require(scope == artifact.manifest["scope"] and (scope == "development" or scope == "smoke" and smoke_ok
-            or scope == TEST_SCOPE and protocol == SET_PROTOCOL and condition in SET_REPORT_METHODS),
+            or scope == TEST_SCOPE and protocol in (SET_PROTOCOL, DISTRIBUTION_PROTOCOL) and condition in SET_REPORT_METHODS),
             "unknown Run scope or condition")
     parent = TEST_SCOPE if scope == TEST_SCOPE else "development"
     expected_selection = TEST_SELECTION_DIGEST if scope == TEST_SCOPE else SELECTION_DIGEST
@@ -283,7 +294,8 @@ def open_run(root, *, with_tasks=True, check_source=False, protocol=VERSION):
     if scope == TEST_SCOPE:
         require(record["request_count"] == TEST_PUBLIC_COUNTS[2]
                 and record["row_identity_digest"] == TEST_PUBLIC_ROWS_DIGEST, "incomplete Independent Test population")
-        _require_test_record(record)
+    if scope == TEST_SCOPE or distribution:
+        _require_test_record(record, protocol)
     ids = record["task_digests"]
     require(len(ids) == record["request_count"] == len(set(ids)), "Run task identities drift")
     for task_id in ids:
@@ -311,9 +323,10 @@ def open_run(root, *, with_tasks=True, check_source=False, protocol=VERSION):
                 "Run public task or condition drift")
         if scope == TEST_SCOPE:
             require_test_population(record["selection"], row_keys(tasks))
+        if scope == TEST_SCOPE or distribution:
             require(record["wire_digest"] == digest([digest(wire(t, spec, record["execution"])) for t in tasks]),
                     "Independent Test Wire drift")
-        if (cloud or protocol == SET_PROTOCOL) and scope == "smoke":
+        if fixed_smoke and scope == "smoke":
             require(tuple((t["game_id"], t["boundary_id"], t["observer"]) for t in tasks) == SMOKE_TASKS,
                     "cloud smoke task identity drift")
     return Run(root, artifact, record, tasks, spec)

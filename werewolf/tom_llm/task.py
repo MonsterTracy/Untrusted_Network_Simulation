@@ -3,7 +3,9 @@
 from werewolf.canonical_collection.public_history import PLAYER_IDS
 from werewolf.structured_history import plan_structured_history
 from werewolf.tom_llm.common import observer_seat, require, require_digest
-from werewolf.tom_llm.prompt import ASSETS, CONDITIONS, SET_PROTOCOL, SET_SYSTEM, messages, public_history
+from werewolf.tom_llm.prompt import (
+    ASSETS, CONDITIONS, DISTRIBUTION_PROTOCOL, DISTRIBUTION_SYSTEM, SET_PROTOCOL, SET_SYSTEM, messages, public_history,
+)
 
 ROW_FIELDS = ("game_id", "boundary_id", "prefix_digest", "plan_digest", "observer")
 RAW_LOCAL_MODELS = {
@@ -25,9 +27,13 @@ def public_tasks(prefixes, *, condition, history=None, protocol=None):
     if history is None:
         require(condition in CONDITIONS or condition in RAW_LOCAL_MODELS, "unsupported Baseline condition")
         history = CONDITIONS[condition][0] if condition in CONDITIONS else "raw"
-    set_based = protocol == SET_PROTOCOL
-    require(not set_based or condition in SET_CONDITIONS and history == "raw", "Set requires a local Raw condition")
-    system = SET_SYSTEM if set_based else (ASSETS / "system.txt").read_text(encoding="utf-8")
+    registered = protocol in (SET_PROTOCOL, DISTRIBUTION_PROTOCOL)
+    if registered:
+        allowed = SET_CONDITIONS if protocol == SET_PROTOCOL else SET_REPORT_METHODS
+        require(condition in allowed and history == "raw", "prediction protocol requires a registered local Raw condition")
+        system = SET_SYSTEM if protocol == SET_PROTOCOL else DISTRIBUTION_SYSTEM
+    else:
+        system = (ASSETS / "system.txt").read_text(encoding="utf-8")
     for prefix in prefixes:
         plan = plan_structured_history(prefix)
         public = public_history(prefix, plan, history)
@@ -37,15 +43,17 @@ def public_tasks(prefixes, *, condition, history=None, protocol=None):
                    "prefix_digest": prefix.prefix_digest, "plan_digest": plan.plan_digest,
                    "observer": observer, "condition": condition,
                    "messages": messages(system, public, prefix.alive_observer_ids, observer, history, protocol=protocol),
-                   **({"protocol": SET_PROTOCOL} if set_based else {})}
+                   **({"protocol": protocol} if registered else {})}
 
 
 def validate_task(task, *, cloud_condition=None):
     require(type(task) is dict, "invalid public task fields")
     fields = set(ROW_FIELDS) | {"condition", "messages"}
     if "protocol" in task:
-        require(task["protocol"] == SET_PROTOCOL and cloud_condition is None and task.get("condition") in SET_CONDITIONS,
-                "invalid Set public task protocol")
+        allowed = {SET_PROTOCOL: SET_CONDITIONS, DISTRIBUTION_PROTOCOL: SET_REPORT_METHODS}
+        protocol = task["protocol"]
+        require(type(protocol) is str and cloud_condition is None and task.get("condition") in allowed.get(protocol, ()),
+                "invalid public prediction task protocol")
         fields.add("protocol")
     require(set(task) == fields, "invalid public task fields")
     for field in ("prefix_digest", "plan_digest"):

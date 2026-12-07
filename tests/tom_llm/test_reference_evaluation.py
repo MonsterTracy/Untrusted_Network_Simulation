@@ -426,7 +426,7 @@ def test_independent_set_report_requires_six_aligned_seals_before_supervision(
     cfg["scope"] = experiment.TEST_SCOPE
     assert operations.configured_run(cfg, first.record["run_id"], with_tasks=False).record == first.record
 
-    destination = tmp_path / "test-report"
+    destination = first.root.parent / "analysis"
     kwargs = {**args, "reference_path": epoch.path, "reference_digest": epoch.manifest_digest,
               "expected_runs": dict.fromkeys(SET_REPORT_METHODS)}
 
@@ -474,6 +474,56 @@ def test_independent_set_report_requires_six_aligned_seals_before_supervision(
     assert len(r["system"]["games"]) == 2 and len(r["system"]["nu_games"]) == 1
     assert r["supplement"]["r1"]["sensitivity"]["1e-06"]["kl"]["metrics"]["uniform"] == r["system"]["cells"]["uniform"]["kl"]
     assert r["supplement"]["r3"]["by_epsilon"]["0.0"]["pairs"]["epoch35"]["uniform"]["wins"] in (0, 1, 2)
+
+    from werewolf.tom_llm.evaluation import DISTRIBUTION_EVALUATION_DIGEST
+    from werewolf.tom_llm.prompt import DISTRIBUTION_PROTOCOL
+
+    opened.clear()
+    monkeypatch.setattr(baseline_analysis, "SET_TEST_ROOT", first.root.parent)
+    monkeypatch.setattr(baseline_analysis, "SET_TEST_ANALYSIS", result.manifest_digest)
+    monkeypatch.setattr(baseline_analysis, "audit_set_test_source", lambda _: (source, {}))
+    dist_source = {**source, "source_revision": "d"*40}
+    for module in (baseline_analysis, experiment, live_runner):
+        monkeypatch.setattr(module, "source_identity", lambda: dist_source)
+
+    dist_args = {**args, "protocol": DISTRIBUTION_PROTOCOL}
+    distributed = {}
+    for name in SET_REPORT_METHODS:
+        run = experiment.prepare_run(tmp_path / "distribution" / name, run_id=name, runtime=runtime, **dist_args)
+        reopened = experiment.open_run(run.root, protocol=DISTRIBUTION_PROTOCOL)
+        assert row_keys(reopened.tasks) == keys
+        assert reopened.record["evaluation_protocol_digest"] == DISTRIBUTION_EVALUATION_DIGEST
+        distributed[run.root] = run_model(run, Replies()).manifest_digest
+
+    dist_kwargs = {**kwargs, "protocol": DISTRIBUTION_PROTOCOL}
+    destination = tmp_path / "distribution-analysis"
+    with pytest.raises(ValueError, match="schema_version"):
+        analyze_runs({**dict(list(distributed.items())[1:]), first.root: seals[first.root]}, destination, **dist_kwargs)
+    with pytest.raises(ValueError, match="complete declared"):
+        analyze_runs(dict(list(distributed.items())[1:]), destination, **dist_kwargs)
+    monkeypatch.setattr(baseline_analysis, "SET_TEST_ANALYSIS", "0"*64)
+    with pytest.raises(ValueError, match="frozen Set Test Analysis"):
+        analyze_runs(distributed, destination, **dist_kwargs)
+    assert not opened and not destination.exists()
+    monkeypatch.setattr(baseline_analysis, "SET_TEST_ANALYSIS", result.manifest_digest)
+
+    def public_first(path, *args, **kwargs):
+        assert path != result.path / "analysis.json", "Set scoring payload must never be consulted"
+        return checked(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", public_first)
+    output = analyze_runs(distributed, destination, **dist_kwargs)
+    joined = json.loads((output.path / "analysis.json").read_bytes())
+    assert len(opened) == 4 and len(joined["system"]["cells"]) == 14
+    assert joined["coverage"] == r["coverage"]
+    assert joined["set_prediction_seals"] == result.manifest["prediction_seals"]
+    assert joined["test_identity"]["set_analysis_seal"] == result.manifest_digest
+    for name in SET_REPORT_METHODS:
+        assert joined["system"]["cells"][name] == r["system"]["cells"][name]
+        method = f"distribution/{name}"
+        assert joined["diagnostics"][method]["public"]["positive_sum"] == len(keys)
+        same_model = joined["supplement"]["r3"]["by_epsilon"]["0.0"]["pairs"][name][method]
+        assert (same_model["wins"], same_model["ties"], same_model["losses"]) == (0, 2, 0)
 
 
 def test_independent_supplement_ties_jsd_and_position_invariance():

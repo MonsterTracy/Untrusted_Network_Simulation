@@ -238,3 +238,19 @@ Development。Test 无 Smoke 条件。
 Top-1 NU、Tie-aware Top-1 NU、未平滑 JSD 和平滑敏感性。联合 Analysis 直接提供
 `analysis.json`、`metrics.csv`、`paired.csv`、`per-game.csv`、`population.csv`。
 旧 Development 报告按其原 Source 追溯。
+## Distribution 补充对照
+
+`classic7_suspicion_distribution_prediction` 是已评分同一 Test 人口上的事后补充对照。
+沿用六组 Set 主实验模型、公开输入、设备及解码条件。配置复用 Set Test 的模型与数据字段，
+设置 `protocol: classic7_suspicion_distribution_prediction`。建议用
+`distribution-based-smoke.yaml` 与 `distribution-based-independent-test.yaml`，
+各指定同名独立输出根。Smoke 设置 `scope: development` 并用
+`prepare --smoke`，只发送原四个 Development 任务。正式合同设置
+`scope: independent_test`，每组 11,614 条。先评审 Smoke 和合同，再单独授权正式运行。
+
+权重 JSON Schema 和 Decimal 解析沿用 BW100。有限数值在 0 至 100 之间，生成使用
+普通十进制写法。正和归一化，合法全零单列且映射 Uniform。最终报告的 `--sealed-run`
+只填写六份新 Distribution Test Seal，原 Set 六份 Seal 由固定的历史 Analysis Manifest
+绑定并回放。报告保留原 Epoch 35 Seal。两个协议的十二份公开预测与评价身份核验通过后，
+才读取同一 150 局监督。联合表中 `distribution/<run-id>` 表示直接概率分布方法，
+并输出同模型 Distribution 减 Set 的配对结果。

@@ -15,8 +15,8 @@ from werewolf.tom.scoring import game_macro_summary, paired_summary
 from werewolf.artifact_io import sha256_bytes
 from werewolf.tom_llm.common import digest, require
 from werewolf.tom_llm.experiment import row_keys
-from werewolf.tom_llm.output import EPSILON, INVALID, POSITIVE, output_counts
-from werewolf.tom_llm.prompt import SET_PROTOCOL
+from werewolf.tom_llm.output import EPSILON, INVALID, POSITIVE, ZERO, output_counts
+from werewolf.tom_llm.prompt import DISTRIBUTION_PROTOCOL, SET_PROTOCOL
 from werewolf.tom_llm.task import SET_REPORT_METHODS
 
 BOOTSTRAP = {"replicates": 10000, "confidence": .95, "seed": 1729,
@@ -37,6 +37,18 @@ TEST_EVALUATION_PROTOCOL = {
     "paired": {"difference": "baseline_minus_epoch35", "game_tie": "exact", "interval": "pointwise_unadjusted"},
 }
 TEST_EVALUATION_DIGEST = digest(TEST_EVALUATION_PROTOCOL)
+DISTRIBUTION_METHODS = tuple(f"distribution/{name}" for name in SET_REPORT_METHODS)
+DISTRIBUTION_EVALUATION_PROTOCOL = {
+    **TEST_EVALUATION_PROTOCOL,
+    "prediction_protocol": DISTRIBUTION_PROTOCOL,
+    "set_prediction_protocol": SET_PROTOCOL,
+    "study": "post_hoc_same_test_population_output_representation_control",
+    "methods": list((*TEST_METHODS, *DISTRIBUTION_METHODS)),
+    "diagnostics": {**TEST_EVALUATION_PROTOCOL["diagnostics"],
+                    "weight_validity_sum_zeros_entropy_top_ties": True},
+    "paired": {**TEST_EVALUATION_PROTOCOL["paired"], "within_model": "distribution_minus_set"},
+}
+DISTRIBUTION_EVALUATION_DIGEST = digest(DISTRIBUTION_EVALUATION_PROTOCOL)
 
 
 def _mix(row, probability, epsilon=EPSILON):
@@ -50,13 +62,46 @@ def _coverage(rows, protocol):
     parsed = [r["prediction"] for r in rows]
     if protocol == SET_PROTOCOL:
         return output_counts(parsed, protocol=protocol)
+    if protocol == DISTRIBUTION_PROTOCOL:
+        return distribution_diagnostics(rows)
     positive = [p for p in parsed if p["status"] == POSITIVE]
     zero_counts = [sum(Decimal(w).is_zero() for w in p["raw_values"]) for p in positive]
     return {**output_counts(parsed), "positive_sum_raw_zero_rows": sum(n > 0 for n in zero_counts),
             "positive_sum_raw_zero_coordinates": sum(zero_counts)}
 
 
-def compare(primary, models, games, *, epoch35=False, contrasts=None, protocol=None):
+def distribution_diagnostics(rows):
+    """统计接纳的原始权重，并将概率统计限制在合法输出。"""
+    predictions = [row["prediction"] for row in rows]
+    valid = [p for p in predictions if p["status"] in (POSITIVE, ZERO)]
+    weights = [[Decimal(w) for w in p["raw_values"]] for p in valid]
+    probability = [p["probability"] for p in valid]
+
+    def summary(values):
+        return {"count": len(values), "min": min(values), "mean": math.fsum(values) / len(values),
+                "p50": float(np.quantile(values, .50)), "p95": float(np.quantile(values, .95)),
+                "max": max(values)} if values else {"count": 0}
+
+    zeros = sum(w.is_zero() for vector in weights for w in vector)
+    max_sizes = [p.count(max(p)) for p in probability]
+    raw_sums = [float(sum(vector)) for vector in weights]
+    return {
+        **output_counts(predictions, protocol=DISTRIBUTION_PROTOCOL),
+        "weight_sum": summary(raw_sums),
+        "positive_weight_sum": summary([s for s, p in zip(raw_sums, valid, strict=True) if p["status"] == POSITIVE]),
+        "zero_weight_coordinates": zeros, "valid_weight_coordinates": len(weights) * 6,
+        "zero_weight_coordinate_rate": zeros / (len(weights) * 6) if weights else None,
+        "entropy_nats": summary([-math.fsum(x * math.log(x) for x in p if x > 0) for p in probability]),
+        "max_probability": summary([max(p) for p in probability]),
+        "tied_max_rows": sum(n > 1 for n in max_sizes),
+        "tied_max_rate": sum(n > 1 for n in max_sizes) / len(max_sizes) if max_sizes else None,
+        "max_size_counts": {str(k): n for k, n in sorted(Counter(max_sizes).items())},
+        "output_tokens": summary([r["usage"]["output_tokens"] for r in rows]),
+        "elapsed_seconds": summary([r["elapsed_seconds"] for r in rows]),
+    }
+
+
+def compare(primary, models, games, *, epoch35=False, contrasts=None, protocol=None, method_protocols=None):
     """评估全人口、各方法合法子集和共同合法交集，按各自实际游戏簇重采样。"""
     keys = row_keys(primary)
     require(keys and len(set(keys)) == len(keys)
@@ -71,18 +116,19 @@ def compare(primary, models, games, *, epoch35=False, contrasts=None, protocol=N
     valid_masks = {}
     positive_masks = {}
     for name, records in models.items():
+        method_protocol = protocol if method_protocols is None else method_protocols[name]
         lookup = dict(zip(row_keys(records), records, strict=True))
         require(len(lookup) == len(records) and all(key in lookup for key in keys), "incomplete model row coverage")
         aligned = [lookup[key] for key in keys]
         probabilities = [row["prediction"]["probability"] for row in aligned]
         valid_masks[name] = [row["prediction"]["status"] != INVALID for row in aligned]
-        if protocol != SET_PROTOCOL:
+        if method_protocol != SET_PROTOCOL:
             positive_masks[name] = [row["prediction"]["status"] == POSITIVE for row in aligned]
         methods[name] = [_mix(row, p if p is not None else row["probability"])
                          for row, p in zip(uniform, probabilities, strict=True)]
-        diagnostics[name] = {"public": _coverage(records, protocol), "primary": _coverage(aligned, protocol),
+        diagnostics[name] = {"public": _coverage(records, method_protocol), "primary": _coverage(aligned, method_protocol),
                              "nu": _coverage([r for r, q in zip(aligned, primary, strict=True)
-                                              if sum(x > 0 for x in q["q"]) < 6], protocol)}
+                                              if sum(x > 0 for x in q["q"]) < 6], method_protocol)}
 
     draws = {}
 
@@ -194,30 +240,27 @@ def _sampling(games):
     return bootstrap_indices(games, BOOTSTRAP["replicates"], BOOTSTRAP["seed"])
 
 
-def _supplement_summary(by_method, draws, *, higher=False):
-    games = list(by_method[TEST_METHODS[0]])
-    require(all(list(by_method[m]) == games for m in TEST_METHODS), "methods use different games")
-    vectors = {m: np.array([by_method[m][g] for g in games]) for m in TEST_METHODS}
+def _supplement_summary(by_method, draws, *, higher=False, paired_methods=()):
+    games = list(by_method["uniform"])
+    require(all(list(v) == games for v in by_method.values()), "methods use different games")
+    vectors = {m: np.array(list(v.values())) for m, v in by_method.items()}
     confidence = BOOTSTRAP["confidence"]
     stats = {m: game_macro_summary(v, draws, confidence) for m, v in vectors.items()}
     points = {m: cell["point"] for m, cell in stats.items()}
     ranks = {m: 1 + sum(other > points[m] if higher else other < points[m] for other in points.values())
-             for m in TEST_METHODS}
+             for m in by_method}
     paired = {}
-    for ref in ("uniform", "epoch35"):
-        paired[ref] = {}
-        for method in TEST_METHODS:
-            if method == ref:
-                continue
-            delta = vectors[method] - vectors[ref]
-            wins = delta > 0 if higher else delta < 0
-            ties = delta == 0
-            paired[ref][method] = {
-                **paired_summary(vectors[method], vectors[ref], draws, confidence),
-                "wins": int(wins.sum()), "ties": int(ties.sum()),
-                "losses": int(len(games) - wins.sum() - ties.sum()),
-                "by_game": dict(zip(games, delta.tolist(), strict=True)),
-            }
+    pairs = [(method, ref) for ref in ("uniform", "epoch35") for method in by_method if method != ref]
+    for method, ref in (*pairs, *paired_methods):
+        delta = vectors[method] - vectors[ref]
+        wins = delta > 0 if higher else delta < 0
+        ties = delta == 0
+        paired.setdefault(ref, {})[method] = {
+            **paired_summary(vectors[method], vectors[ref], draws, confidence),
+            "wins": int(wins.sum()), "ties": int(ties.sum()),
+            "losses": int(len(games) - wins.sum() - ties.sum()),
+            "by_game": dict(zip(games, delta.tolist(), strict=True)),
+        }
     return {"metrics": stats, "pairs": paired, "rank": ranks, "by_game": by_method}
 
 
@@ -270,9 +313,13 @@ def _diagnostic_overlap(rows, q, predictions, row_kl):
     return result
 
 
-def independent_test_diagnostics(primary, models, official_system):
+def independent_test_diagnostics(primary, models, official_system, *, paired_methods=()):
     """在主报告已核验的同一评价人口上计算冻结的 R1–R3。"""
     groups = np.asarray([r["game_id"] for r in primary])
+    methods = (*TEST_METHODS, *(m for m in models if m not in SET_REPORT_METHODS))
+    def summarise(scores, samples, *, higher=False):
+        return _supplement_summary(scores, samples, higher=higher, paired_methods=paired_methods)
+
     games = official_system["games"]
     nu_games = official_system["nu_games"]
     draws, nu_draws = _sampling(games), _sampling(nu_games)
@@ -288,7 +335,7 @@ def independent_test_diagnostics(primary, models, official_system):
         raw[m] = [r["prediction"]["probability"] if r["prediction"]["probability"] is not None else u
                   for r, u in zip(rows, raw["uniform"], strict=True)]
     q = _nonself(primary, [r["q"] for r in primary])
-    p = {m: _nonself(primary, raw[m]) for m in TEST_METHODS}
+    p = {m: _nonself(primary, raw[m]) for m in methods}
     nu = (q > 0).sum(axis=1) < 6
     require(nu.any() and sorted(set(groups[nu])) == nu_games, "Independent Test NU identity mismatch")
 
@@ -296,28 +343,28 @@ def independent_test_diagnostics(primary, models, official_system):
     for epsilon in TEST_EPSILONS:
         eps = str(epsilon)
         by_kl, by_tv, row_kl[eps] = {}, {}, {}
-        for method in TEST_METHODS:
+        for method in methods:
             scores, by_game = score_prediction_rows([_mix(row, vector, epsilon) for row, vector in zip(primary, raw[method], strict=True)], games)
             by_kl[method] = {g: by_game[g]["kl"] for g in games}
             by_tv[method] = {g: by_game[g]["total_variation"] for g in games}
             row_kl[eps][method] = np.asarray([r["kl"] for r in scores])
-        sensitivity[eps] = {"kl": _supplement_summary(by_kl, draws), "tv": _supplement_summary(by_tv, draws)}
+        sensitivity[eps] = {"kl": summarise(by_kl, draws), "tv": summarise(by_tv, draws)}
     anchor = sensitivity[str(TEST_EPSILONS[0])]
     for metric in ("kl", "tv"):
-        for method in TEST_METHODS:
+        for method in methods:
             require(abs(anchor[metric]["metrics"][method]["point"]
                         - official_system["cells"][method][metric]["point"]) <= 1e-12,
                     "R1 anchor does not match R0")
 
-    orig_by = {m: {g: official_system["cells"][m]["nu_game_scores"][g] for g in nu_games} for m in TEST_METHODS}
-    tie_values = {m: tie_aware_hit(q[nu], p[m][nu]) for m in TEST_METHODS}
+    orig_by = {m: {g: official_system["cells"][m]["nu_game_scores"][g] for g in nu_games} for m in methods}
+    tie_values = {m: tie_aware_hit(q[nu], p[m][nu]) for m in methods}
     require(np.array_equal(tie_values["uniform"][0], (q[nu] > 0).sum(axis=1) / 6),
             "Uniform tie-aware reference check failed")
-    tie_by = {m: _aggregate(tie_values[m][0], groups[nu], nu_games) for m in TEST_METHODS}
-    original = _supplement_summary(orig_by, nu_draws, higher=True)
-    ties = _supplement_summary(tie_by, nu_draws, higher=True)
+    tie_by = {m: _aggregate(tie_values[m][0], groups[nu], nu_games) for m in methods}
+    original = summarise(orig_by, nu_draws, higher=True)
+    ties = summarise(tie_by, nu_draws, higher=True)
     changes = {}
-    for method in TEST_METHODS:
+    for method in methods:
         sizes = tie_values[method][1]
         changes[method] = {
             **paired_summary(list(tie_by[method].values()), list(orig_by[method].values()),
@@ -329,15 +376,16 @@ def independent_test_diagnostics(primary, models, official_system):
 
     jsd_by_epsilon = {}
     for epsilon in (0., TEST_EPSILONS[0]):
-        row_values = {m: jensen_shannon(q, (1 - epsilon) * p[m] + epsilon / 6) for m in TEST_METHODS}
-        by_method = {m: _aggregate(row_values[m], groups, games) for m in TEST_METHODS}
+        row_values = {m: jensen_shannon(q, (1 - epsilon) * p[m] + epsilon / 6) for m in methods}
+        by_method = {m: _aggregate(row_values[m], groups, games) for m in methods}
         jsd_by_epsilon[str(epsilon)] = {
-            **_supplement_summary(by_method, draws),
+            **summarise(by_method, draws),
             "row_bounds": {m: [float(values.min()), float(values.max())] for m, values in row_values.items()},
         }
     return {
         "r1": {"grid": list(TEST_EPSILONS), "sensitivity": sensitivity,
-               "overlap": _diagnostic_overlap(primary, _normalise(q), aligned, row_kl)},
+               "overlap": _diagnostic_overlap(primary, _normalise(q),
+                                               {m: aligned[m] for m in SET_REPORT_METHODS}, row_kl)},
         "r2": {"original": original, "tie_aware": ties, "change": changes,
                "tie_rule": "exact float64 equality on the six original saved non-self probabilities"},
         "r3": {"main_epsilon": 0.0, "by_epsilon": jsd_by_epsilon,
