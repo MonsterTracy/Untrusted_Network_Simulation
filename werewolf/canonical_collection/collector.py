@@ -11,6 +11,7 @@ from typing import Any, Protocol
 from werewolf.canonical_collection.attempt_ledger import (
     AttemptClaim,
     AttemptLedgerState,
+    AttemptTerminal,
     CollectionPlan,
     CollectionSeedPoolExhausted,
     TerminalOutcome,
@@ -201,6 +202,7 @@ def collect(
     runtime_factory: RuntimeFactory,
     destination: Path | str,
     timestamp_utc: Callable[[], str] = _utc_now,
+    on_terminal: Callable[[AttemptTerminal], None] | None = None,
 ) -> CollectionResult:
     """Execute or resume exactly one immutable production Collection Plan.
 
@@ -295,6 +297,8 @@ def collect(
             )
             publish_ledger_record(ledger_directory, plan, terminal)
         state = validate_attempt_ledger(ledger_directory, plan)
+        if on_terminal is not None:
+            on_terminal(state.terminals[-1])
 
     return CollectionResult(
         collection_directory=collection_directory,

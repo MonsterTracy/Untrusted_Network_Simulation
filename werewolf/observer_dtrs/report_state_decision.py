@@ -89,6 +89,28 @@ def label_conflicts(labels):
             (order[:, :2] > order[:, 2:]).any(axis=1))
 
 
+def m3_report_regions(panel, *, wolf_count, point):
+    """应用冻结三支工作点，或用 0.5 对自身、队友边际作二支划分。"""
+    if wolf_count not in (1, 2) or (point is not None and point.wolf_count != wolf_count):
+        raise ValueError("M3 工作点与存活狼人数不匹配")
+    rows = {}
+    for seat, row in panel.items():
+        probabilities = (row["ps"], row["pm"], row["pT"]) if wolf_count == 2 else (row["ps"],)
+        if not all(_is_probability(value) for value in probabilities):
+            raise ValueError("M3 边际概率无效")
+        if point is not None:
+            regions = tuple(point.region(p) for p in probabilities)
+        else:
+            hits = tuple(p >= 0.5 for p in probabilities[:2])
+            if wolf_count == 2:
+                hits += (any(hits),)
+            regions = tuple(POS if hit else NEG for hit in hits)
+        rows[seat] = regions
+    if wolf_count == 2 and rows and any(check.any() for check in label_conflicts(tuple(rows.values()))):
+        raise ValueError("M3 自身、队友和团队区域违反事件包含关系")
+    return rows
+
+
 def pre_regions(panel, point, *, alive_wolves, day):
     """给出绝对命题及直接许可，单狼 Team 保留为 Self 的同义展示。"""
     wolves = tuple(sorted(alive_wolves))

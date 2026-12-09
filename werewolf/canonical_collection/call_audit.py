@@ -60,6 +60,7 @@ class CanonicalCallAudit:
         self.plan = plan
         self.configured_call_limit = configured_call_limit
         self.record_requests = record_requests
+        self.first_request_receipt = None
         self._active: _CallContext | None = None
         self._operation_attempts: Counter[str] = Counter()
         self._dispatch_sequence = 0
@@ -167,8 +168,16 @@ class CanonicalCallAudit:
         for (index, record), attempt in zip(records, annotation.attempts, strict=True):
             payload = record.private_payload.to_value()
             success = attempt.status is not V1AnnotationStatus.ERROR
-            if ((record.boundary_id, record.observer_id, payload["method"], payload["response"])
-                    != (boundary_id, annotation.speaker, "chat", attempt.raw_response)
+            method, response = payload["method"], payload["response"]
+            if method == "chat_with_metadata":
+                # 固定候选保留服务端结束状态，提交仍绑定同一解析正文。
+                if (not isinstance(response, list) or len(response) != 2 or not isinstance(response[1], dict)
+                        or response[1].get("finish_reason") != "stop"):
+                    raise ValueError("选中候选的 V1 调用缺少正常结束回执")
+                response = response[0]
+            elif method != "chat":
+                raise ValueError("选中候选的 V1 调用方法无效")
+            if ((record.boundary_id, record.observer_id, response) != (boundary_id, annotation.speaker, attempt.raw_response)
                     or (success and record.status is not BackendCallStatus.SUCCESS)):
                 raise ValueError("候选解析调用、PRE、发言人或响应与暂存 V1 不一致")
             payload.update(candidate_call_id=record.call_id, candidate_operation_id=record.operation_id,
@@ -324,6 +333,10 @@ class CanonicalCallAudit:
                 private_payload=payload,
             )
         )
+        if (self.first_request_receipt is not None and status is BackendCallStatus.SUCCESS
+                and (payload.get("request_record") or {}).get("response_received") is True):
+            callback, self.first_request_receipt = self.first_request_receipt, None
+            callback(call_id, payload["request_record"])
         if raised is not None:
             raise raised
         return response

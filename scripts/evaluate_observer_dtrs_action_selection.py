@@ -375,6 +375,270 @@ def _frozen_publication():
     return publication
 
 
+M3_FORMAL_ROOT = Path("/data/yuxiao/Untrusted_Network_Simulation/step6_formal")
+M3_FORMAL_POPULATIONS = ("parent-order", "seed-range")
+
+
+def _m3_deployment_models(e1_path, mate_path):
+    """只读取正式部署权重与来源清单，不打开校准预测或结果载荷。"""
+    from werewolf.observer_dtrs import matrix_planner as matrix
+
+    models = []
+    for name, path, pin in (("e1", e1_path, matrix.M3_E1_DIGEST), ("mate", mate_path, matrix.M3_MATE_DIGEST)):
+        manifest_path = path / "manifest.json"
+        model_path = path / "models.json"
+        if any(path.resolve(strict=True) != path for path in (manifest_path, model_path)):
+            raise ValueError("部署权重路径与清单不得经由符号链接")
+        manifest = json.loads(manifest_path.read_bytes())
+        digest = manifest.pop("manifest_digest")
+        payload = model_path.read_bytes()
+        binding = manifest["file_table"]["models.json"]
+        if (sha256_bytes(canonical_json_bytes(manifest)) != digest or digest != pin
+                or manifest["capsule_digest"] != matrix.M3_CAPSULE_DIGEST
+                or binding != {"byte_size": len(payload), "sha256": sha256_bytes(payload)}
+                or (name == "mate" and manifest["e1_manifest_digest"] != matrix.M3_E1_DIGEST)):
+            raise ValueError(f"M3 部署头来源不符：{name}")
+        saved = json.loads(payload)
+        models.append(saved["models"][saved["selected_method"]] if name == "e1" else saved["tom_conditioned"])
+    model, mate_head = models
+    expected_features = report_state_probability.FEATURES
+    if tuple(model["features"]) != expected_features or tuple(mate_head["features"]) != expected_features[:10]:
+        raise ValueError("M3 部署头的冻结特征顺序不符")
+    return model, mate_head
+
+
+def _m3_formal_population(scenarios, population):
+    """用明确批准的口径选择完整父场景记录并保留原 ordinal。"""
+    listed = list(enumerate(scenarios))
+    if population == "parent-order":
+        selected = listed[:100]
+    elif population == "seed-range":
+        selected = sorted(((i, row) for i, row in listed if 10000 <= row["seed"] <= 10099),
+                          key=lambda pair: pair[1]["seed"])
+    else:
+        raise ValueError("正式实验必须指定研究者确认的人口口径")
+    if len(selected) != 100 or len({row["seed"] for _, row in selected}) != 100:
+        raise ValueError("正式实验人口不是 100 个不同父场景")
+    return [{**row, "parent_ordinal": i} for i, row in selected]
+
+
+def _m3_formal_preflight(directory, population):
+    """核对正式人口成员元数据、父计划和回环服务，封存启动输入。"""
+    import openai
+    from scripts import collect_games
+    from werewolf.interventions.gameplay import safe_path, write_once
+
+    parent = directory.parent
+
+    def pinned(relative, expected):
+        path = safe_path(parent / relative)
+        raw = path.read_bytes()
+        if sha256_bytes(raw) != expected:
+            raise ValueError(f"正式成员元数据摘要不符：{path}")
+        return json.loads(raw)
+
+    ancestry = collect_games.historical_scenarios(parent / "werewolf-baseline/formal/scenarios.json")
+    scenarios = _m3_formal_population(ancestry["scenarios"], population)
+    seeds = {row["seed"] for row in scenarios}
+    ids = {f"step6-formal-{arm}-game-{i:06d}-seed-{row['seed']}"
+           for i, row in enumerate(scenarios) for arm in ("native", "m3-no3wd", "full-m3")}
+    dev = pinned("publications/paper-development-qwen35-9b-1500-v1/manifest.json",
+                 "65646a8e3f35bb609c83961073e74480ef03d54f2c633c47f8681449d1f56816")
+    release_path = "splits/paper-canonical-qwen35-9b-5800-v1-release-v1"
+    split = pinned(f"{release_path}/manifest.json", "cc705d04cff35bd89d789a15abef9891a85e11f3243bb34ede1a22a1787302f9")
+    release = pinned(f"{release_path}/split_membership.json", split["file_table"]["split_membership.json"]["sha256"])
+    official = pinned("plans/paper-canonical-qwen35-9b-5800-v1.json",
+                      "98a5552916a915c314315274a7c34369b5b831e078daafbcf0b96354807746e6")
+    overlaps = {}
+    for name, rows, count in (("development", dev["development_games"], 1500), ("release", release["ranked_games"], 5800)):
+        if len(rows) != count or len({row["game_id"] for row in rows}) != count:
+            raise ValueError(f"历史成员元数据人口不符：{name}")
+        overlaps[name] = {"count": count, "id_overlap": sorted(ids & {row["game_id"] for row in rows}),
+                          "seed_overlap": sorted(seeds & {row["seed"] for row in rows})}
+    if (split["test_count"] != 1000 or seeds.intersection(official["ordered_seed_pool"])
+            or any(row["id_overlap"] or row["seed_overlap"] for row in overlaps.values())):
+        raise ValueError("正式实验与训练、校准或独立测试人口有交集")
+    overlaps["independent_test"] = {"count": 1000, "id_overlap": [], "seed_overlap": [],
+                                    "basis": "subset of verified Release membership metadata"}
+    for name, pool in (("step6_smoke", range(7200010, 7200020)), ("step6_smoke_r1", range(7200020, 7200025))):
+        overlaps[name] = {"count": len(pool), "id_overlap": [], "seed_overlap": sorted(seeds.intersection(pool))}
+        if overlaps[name]["seed_overlap"]:
+            raise ValueError(f"正式实验与冒烟种子有交集：{name}")
+
+    config_hashes = {"runtime": sha256_bytes(collect_games.RUNTIME.read_bytes()),
+                     "deployment": sha256_bytes(collect_games.DEPLOYMENT.read_bytes())}
+    if config_hashes != {"runtime": "eeec80877bffbcd6237e7edcd13657ef3ae4ecffff5f1232cbd533e07c0b2eae",
+                         "deployment": "3803b3b2575b81b13aa17a7278736fb275cd38acd1b7e122e48cfc7c733cec82"}:
+        raise ValueError("正式冻结运行配置摘要不符")
+    loopback = "http://127.0.0.1:8000"
+    probes = {}
+    with openai.DefaultHttpx2Client(trust_env=False, follow_redirects=False, timeout=8) as client:
+        for path in ("/health", "/version", "/v1/models"):
+            response = client.get(loopback + path)
+            response.raise_for_status()
+            if path == "/version":
+                vllm = response.json()["version"]
+            if path == "/v1/models":
+                models = response.json()["data"]
+        for label, thinking in (("default", None), ("off", False), ("on", True)):
+            spec = {"model": "qwen35-9b", "add_generation_prompt": True,
+                    "messages": [{"role": "system", "content": "只返回 JSON。"},
+                                 {"role": "user", "content": "静态 Tokenizer 核验"}]}
+            if thinking is not None:
+                spec["chat_template_kwargs"] = {"enable_thinking": thinking}
+            response = client.post(loopback + "/tokenize", json=spec)
+            response.raise_for_status()
+            result = response.json()
+            probes[label] = sha256_bytes(canonical_json_bytes(result["tokens"]))
+    provenance = official["environment_provenance"]
+    if (vllm != "0.27.0"
+            or [(m["id"], m["max_model_len"], m["root"]) for m in models]
+            != [("qwen35-9b", 8192, provenance["model_path"])]
+            or probes["default"] != probes["off"] or probes["off"] == probes["on"]
+            or probes["off"] != "880fcbbda1dc719614a8496fdde8f3f5e72e2cae6b6f112f3ca5b3b066515843"):
+        raise ValueError("vLLM 模型、容量或 thinking 与冻结服务不符")
+    attestation = {"population": population, "parent_plan_digest": ancestry["plan_sha256"], "overlaps": overlaps,
+                   "sha256": config_hashes, "matched_provenance": provenance,
+                   "service": {"api": loopback, "vllm": vllm, "model": "qwen35-9b", "max_model_len": 8192,
+                               "thinking": False, "tokenizer_probes": probes},
+                   "development_manifest_digest": dev["manifest_digest"], "release_manifest_digest": split["manifest_digest"]}
+    for name, record in (("scenarios.json", scenarios), ("preflight.json", attestation)):
+        path = directory / name
+        if path.exists():
+            if safe_path(path).read_bytes() != canonical_json_bytes(record):
+                raise ValueError(f"正式运行输入与已封存字节不符：{name}")
+        else:
+            write_once(path, record)
+    return attestation, scenarios
+
+
+def run_m3_smoke(directory, *, tunnel_port, population=None, resume=False, preflight_only=False):
+    """按同一个场景文件配对冒烟，使用既有 Canonical 执行与回放。"""
+    from importlib.metadata import version
+    import subprocess
+    from scripts import collect_games
+    from scripts.run_werewolf_baseline import ROLE_COUNTS
+    from werewolf.backends import load_named_backends
+    from werewolf.canonical_collection.production_runtime import Classic7RuntimeFactory
+    from werewolf.interventions.gameplay_server import execute_three_way_games
+    from werewolf.observer_dtrs import matrix_planner as matrix
+    from werewolf.observer_dtrs.speech_runtime import M3SpeechPolicy
+
+    directory = directory.absolute()
+    initial = ROOT / "data/step6_smoke"
+    repeat = ROOT / "data/step6_smoke_r1"
+    formal = directory == M3_FORMAL_ROOT
+    if directory not in (initial, repeat, M3_FORMAL_ROOT) or directory.resolve(strict=True) != directory:
+        raise ValueError("M3 仅允许写入授权的实验根目录")
+    arms = matrix.M3_ARMS[1:] if directory == repeat else matrix.M3_ARMS
+    source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    baseline = "a953bd616cfab8e93d2f7df3a396ac1f7bc6e662"
+    if formal:
+        if collect_games.clean_head() != source or subprocess.check_output(
+                ["git", "rev-parse", "HEAD^"], cwd=ROOT, text=True).strip() != baseline:
+            raise ValueError("M3 正式实验需要干净的统一提交及其冻结父提交")
+        if tunnel_port is not None:
+            raise ValueError("正式实验仅直连 Ubuntu 本机服务")
+    elif source != baseline or resume or population is not None:
+        raise ValueError("M3 冒烟源码基线或运行参数不符")
+    source_diff = subprocess.check_output(["git", "diff", "--binary", "HEAD"], cwd=ROOT)
+    scenarios_path = directory / "scenarios.json"
+    if formal:
+        attestation, scenarios = _m3_formal_preflight(directory, population)
+    else:
+        attestation = json.loads((directory / "preflight.json").read_bytes())
+        scenarios = json.loads(scenarios_path.read_bytes())
+    seeds = tuple(row["seed"] for row in scenarios)
+    expected_seeds = range(7200010, 7200020) if directory == initial else range(7200020, 7200025)
+    if not formal and (seeds != tuple(expected_seeds)
+            or any(Counter(row["roles"]) != ROLE_COUNTS or row["seat_profiles"] != ["local_qwen"] * 7
+                   for row in scenarios)
+            or any(v["seed_overlap"] or v["id_overlap"] for v in attestation["overlaps"].values())
+            or set(attestation["overlaps"]) != {"baseline", "development", "release", "independent_test"}):
+        raise ValueError("M3 场景配对或人口隔离证据不符")
+    provenance = dict(attestation["matched_provenance"])
+    config = collect_games.cli._runtime(collect_games.RUNTIME)
+    if (sha256_bytes(collect_games.RUNTIME.read_bytes()) != attestation["sha256"]["runtime"]
+            or sha256_bytes(canonical_json_bytes(config)) != provenance["runtime_config_sha256"]
+            or sha256_bytes(collect_games.DEPLOYMENT.read_bytes()) != provenance["serve_config_sha256"]
+            or provenance["serving_vllm"] != "0.27.0" or provenance["served_model_name"] != "qwen35-9b"):
+        raise ValueError("M3 活体证明和冻结本地配置不符")
+    provenance.pop("canonical_split_protocol_digest", None)
+    if not formal and (tunnel_port is None or not 1024 <= tunnel_port <= 65535):
+        raise ValueError("M3 冒烟需要显式本机回环 SSH 转发端口")
+    base_url = attestation["service"]["api"] + "/v1" if formal else f"http://127.0.0.1:{tunnel_port}/v1"
+    provenance.update(source_diff_sha256=sha256_bytes(source_diff),
+                      scenario_sha256=sha256_bytes(scenarios_path.read_bytes()),
+                      preflight_sha256=sha256_bytes((directory / "preflight.json").read_bytes()),
+                      seed_rule_identity="step6-fixed-paired-scenarios",
+                      client_base_url=base_url, client_python=sys.version.split()[0], client_openai=version("openai"))
+
+    if formal:
+        project = directory.parent
+        heads = project / "archive/legacy-1500/mixed-lineage/dtrs"
+        e1, mate = heads / "report-state-epoch35-probability", heads / "report-state-epoch35-teammate"
+        capsule, risk = project / "observer-dtrs/final-tom-cpu-epoch35", project / "dtrs/threshold_selection_manifest"
+    else:
+        e1, mate, capsule = (initial / "assets" / name for name in ("e1", "mate", "capsule"))
+        risk = ROOT / "data/threshold_selection_manifest"
+    model, mate_head = _m3_deployment_models(e1, mate)
+    thresholds = matrix.epoch35_thresholds(risk, expected_digest=matrix.M3_RISK_DIGEST,
+                                          e1_digest=matrix.M3_E1_DIGEST, teammate_digest=matrix.M3_MATE_DIGEST,
+                                          capsule_digest=matrix.M3_CAPSULE_DIGEST)
+    torch.set_num_threads(1)
+    predictor = speech_consequences.Epoch35SpeechConsequencePredictor(
+        capsule, expected_manifest_digest=matrix.M3_CAPSULE_DIGEST, device="cpu")
+    collect_games.live_preflight(base_url, provenance["served_model_name"])
+    print(json.dumps({"event": "preflight_passed", "scenarios": len(scenarios), "source_revision": source,
+                      "service": attestation["service"], "provenance": provenance,
+                      "capsule": predictor.identity}, ensure_ascii=False), flush=True)
+    if preflight_only:
+        return
+
+    call_limit = int(provenance["configured_call_limit"])
+    if formal:
+        from scripts.run_werewolf_baseline import WOLF_PROFILE
+        profiles = config["agent_config"]["all_candidates"]
+        profiles.append({**next(p for p in profiles if p["profile_name"] == "local_qwen"), "profile_name": WOLF_PROFILE})
+    transport = {**config, "backends": {"local_qwen": {**config["backends"]["local_qwen"], "base_url": base_url}}}
+    runtime = Classic7RuntimeFactory(runtime_config=config,
+                                     backends=load_named_backends(transport, env_file=None, max_retries=0),
+                                     configured_call_limit=call_limit)
+    results = {}
+    for arm in arms:
+        collection_id = f"{directory.name.replace('_', '-')}-{arm}"
+        policy = None if arm == "native" else partial(M3SpeechPolicy, arm=arm, predictor=predictor, model=model,
+                                                      mate_head=mate_head, thresholds=thresholds)
+        method = {"method": "native" if policy is None else "Arch-M", "arm": arm}
+        if policy is not None:
+            method.update(candidate_budget=matrix.M3_BUDGET, capsule_digest=matrix.M3_CAPSULE_DIGEST,
+                          probability_manifest_digest=matrix.M3_E1_DIGEST, teammate_manifest_digest=matrix.M3_MATE_DIGEST,
+                          binary_cut=0.5 if arm == "m3-no3wd" else None,
+                          threshold_manifest_digest=matrix.M3_RISK_DIGEST if arm == "full-m3" else None)
+        campaign = {"collection_id": collection_id, "call_limit": call_limit, "target_games": len(seeds),
+                    "seed_pool_size": len(seeds)}
+        bound = {**provenance, "speech_method_sha256": sha256_bytes(canonical_json_bytes(method))}
+        fields = collect_games.plan_fields(campaign, source, bound)
+        plan = collect_games.construct_collection_plan(ordered_seed_pool=seeds, **fields)
+        plan_path = directory / f"{arm}-plan.json"
+        existing = resume and plan_path.exists()
+        if existing:
+            if collect_games.load_plan(plan_path) != plan:
+                raise ValueError("续跑需要原人口、源码、运行配置与方法合约")
+        else:
+            plan = collect_games.publish_plan(plan_path, plan)
+        result = execute_three_way_games(plan=plan, destination=directory / arm, policy_factory=policy,
+                                        method=method, runtime_factory=runtime, scenarios=scenarios, record_requests=True,
+                                        resume=existing, progress=formal)
+        results[arm] = (plan, result.ledger_state)
+        print(json.dumps({"arm": arm, "plan_digest": plan.plan_digest, "claimed": len(result.ledger_state.claims),
+                          "terminal": len(result.ledger_state.terminals),
+                          "completed": result.ledger_state.canonical_success_count}), flush=True)
+    if formal:
+        from scripts.observer_dtrs_gameplay_report import seal_formal_report
+        seal_formal_report(directory, scenarios, results, attestation)
+
+
 def main(argv=None):
     from werewolf.observer_dtrs import matrix_planner as matrix
     from werewolf.observer_dtrs.speech_runtime import (
@@ -402,6 +666,12 @@ def main(argv=None):
     online_matrix.add_argument("--six-risk-digest")
     online_matrix.add_argument("--stop-file", type=Path, help="文件出现后结案当前局，在下一个种子认领前退出")
     online_matrix.add_argument("--resume", action="store_true", help="旧进程退出后，仅续跑原 Plan 尚未认领的种子")
+    m3 = commands.add_parser("online-m3", help="用既有 Canonical 运行获授权的配对 M3 场景")
+    m3.add_argument("--output", type=Path, default=ROOT / "data/step6_smoke")
+    m3.add_argument("--tunnel-port", type=int)
+    m3.add_argument("--population", choices=M3_FORMAL_POPULATIONS)
+    m3.add_argument("--resume", action="store_true", help="续跑正式账本尚未认领的局")
+    m3.add_argument("--preflight-only", action="store_true")
     matrix_diagnostic = commands.add_parser("diagnose-matrix", help="无 LLM 的固定 PRE 任务空间诊断")
     matrix_diagnostic.add_argument("--candidate-jsonl", type=Path, required=True)
     matrix_diagnostic.add_argument("--probability-artifact", type=Path, default=probability_study.DESTINATION)
@@ -436,6 +706,15 @@ def main(argv=None):
         command.add_argument("--storage-profile", type=Path, help="默认使用现有服务器科研数据目录")
     args = parser.parse_args(argv)
 
+    if args.mode == "online-m3":
+        options = dict(tunnel_port=args.tunnel_port, population=args.population, resume=args.resume,
+                       preflight_only=args.preflight_only)
+        if args.output.absolute() == M3_FORMAL_ROOT:
+            from werewolf.interventions.gameplay import safe_path
+            from werewolf.tom.run_records import lock_run
+            with lock_run(safe_path(args.output) / "run.lock"):
+                return run_m3_smoke(args.output, **options)
+        return run_m3_smoke(args.output, **options)
     if args.mode == "online-matrix" and args.rerun_original and not (args.epoch35 and args.baseline_plan):
         parser.error("--rerun-original requires --epoch35 and --baseline-plan")
     if args.mode == "online-matrix" and args.epoch35:

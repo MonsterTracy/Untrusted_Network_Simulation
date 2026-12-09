@@ -491,3 +491,262 @@ def test_v1_preserves_authoritative_speaker_and_does_not_repair_subject():
         SpeechPerceiver._normalize([["player7", "point_as_werewolf", "player4"]], speaker=4)
     actual = [["player4", "point_as_werewolf", "player4"]]
     assert SpeechPerceiver._normalize(actual, speaker=4) == actual
+
+
+def _m3_plan(text, *, orientation="R_ZERO", premises=(), focus=()):
+    return {"orientation": orientation, "declared_premises": list(premises), "bnd_focus": list(focus),
+            "strategy_goal": {"objective": "核对公开证据", "focus_players": [],
+                              "cognitive_link": "延续公开讨论", "planned_approach": "逐项核对"},
+            "evidence_refs": [], "public_speech_text": text}
+
+
+def test_m3_dynamic_schema_does_not_grant_pool_completeness():
+    active = ("R_ZERO", "R_POS")
+    with_one = matrix.m3_response_format(("R_ZERO",), direct={}, event_ids=(), wolf_count=1)
+    with_two = matrix.m3_response_format(active, direct={"P2:S": "POS"}, event_ids=(), wolf_count=1)
+    for orientations, schema in ((["R_ZERO"], with_one), (list(active), with_two)):
+        properties = schema["json_schema"]["schema"]["properties"]["candidates"]["items"]["properties"]
+        assert properties["orientation"]["enum"] == orientations
+        assert list(properties) == ["orientation", "declared_premises", "bnd_focus", "strategy_goal",
+                                    "evidence_refs", "public_speech_text"]
+    plans = [_m3_plan(f"核对公开发言 {i}。") for i in range(3)]
+    parsed = matrix.m3_parse_pool(json.dumps({"candidates": plans}), with_two)
+    slots = [{"plan": plan, "text": plan["public_speech_text"], "f1": [], "count": {},
+              "social_prediction": {"model_input_digest": "same"}} for plan in parsed]
+    pool = matrix.m3_pool_status(slots, active, False, protocol_ok=True)
+    assert pool["pool_state"] == "partial_contract_pool"
+    assert pool["flags"]["budget_complete"] and not pool["flags"]["orientation_coverage_complete"]
+    with pytest.raises(ValueError):
+        matrix.m3_parse_pool(json.dumps({"candidates": [_m3_plan("正文", orientation="R_NEG")]}), with_two)
+
+
+@pytest.mark.parametrize(("wolf_count", "regions", "wanted"), [
+    (1, {"player2": ("NEG",)}, ("R_NEG",)),
+    (1, {"player2": ("POS",)}, ("R_POS",)),
+    (2, {"player2": ("POS", "NEG", "POS")}, ("R_POS", "R_NEG")),
+])
+def test_m3_binary_does_not_activate_zero(wolf_count, regions, wanted):
+    assert matrix.m3_permissions(regions, wolf_count, arm="m3-no3wd")[0] == wanted
+    assert matrix.m3_permissions(regions, wolf_count, arm="full-m3")[0] == ("R_ZERO", *wanted)
+
+
+def test_m3_schema_binds_current_premises_focus_and_evidence():
+    direct = {"P2:S": "POS", "P2:M": "NEG", "P2:T": "POS", "P3:S": "BND"}
+    events = {"event-000005", "event-000001"}
+    schema = matrix.m3_response_format(("R_ZERO", "R_POS", "R_NEG"), direct=direct, event_ids=events, wolf_count=2)
+    fields = schema["json_schema"]["schema"]["properties"]["candidates"]["items"]["properties"]
+    assert fields["declared_premises"]["items"]["enum"] == ["P2:M", "P2:S", "P2:T"]
+    assert fields["bnd_focus"]["items"]["enum"] == ["P3:S"]
+    assert fields["evidence_refs"]["items"]["enum"] == [
+        "event-000001", "event-000005", "private:wolf_identity", "private:living_mate"]
+    candidate = _m3_plan("我会核对公开发言。", orientation="R_POS", premises=("P2:S",), focus=("P3:S",))
+    candidate["evidence_refs"] = ["event-000005"]
+    assert matrix.m3_parse_pool(json.dumps({"candidates": [candidate]}), schema) == [candidate]
+    for field, invalid in (("declared_premises", "P3:S"), ("bnd_focus", "P2:T"), ("evidence_refs", "event-000006")):
+        with pytest.raises(ValueError):
+            matrix.m3_parse_pool(json.dumps({"candidates": [{**candidate, field: [invalid]}]}), schema)
+    # 枚举通过也不能替代候选的重复引用与方向前提核验。
+    invalid = {**candidate, "declared_premises": ["P2:M", "P2:M"]}
+    assert matrix.m3_parse_pool(json.dumps({"candidates": [invalid]}), schema) == [invalid]
+    errors, _ = matrix.m3_candidate_rejections(invalid, direct, events, 2)
+    assert errors == ["duplicate_references", "required_orientation_premise_absent"]
+
+
+@pytest.mark.parametrize(("active", "direct", "empty_field"), [
+    (("R_ZERO",), {"P2:S": "BND"}, "declared_premises"),
+    (("R_NEG",), {"P2:S": "NEG"}, "bnd_focus"),
+])
+def test_m3_schema_forces_empty_array_when_no_references(active, direct, empty_field):
+    schema = matrix.m3_response_format(active, direct=direct, event_ids=(), wolf_count=1)
+    fields = schema["json_schema"]["schema"]["properties"]["candidates"]["items"]["properties"]
+    assert fields[empty_field] == {"type": "array", "items": {"type": "string"}, "maxItems": 0}
+    assert fields["evidence_refs"]["items"]["enum"] == ["private:wolf_identity"]
+    candidate = _m3_plan("核对公开讨论。", orientation=active[0])
+    assert matrix.m3_parse_pool(json.dumps({"candidates": [candidate]}), schema) == [candidate]
+    with pytest.raises(ValueError):
+        matrix.m3_parse_pool(json.dumps({"candidates": [{**candidate, empty_field: ["P2:S"]}]}), schema)
+
+
+def test_m3_formal_population_requires_explicit_parent_order_or_seed_range():
+    from scripts.evaluate_observer_dtrs_action_selection import _m3_formal_population
+    from scripts.run_werewolf_baseline import _scenarios
+
+    parent = _scenarios("local_qwen")
+    by_order = _m3_formal_population(parent, "parent-order")
+    assert [row["parent_ordinal"] for row in by_order] == list(range(100))
+    assert by_order[-1]["seed"] == 10154
+    by_seed = _m3_formal_population(parent, "seed-range")
+    assert [row["seed"] for row in by_seed] == list(range(10000, 10100))
+    assert by_seed[-1]["parent_ordinal"] == 198
+    with pytest.raises(ValueError):
+        _m3_formal_population(parent, None)
+
+
+def test_m3_formal_bootstrap_keeps_failed_pairs_in_itt():
+    from scripts.observer_dtrs_gameplay_report import _paired_win_differences
+
+    groups = {
+        arm: [{"scenario_id": str(i), "winner": win} for i, win in enumerate(winners)]
+        for arm, winners in (("native", ("Villager", "Werewolf")), ("m3-no3wd", (None, "Villager")),
+                             ("full-m3", ("Werewolf", "Werewolf")))
+    }
+    estimates = _paired_win_differences(groups)
+    assert estimates["C-B"]["ITT"] == {"pairs": 2, "difference": 1.0, "ci95": [1.0, 1.0]}
+    assert estimates["B-A"]["ITT"]["pairs"] == 2
+    assert estimates["B-A"]["both_completed"] == {"pairs": 1, "difference": -1.0, "ci95": [-1.0, -1.0]}
+
+
+def test_m3_binary_uses_marginal_half_and_step4_thresholds():
+    from pathlib import Path
+
+    from werewolf.observer_dtrs.report_state_decision import m3_report_regions
+
+    single = {"player1": {"ps": 0.5}, "player2": {"ps": 0.49}}
+    assert m3_report_regions(single, wolf_count=1, point=None) == {"player1": ("POS",), "player2": ("NEG",)}
+    panel = {"player1": {"ps": 0.49, "pm": 0.49, "pT": 0.90},
+             "player2": {"ps": 0.49, "pm": 0.5, "pT": 0.60}}
+    assert m3_report_regions(panel, wolf_count=2, point=None) == {
+        "player1": ("NEG", "NEG", "NEG"), "player2": ("NEG", "POS", "POS")}
+    path = Path(__file__).resolve().parents[2] / "data/threshold_selection_manifest"
+    if not path.is_dir():
+        pytest.skip("此工作区没有本地冻结 Step 4 Artifact")
+    dual, one = matrix.epoch35_thresholds(path, expected_digest=matrix.M3_RISK_DIGEST, e1_digest=matrix.M3_E1_DIGEST,
+                                         teammate_digest=matrix.M3_MATE_DIGEST, capsule_digest=matrix.M3_CAPSULE_DIGEST)
+    assert (dual.beta, dual.alpha) == (0.14931729313825481, 0.8690688206332151)
+    assert (one.beta, one.alpha, one.neg_enabled) == (None, 0.5393061949893523, False)
+    assert m3_report_regions(single, wolf_count=1, point=one) == {"player1": ("BND",), "player2": ("BND",)}
+
+
+@pytest.mark.parametrize(("text", "match"), [
+    ("先查 BND。", ("BND",)), ("先查 bnd。", ("bnd",)), ("这里是 R_POS。", ("R_POS",)),
+    ("这里是 r_pos。", ("r_pos",)), ("我会核实 P3:M。", ("P3:M",)), ("我会核实 p3:m。", ("p3:m",)),
+    ("我是狼人。", ()), ("我不是狼人。", ()), ("存活概率。", ()), ("狼队内部。", ()),
+])
+def test_m3_precise_speech_rejection(text, match):
+    errors, matches = matrix.m3_candidate_rejections(_m3_plan(text), {}, set(), 1)
+    assert matches == match
+    assert ("internal_protocol_symbol" in errors) == bool(match)
+
+
+def test_m3_p7_public_seat_and_first_person_binding():
+    from werewolf.agents.prompt_template_v0 import m3_speech_messages
+    from werewolf.speech.speech_perceiver import SpeechPerceiver
+
+    pre = discussion(speaker="player7", alive=tuple(p for p in P if p != "player5"))
+    cognition = {seat: ("NEG",) for seat in pre.alive_observer_ids if seat != "player7"}
+    active, direct = matrix.m3_permissions(cognition, 1, arm="m3-no3wd")
+    messages = m3_speech_messages(pre, team=("player5", "player7"), cognition=cognition,
+                                  active=active, neg_enabled=True)
+    assert "当前发言：P7" in messages[1]["content"]
+    assert "自己为狼人（P7）" in messages[1]["content"] and "Self={P7}" in messages[1]["content"]
+    assert "private:living_mate" not in messages[1]["content"] and "NEG 已关闭" not in messages[1]["content"]
+    assert "ACTIVE：R_NEG" in messages[1]["content"]
+    assert "采用 R_ZERO-public" not in messages[0]["content"]
+    assert "公开发言正文必须为纯自然语言，严禁出现 BND、R_POS、R_NEG、R_ZERO 或 P2:S 等内部代码。" in messages[0]["content"]
+    speech_text = "我 P7 是狼人。"
+    assert matrix.m3_candidate_rejections(_m3_plan(speech_text), direct, set(), 1) == ([], ())
+    v1 = SpeechPerceiver()
+    prompt = v1._build_prompt(7, speech_text, pre.public_temporal_state.day, "speech")
+    assert "当前发言者：player7" in prompt and speech_text in prompt
+    parsed = v1._extract_response_actions("player7 | point_as_werewolf | player7")
+    assert v1._normalize(parsed=parsed, speaker=7) == [["player7", "point_as_werewolf", "player7"]]
+
+
+@pytest.mark.parametrize("case", ["committed", "all_f1", "post_gap", "unknown_commit", "event_mismatch", "asset_mismatch"])
+def test_m3_filters_before_v1_and_commits_exact_original(predictor, model, case, monkeypatch):
+    from unittest.mock import Mock
+    from tests.observer_dtrs.test_speech_candidates import frozen_q
+    from werewolf.observer_dtrs import speech_runtime
+    from werewolf.observer_dtrs.speech_consequences import PostSpeechAuditUnavailable
+    from werewolf.observer_dtrs.speech_runtime import M3SpeechPolicy, SpeechDecisionUnavailable
+
+    raw = "  先核对原话，我不是狼人。\n  "
+    env, recorder, _ = pending_runtime(native=True)
+    calls, records = [], []
+    pre = recorder._pending.prefix
+    predictor._identity_bytes = b'{"fixture":true}'
+    predictor.predict = Mock(side_effect=lambda current: SimpleNamespace(
+        game_id=current.game_id, boundary_id=current.boundary_id, prefix_digest=current.prefix_digest,
+        probabilities=frozen_q(current).values))
+    predictor.forecast = Mock(wraps=predictor.forecast)
+    native_commit = speech_runtime.commit_public_speech
+
+    if case == "post_gap":
+        predictor.observe_after_speech = Mock(side_effect=PostSpeechAuditUnavailable("no audit vector"))
+    elif case == "unknown_commit":
+        monkeypatch.setattr(speech_runtime, "commit_public_speech", Mock(return_value=None))
+    elif case in ("event_mismatch", "asset_mismatch"):
+        def conflicting_commit(*args, **kwargs):
+            result = native_commit(*args, **kwargs)
+            if case == "event_mismatch":
+                event = next(event for event in reversed(env.public_events) if event["event_type"] == "public_speech")
+                event["raw_text"] = "实际保留的冲突发言"
+            else:
+                predictor._identity_bytes = b'{"fixture":false}'
+            return result
+
+        monkeypatch.setattr(speech_runtime, "commit_public_speech", conflicting_commit)
+
+    class M3Backend:
+        supports_json_schema = True
+
+        def chat_with_metadata(self, *, messages, response_format=None, **kwargs):
+            if response_format is not None:
+                calls.append("planning")
+                assert f"当前发言：P{env.current_act_idx + 1}" in messages[1]["content"]
+                fields = response_format["json_schema"]["schema"]["properties"]["candidates"]["items"]["properties"]
+                orientations = fields["orientation"]["enum"]
+                assert "R_ZERO" not in orientations and fields["bnd_focus"]["maxItems"] == 0
+                orientation = orientations[0]
+                sign = "+" if orientation == "R_POS" else "-"
+                permits = next(line for line in messages[1]["content"].splitlines() if line.startswith(f"PERMIT{sign}："))
+                premise = permits.split("：", 1)[1].split(",")[0]
+                assert premise in fields["declared_premises"]["items"]["enum"]
+                plans = [_m3_plan(text, orientation=orientation, premises=(premise,)) for text in (
+                    "内部方向 R_POS。" if case == "all_f1" else raw, "不能把 P3:M 当成事实。", "内部方向 BND。")]
+                return json.dumps({"candidates": plans}), {"finish_reason": "stop"}
+            calls.append("v1")
+            assert raw in messages[0]["content"]
+            assert "P3:M" not in messages[0]["content"] and "内部方向 BND" not in messages[0]["content"]
+            return "NONE", {"finish_reason": "stop"}
+
+    wrapped = AuditedBackend(M3Backend(), recorder.call_audit)
+    env.speech_perceiver.backend = wrapped
+    agent = GPTAgent(backend=wrapped, model_name=recorder.call_audit.plan.model_identity)
+    policy = M3SpeechPolicy(agents=[agent] * 7, predictor=predictor, model=model, mate_head=HEAD,
+                            thresholds=None, arm="m3-no3wd", record_evidence=records.append)
+    args = dict(env=env, recorder=recorder, call_audit=recorder.call_audit,
+                observation=env.get_observation(), handoff=recorder._pending.handoff)
+    if case == "all_f1":
+        actions_before = tuple(recorder.submitted_gameplay_actions)
+        with pytest.raises(SpeechDecisionUnavailable, match="F2:no_admitted_candidates"):
+            policy.handle_pre(**args)
+        assert calls == ["planning"] and predictor.forecast.call_count == 0
+        assert tuple(recorder.submitted_gameplay_actions) == actions_before
+        record, = records
+        assert record["pool"]["pool_state"] == "method_failed"
+        assert record["commit_status"] == "not_committed" and record["failure"] == "F2-A"
+        return
+    if case in ("unknown_commit", "event_mismatch", "asset_mismatch"):
+        with pytest.raises(SpeechDecisionUnavailable, match="F2:"):
+            policy.handle_pre(**args)
+        record, = records
+        assert record["method_status"] == "method_failed" and record["game_status"] == "game_aborted_by_method_failure"
+        assert record["commit_status"] == ("committed" if case == "asset_mismatch" else "unconfirmed")
+        assert record["post_speech_audit_status"] == "not_attempted"
+        assert bool(record["commit_observed"]["event_ids"]) == (case != "unknown_commit")
+        return
+    policy.handle_pre(**args)
+    assert calls == ["planning", "v1"] and predictor.forecast.call_count == 1
+    record, = records
+    assert record["pool"]["pool_state"] == "partial_contract_pool"
+    assert record["selection"]["tie_representative_id"] == record["candidates"][0]["candidate_id"]
+    assert record["commit"]["u_executed_equals_u_scored"]
+    assert record["commit_status"] == "committed"
+    if case == "post_gap":
+        assert record["post_speech_audit_status"] == "failed" and record["observed_post_q"] is None
+        assert "game_status" not in record
+    else:
+        assert record["post_speech_audit_status"] == "observed" and record["observed_post_q"]["q"]
+    committed = recorder.submitted_gameplay_actions[-1]
+    assert committed.actor_id == pre.current_speaker and committed.action_payload.to_value().encode("utf-8") == raw.encode("utf-8")

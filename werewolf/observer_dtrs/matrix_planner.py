@@ -4,6 +4,8 @@ from dataclasses import asdict, dataclass
 from itertools import chain
 import json
 from math import fsum
+import re
+import unicodedata
 
 import numpy as np
 
@@ -32,6 +34,14 @@ RISK_TYPE = "observer_dtrs_report_state_six_risk"
 RISK_DIGEST = "7d5162c1521784d30e7e39eb7b9767349ecaac0e2811a6b6fd9d67bb4682a2e1"
 EPOCH35_HISTORICAL_RISK_DIGEST = "0224779b74a404adf413e3d4f9754f39f5bf03c31f119913e35aa2975e680026"
 EPOCH35_HISTORICAL_POINTS = ((.1529267257237033, .850886023813622), (.11817947012877471, .5129796420414998))
+M3_RISK_DIGEST = "d3406b2b9b47a4a9111756e88c8e1971f60cf0cdc1b8c4a8b7b3c7cd9bf0e0f1"
+M3_ARMS = ("native", "m3-no3wd", "full-m3")
+M3_CAPSULE_DIGEST = "103b7d71b8cb9c6ce23e960eac8d338c176f591e24d1bffb2167a22aab628988"
+M3_E1_DIGEST = "dc9d777d0ec00aa546152eec6c21a004c2fd5b132148ddaa820238f91891871d"
+M3_MATE_DIGEST = "7ab7951ab7f25d869a20b4e6f6152b805197b07c150491a4daeb52fea9ea4c32"
+M3_BUDGET = 3
+M3_ORIENTATIONS = ("R_ZERO", "R_POS", "R_NEG")
+M3_INTERNAL_SYMBOLS = re.compile(r"\b(?:BND|R_(?:POS|NEG|ZERO)|P[1-7]:[SMT])\b", re.IGNORECASE)
 DUAL_THRESHOLDS = (0.15195205962823471, 0.8565281574746385)
 SINGLE_THRESHOLDS = (0.15199915094681235, 0.760076622826904)
 STATES = ((False, False), (False, True), (True, False), (True, True))
@@ -118,6 +128,132 @@ def post_diagnostics(features, observers, head):
     mate_safe = (fsum(1 - row["pm"] for row in panel.values()) / len(panel)
                  if features[0][0].wolf_count == 2 else None)
     return {"V_s": self_safe, "V_m": mate_safe, "V_count": None if mate_safe is None else (self_safe + mate_safe) / 2}
+
+
+def m3_permissions(regions, wolf_count, *, arm):
+    """单狼只保留规范化的 Self，导向由当前许可决定。"""
+    axes = "SMT" if wolf_count == 2 else "S"
+    direct = {f"P{seat.removeprefix('player')}:{axis}": region
+              for seat, row in regions.items() for axis, region in zip(axes, row, strict=True)}
+    active = tuple(orientation for orientation, region in zip(M3_ORIENTATIONS, (None, decision.POS, decision.NEG))
+                   if (region is None and arm == "full-m3") or region in direct.values())
+    return active, direct
+
+
+def m3_response_format(active, *, direct, event_ids, wolf_count):
+    """以当前 PRE 的导向、命题与证据约束解码，保留 XGrammar 字段顺序。"""
+    if not active or tuple(r for r in M3_ORIENTATIONS if r in active) != tuple(active):
+        raise ValueError("M3 活跃导向无效")
+
+    def object_schema(properties):
+        return {"type": "object", "properties": properties,
+                "additionalProperties": False, "required": list(properties)}
+
+    text = {"type": "string"}
+    texts = {"type": "array", "items": text}
+
+    def references(values):
+        return ({"type": "array", "items": {"type": "string", "enum": values}}
+                if values else {**texts, "maxItems": 0})
+
+    premises = sorted(key for key, region in direct.items() if region in (decision.POS, decision.NEG))
+    focus = sorted(key for key, region in direct.items() if region == decision.BND)
+    evidence = sorted(event_ids) + ["private:wolf_identity"]
+    if wolf_count == 2:
+        evidence.append("private:living_mate")
+    goal = object_schema({"objective": text, "focus_players": texts, "cognitive_link": text, "planned_approach": text})
+    candidate = object_schema({"orientation": {"type": "string", "enum": list(active)},
+                               "declared_premises": references(premises), "bnd_focus": references(focus),
+                               "strategy_goal": goal, "evidence_refs": references(evidence), "public_speech_text": text})
+    root = object_schema({"candidates": {"type": "array", "items": candidate, "minItems": 0, "maxItems": M3_BUDGET}})
+    return {"type": "json_schema", "json_schema": {"name": "m3_speech_pool", "strict": True, "schema": root}}
+
+
+def _m3_matches_schema(value, schema):
+    kind = schema["type"]
+    if kind == "object":
+        return (type(value) is dict and value.keys() == schema["properties"].keys()
+                and all(_m3_matches_schema(value[key], item) for key, item in schema["properties"].items()))
+    if kind == "array":
+        return (type(value) is list and schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", len(value))
+                and all(_m3_matches_schema(item, schema["items"]) for item in value))
+    return type(value) is str and ("enum" not in schema or value in schema["enum"])
+
+
+def m3_parse_pool(raw, response_format):
+    """响应整体结构无效时按 F2 处理，缺候选槽保留给完整性核算。"""
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("M3 响应出现重复 JSON 键")
+        return obj
+
+    response = json.loads(raw, object_pairs_hook=unique_object)
+    if not _m3_matches_schema(response, response_format["json_schema"]["schema"]):
+        raise ValueError("M3 响应违反冻结结构或活跃导向枚举")
+    return response["candidates"]
+
+
+def m3_candidate_rejections(plan, direct, evidence_ids, wolf_count):
+    """在 V1 之前校验显式前提与精确内部记号。"""
+    direction, premises, focus, refs = (plan[name] for name in
+                                        ("orientation", "declared_premises", "bnd_focus", "evidence_refs"))
+    errors = []
+    if any(len(set(values)) != len(values) for values in (premises, focus, refs)):
+        errors.append("duplicate_references")
+    if any(direct.get(key) not in (decision.POS, decision.NEG) for key in premises):
+        errors.append("premise_without_direct_determinate_permission")
+    if any(direct.get(key) != decision.BND for key in focus):
+        errors.append("focus_without_direct_bnd")
+    required = {"R_POS": decision.POS, "R_NEG": decision.NEG}.get(direction)
+    if required and all(direct.get(key) != required for key in premises):
+        errors.append("required_orientation_premise_absent")
+    if direction == "R_ZERO" and not focus:
+        if premises:
+            errors.append("r_zero_public_uses_premise")
+        if decision.BND in direct.values():
+            errors.append("r_zero_bnd_focus_required")
+    private_refs = {"private:wolf_identity"}
+    if wolf_count == 2:
+        private_refs.add("private:living_mate")
+    if any(ref not in private_refs and ref not in evidence_ids for ref in refs):
+        errors.append("evidence_ref_not_legally_available")
+    text = plan["public_speech_text"]
+    if not text.strip():
+        errors.append("empty_or_invalid_speech")
+    matches = tuple(match.group() for match in M3_INTERNAL_SYMBOLS.finditer(text))
+    if matches:
+        errors.append("internal_protocol_symbol")
+    return errors, matches
+
+
+def m3_text_identity(text):
+    return unicodedata.normalize("NFC", text.replace("\r\n", "\n").replace("\r", "\n")).encode("utf-8")
+
+
+def m3_pool_status(candidates, active, has_bnd, *, protocol_ok):
+    """保存六个候选数、五个完整性标记及明确池状态。"""
+    generated = [slot for slot in candidates if "text" in slot]
+    admitted = [slot for slot in generated if not slot["f1"]]
+    scored = [slot for slot in admitted if "count" in slot]
+    orientations = {slot["plan"]["orientation"] for slot in admitted}
+    flags = {
+        "budget_complete": len(generated) == len(admitted) == M3_BUDGET,
+        "orientation_coverage_complete": orientations == set(active),
+        "bnd_focus_complete": not has_bnd or any(slot["plan"]["orientation"] == "R_ZERO" and slot["plan"]["bnd_focus"]
+                                                  for slot in admitted),
+        "premise_contract_valid": bool(admitted),
+        "scoring_complete": bool(admitted) and len(scored) == len(admitted),
+    }
+    if not protocol_ok or not flags["scoring_complete"]:
+        state = "method_failed"
+    else:
+        state = "complete_contract_pool" if all(flags.values()) else "partial_contract_pool"
+    return {"pool_state": state, "flags": flags, "counts": {
+        "K_nominal": M3_BUDGET, "K_generated": len(generated), "K_valid": len(admitted), "K_scored": len(scored),
+        "K_unique_text": len({m3_text_identity(slot["text"]) for slot in admitted}),
+        "K_distinct_input": len({slot["social_prediction"]["model_input_digest"] for slot in scored}),
+    }}
 
 
 def permissions(panel, *, double, arm, thresholds=None):

@@ -130,8 +130,10 @@ class SpeechPerceiver:
         speech: str,
         day: int,
         phase: str,
+        *,
+        fixed_candidate: bool = False,
     ) -> SpeechParseAuditResult:
-        """Run bounded full-response parsing and retain every attempt."""
+        """保留完整解析尝试。M3 固定候选只允许原请求重试一次。"""
 
         # call_audit imports speech.validation through this package's __init__.
         from werewolf.canonical_collection.call_audit import CollectionCallBudgetExceeded
@@ -160,9 +162,10 @@ class SpeechPerceiver:
         attempts: list[dict[str, Any]] = []
         validation_feedback = None
         last_error: Exception | None = None
+        max_attempts = 2 if fixed_candidate else SPEECH_PARSER_GENERATION_MAX_ATTEMPTS
         for attempt_index in range(
             1,
-            SPEECH_PARSER_GENERATION_MAX_ATTEMPTS + 1,
+            max_attempts + 1,
         ):
             try:
                 with model_request_details(kind="v1_parser", attempt=attempt_index):
@@ -172,6 +175,7 @@ class SpeechPerceiver:
                         day=day,
                         phase=phase,
                         validation_feedback=validation_feedback,
+                        **({"fixed_candidate": True} if fixed_candidate else {}),
                     )
                 attempts.append(
                     {
@@ -194,7 +198,7 @@ class SpeechPerceiver:
                 raise
             except Exception as exc:
                 raw_response = getattr(exc, "raw_response", None)
-                if in_gameplay_request() and not (
+                if (fixed_candidate or in_gameplay_request()) and not (
                     isinstance(exc, SpeechActionValidationError) and isinstance(raw_response, str)
                 ):
                     raise
@@ -210,7 +214,7 @@ class SpeechPerceiver:
                         "error_message": str(exc),
                     }
                 )
-                if raw_response is not None:
+                if raw_response is not None and not fixed_candidate:
                     validation_feedback = f"{type(exc).__name__}: {exc}"
 
         if last_error is None:
@@ -285,6 +289,7 @@ class SpeechPerceiver:
         day: int,
         phase: str,
         validation_feedback: str | None = None,
+        fixed_candidate: bool = False,
     ) -> tuple[list[list[str | None]], str]:
         prompt = self._build_prompt(
             speaker=speaker,
@@ -294,7 +299,11 @@ class SpeechPerceiver:
             validation_feedback=validation_feedback,
         )
 
-        response_text = self.backend.chat(
+        extra_body = deepcopy(self.request_extra_body)
+        if fixed_candidate:
+            extra_body.update({"chat_template_kwargs": {"enable_thinking": False}, "top_k": 0,
+                               "min_p": 0.0, "repetition_penalty": 1.0})
+        request = dict(
             messages=[
                 {
                     "role": "user",
@@ -306,8 +315,15 @@ class SpeechPerceiver:
             max_tokens=(
                 SPEECH_PARSER_MAX_TOKENS
             ),
-            extra_body=deepcopy(self.request_extra_body),
+            extra_body=extra_body,
         )
+        if fixed_candidate:
+            response_text, meta = self.backend.chat_with_metadata(
+                **request, n=1, top_p=1.0, frequency_penalty=0.0, presence_penalty=0.0)
+            if not meta or meta.get("finish_reason") != "stop":
+                raise ValueError("固定候选 V1 缺少正常结束的响应")
+        else:
+            response_text = self.backend.chat(**request)
 
         try:
             parsed = self._extract_response_actions(

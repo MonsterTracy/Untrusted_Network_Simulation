@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 import inspect
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -27,7 +28,7 @@ from werewolf.interventions.online.records import validate_probe_lifecycle_recor
 
 
 def execute_three_way_games(*, plan, destination, runtime_factory, policy_factory, method,
-                            stop_file=None, resume=False, scenarios=None):
+                            stop_file=None, resume=False, scenarios=None, record_requests=False, progress=False):
     """在固定种子上执行唯一的 ToM+3WD 策略并保留所有尝试。"""
     from werewolf.canonical_collection.attempt_ledger import CollectionSeedPoolExhausted, validate_attempt_ledger
     from werewolf.canonical_collection.collector import CollectionResult, _utc_now, collect
@@ -39,11 +40,17 @@ def execute_three_way_games(*, plan, destination, runtime_factory, policy_factor
         raise ValueError('正式 ToM+3WD 要求固定尝试人口及匹配的发言方法来源')
     method_path = dest / 'speech-method.json'
     method_record = {'plan_digest': plan.plan_digest, **method}
-    if resume:
+    if resume and method_path.exists():
         if safe_path(method_path).read_bytes() != canonical_json_bytes(method_record):
             raise ValueError('在线续跑必须使用原 Plan 和原发言方法')
     else:
+        if (dest / 'attempt_ledger').exists():
+            raise ValueError('已有尝试账本但缺少发言方法记录')
         write_once(method_path, method_record)
+
+    def log(event, ordinal, seed, **fields):
+        print(json.dumps({"event": event, "arm": method["arm"], "ordinal": ordinal, "seed": seed, **fields}),
+              flush=True)
 
     def with_policy(*, plan, claim):
         assignment = {}
@@ -52,13 +59,23 @@ def execute_three_way_games(*, plan, destination, runtime_factory, policy_factor
             if scene["seed"] != claim.seed:
                 raise ValueError("Canonical claim 与历史场景种子或顺序不符")
             assignment = {"roles": scene["roles"], "seat_profiles": scene["seat_profiles"]}
-        runtime = runtime_factory(plan=plan, claim=claim, **assignment)
+        runtime = runtime_factory(plan=plan, claim=claim, **assignment,
+                                  **({"record_requests": True} if record_requests else {}))
+        if progress:
+            log("game_started", claim.ordinal, claim.seed)
+
+            def receipt(call_id, record):
+                log("game_first_response", claim.ordinal, claim.seed, call_id=call_id, model=record["model"],
+                    finish_reason=record["finish_reason"], elapsed_seconds=record["elapsed_seconds"])
+
+            runtime.call_audit.first_request_receipt = receipt
         evidence = dest / 'restricted' / 'speech-evidence' / claim.attempt_id
 
         def record(row):
             write_once(evidence / f"{row['step_index']:06d}.json", row)
 
-        runtime.online_pilot = policy_factory(agents=runtime.agents, record_evidence=record)
+        if policy_factory is not None:
+            runtime.online_pilot = policy_factory(agents=runtime.agents, record_evidence=record)
         runtime.replay_executor = classic7_full_game_replay_executor(runtime.recorder.runtime_configuration)
         return runtime
 
@@ -73,8 +90,12 @@ def execute_three_way_games(*, plan, destination, runtime_factory, policy_factor
             raise StopBeforeClaim
         return _utc_now()
 
+    def terminal_log(terminal):
+        log("game_terminal", terminal.ordinal, terminal.seed, outcome=terminal.outcome.value)
+
     try:
-        return collect(plan=plan, runtime_factory=with_policy, destination=dest, timestamp_utc=timestamp)
+        return collect(plan=plan, runtime_factory=with_policy, destination=dest, timestamp_utc=timestamp,
+                       **({"on_terminal": terminal_log} if progress else {}))
     except (CollectionSeedPoolExhausted, StopBeforeClaim):
         return CollectionResult(dest, validate_attempt_ledger(ledger, plan))
 

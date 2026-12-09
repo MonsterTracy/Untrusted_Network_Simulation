@@ -451,6 +451,190 @@ def _commit_scored_speech(selected, *, pre, env, recorder, handoff, predictor, a
     return step
 
 
+def evaluate_m3_pool(pre, team, q, model, *, raw, response_format, direct, active, perceiver, predictor, mate_head,
+                     perception, audit):
+    """先裁定整批 F1，再解析、评分并执行精确同分选择。"""
+    from werewolf.observer_dtrs import matrix_planner as matrix
+    from werewolf.observer_dtrs.action_selection import m3_select
+    from werewolf.observer_dtrs.speech_candidates import SpeechCandidates, SpeechText
+    from werewolf.observer_dtrs.speech_consequences import m3_count, score_candidates
+
+    contexts = contexts_for_pre(pre, team)
+    wolf_count = contexts[0].wolf_count
+    bnd = "BND" in direct.values()
+    candidates = [{"index": i, "candidate_id": f"{pre.boundary_id}:{i}", "status": "missing"}
+                  for i in range(matrix.M3_BUDGET)]
+    audit["candidates"] = candidates
+    audit["pool"] = matrix.m3_pool_status(candidates, active, bnd, protocol_ok=False)
+    plans = matrix.m3_parse_pool(raw, response_format)
+    events = {event.event_id for event in pre.public_event_history.events}
+    for slot, plan in zip(candidates, plans):
+        text = plan["public_speech_text"]
+        errors, matches = matrix.m3_candidate_rejections(plan, direct, events, wolf_count)
+        slot.update(plan=plan, text=text, text_sha256=sha256_bytes(text.encode("utf-8")),
+                    f1=errors, internal_protocol_matches=matches, status="rejected" if errors else "admitted")
+    admitted = [slot for slot in candidates if slot["status"] == "admitted"]
+    audit["pool"] = matrix.m3_pool_status(candidates, active, bnd, protocol_ok=True)
+    if not admitted:
+        raise SpeechDecisionUnavailable("F2:no_admitted_candidates", method="M3")
+    audit["stage"] = "v1_and_consequence"
+    batch = SpeechCandidates(pre, "", tuple(SpeechText(slot["text"]) for slot in admitted))
+    social = score_candidates(batch, team, q, model, perceiver=perceiver, predictor=predictor,
+                              perception_context=perception, candidate_indices=tuple(slot["index"] for slot in admitted))
+    for slot, scored in zip(admitted, social["candidates"], strict=True):
+        if (scored["index"], scored["text_sha256"]) != (slot["index"], slot["text_sha256"]):
+            raise SpeechDecisionUnavailable("F2:scoring_identity_mismatch", method="M3")
+        slot.update(v1_parse=scored["parse"], v1_status=scored["v1_status"], prediction_status=scored["prediction_status"])
+        forecast = scored["prediction"]
+        if forecast is not None:
+            slot.update(count=m3_count(contexts, forecast, mate_head), social_prediction=forecast, status="scored")
+    audit["pool"] = matrix.m3_pool_status(candidates, active, bnd, protocol_ok=True)
+    if not audit["pool"]["flags"]["scoring_complete"]:
+        raise SpeechDecisionUnavailable("F2:invalid_candidate_consequence", method="M3")
+    audit["stage"] = "selection"
+    selected, selection = m3_select(pre, admitted)
+    audit["selection"] = selection
+    return selected
+
+
+class M3SpeechPolicy:
+    """通过同一个 pending PRE 入口执行两个 M3 实验臂。"""
+
+    def __init__(self, *, agents, predictor, model, mate_head, thresholds, arm, record_evidence):
+        if arm not in ("m3-no3wd", "full-m3") or (arm == "full-m3" and thresholds is None):
+            raise ValueError("M3 需要合法实验臂及其冻结工作点")
+        self.arm = arm
+        self.agents = tuple(agents)
+        self.predictor = predictor
+        self.model = model
+        self.mate_head = mate_head
+        self.thresholds = thresholds
+        self.record_evidence = record_evidence
+
+    def handle_pre(self, *, env, recorder, call_audit, observation, handoff):
+        if env.phase not in ("speech", "speech_pk") or observation.get("identity") != "Werewolf":
+            return None
+
+        from werewolf.agents.prompt_template_v0 import m3_speech_messages
+        from werewolf.observer_dtrs import matrix_planner as matrix, report_state_probability as probability
+        from werewolf.observer_dtrs.report_state_decision import m3_report_regions
+        from werewolf.observer_dtrs.speech_consequences import PostSpeechAuditUnavailable
+
+        if call_audit is not recorder.call_audit or recorder._env is not env:
+            raise ValueError("M3 需要当前原生记录器与调用账本")
+        pre = recorder.public_pre_for_handoff(handoff)
+        audit = {"method": "M3", "arm": self.arm, "game_id": pre.game_id, "boundary_id": pre.boundary_id,
+                 "step_index": pre.step_index, "prefix_digest": pre.prefix_digest, "acting_wolf": pre.current_speaker,
+                 "stage": "pre", "phase": pre.public_temporal_state.phase.value, "day": pre.public_temporal_state.day,
+                 "commit_status": "not_committed", "post_speech_audit_status": "not_attempted"}
+        try:
+            frozen_identity = canonical_json_bytes(self.predictor.identity)
+            team = _legal_team(pre, observation)
+            seat = PLAYER_IDS.index(pre.current_speaker) + 1
+            if seat != env.current_act_idx + 1 or freeze_public_event_history(env.public_events).digest != pre.public_event_digest:
+                raise ValueError("M3 发言者或公开 PRE 已变化")
+            audit["stage"] = "current_tom"
+            prediction = self.predictor.predict(pre)
+            q = ProbabilityMatrix(prediction.game_id, prediction.boundary_id, prediction.prefix_digest, prediction.probabilities)
+            features = probability.pre_features(pre, team, q)
+            wolves = features[0][0].alive_wolf_ids
+            wolf_count = len(wolves)
+            point = self.thresholds[2 - wolf_count] if self.arm == "full-m3" else None
+            panel = matrix.report_panel(features, probability.predict_observers(features, self.model), self.mate_head)
+            regions = m3_report_regions(panel, wolf_count=wolf_count, point=point)
+            active, direct = matrix.m3_permissions(regions, wolf_count, arm=self.arm)
+            audit.update(wolf_count=wolf_count, alive_wolves=wolves, cognition=regions, active_orientations=active,
+                         stage="planning")
+            messages = m3_speech_messages(pre, team=team, cognition=regions, active=active,
+                                          neg_enabled=point is None or point.neg_enabled)
+            response_format = matrix.m3_response_format(
+                active, direct=direct, event_ids=(event.event_id for event in pre.public_event_history.events),
+                wolf_count=wolf_count)
+            with call_audit.action_context(acting_player_id=seat, boundary_id=pre.boundary_id, is_public_speech=True):
+                raw, metadata = self.agents[seat - 1].plan_m3_speech(observation, messages=messages,
+                                                                   response_format=response_format)
+            audit["planning_finish_reason"] = metadata["finish_reason"]
+            if metadata["finish_reason"] != "stop":
+                raise SpeechDecisionUnavailable("F2:planning_finish", method="M3")
+
+            def perception(index, speech):
+                return call_audit.candidate_perception_context(boundary_id=pre.boundary_id, speaker_id=seat,
+                                                               candidate_index=index, speech=speech)
+
+            selected = evaluate_m3_pool(pre, team, q, self.model, raw=raw, response_format=response_format, direct=direct,
+                                        active=active, perceiver=env.speech_perceiver, predictor=self.predictor,
+                                        mate_head=self.mate_head, perception=perception, audit=audit)
+            audit["stage"] = "commit"
+            step = self._commit(selected, pre=pre, env=env, recorder=recorder, handoff=handoff, audit=audit)
+            audit["stage"] = "post_speech_audit"
+            history = freeze_public_event_history(env.public_events)
+            check_post_identity = (len(env.speech_annotations) > 0
+                                   and env.speech_annotations[-1].event_id == audit["commit"]["event_id"]
+                                   and history.events[-1].event_id == audit["commit"]["terminal_public_event_id"]
+                                   and canonical_json_bytes(self.predictor.identity) == frozen_identity)
+            if not check_post_identity:
+                raise SpeechDecisionUnavailable("F2:post_commit_state_or_asset_identity", method="M3")
+            try:
+                observed = self.predictor.observe_after_speech(history, env.speech_annotations,
+                                                               selected["social_prediction"], allow_forward_gap=True)
+            except PostSpeechAuditUnavailable as error:
+                if canonical_json_bytes(self.predictor.identity) != frozen_identity:
+                    raise SpeechDecisionUnavailable("F2:post_audit_asset_identity", method="M3") from error
+                audit.update(post_speech_audit_status="failed", observed_post_q=None, post_speech_audit_error=str(error))
+            else:
+                if (observed["public_history_digest"] != history.digest
+                        or observed["boundary_event_id"] != history.events[-1].event_id
+                        or canonical_json_bytes(self.predictor.identity) != frozen_identity):
+                    raise SpeechDecisionUnavailable("F2:post_audit_identity", method="M3")
+                audit.update(post_speech_audit_status="observed", observed_post_q=observed)
+        except Exception as error:
+            if audit["commit_status"] == "not_committed":
+                failure = "F2-B" if audit["stage"] in ("selection", "commit") else "F2-A"
+            else:
+                failure = "F2-execution"
+            audit.update(status="failed", method_status="method_failed", game_status="game_aborted_by_method_failure",
+                         failure=failure, error_type=type(error).__name__, error_message=str(error))
+            if audit.get("pool", {}).get("pool_state") != "method_failed":
+                audit["failed_stage"] = audit["stage"]
+            self.record_evidence(audit)
+            raise
+        audit.update(status="committed", method_status=audit["pool"]["pool_state"], stage="complete")
+        self.record_evidence(audit)
+        return step
+
+    def _commit(self, selected, *, pre, env, recorder, handoff, audit):
+        """以评分原文提交一次，并从原生事件与动作确认提交。"""
+        text = selected["text"]
+        wanted = text.encode("utf-8")
+        digest = sha256_bytes(wanted)
+        if digest != selected["text_sha256"]:
+            raise SpeechDecisionUnavailable("F2:prepared_body_mismatch", method="M3")
+        previous_actions, previous_events = len(recorder.submitted_gameplay_actions), len(env.public_events)
+        audit["commit_status"] = "unconfirmed"
+        step = commit_public_speech(text, pre=pre, env=env, recorder=recorder, handoff=handoff, scored_candidate=selected)
+        new_actions = recorder.submitted_gameplay_actions[previous_actions:]
+        new_events = env.public_events[previous_events:]
+        public_speech = [event for event in new_events if event["event_type"] == "public_speech"]
+        audit["commit_observed"] = {"action_ids": [action.action_id for action in new_actions],
+                                    "event_ids": [event["event_id"] for event in new_events],
+                                    "speech_text_sha256": [sha256_bytes(event["raw_text"].encode("utf-8"))
+                                                           for event in public_speech]}
+        if (not isinstance(step, tuple) or len(step) != 4 or len(new_actions) != 1 or len(public_speech) != 1
+                or new_actions[0].boundary_id != pre.boundary_id
+                or new_actions[0].actor_id != pre.current_speaker or public_speech[0]["speaker"] != pre.current_speaker
+                or new_actions[0].resulting_public_event_ids != (public_speech[0]["event_id"],)
+                or new_actions[0].action_payload.to_value().encode("utf-8") != wanted
+                or public_speech[0]["raw_text"].encode("utf-8") != wanted):
+            raise SpeechDecisionUnavailable("F2:commit_receipt_mismatch", method="M3")
+        audit.update(commit_status="committed", commit={"action_id": new_actions[0].action_id,
+                     "event_id": public_speech[0]["event_id"], "terminal_public_event_id": new_events[-1]["event_id"],
+                     "executed_text_sha256": digest, "u_executed_equals_u_scored": True})
+        return step
+
+    def after_step(self, *, env, done, info):
+        """交回原生执行，下一次狼人发言独立执行 S1。"""
+
+
 class ThreeWaySpeechPolicy:
     """仅在合法狼人发言接入五层方法，交回原生步结果。"""
 

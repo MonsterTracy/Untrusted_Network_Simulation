@@ -656,6 +656,15 @@ class GPTAgent(LLMAgent):
         return tuple(compile_discussion_intent(snapshot, public_content_action_indices=indices,
                                               public_vote_stance_index=stance) for indices, stance in plans), claims
 
+    def plan_m3_speech(self, observation, *, messages, response_format):
+        """一次结构化生成三条候选，保留原文供准入和评分。"""
+        if observation.get("identity") != "Werewolf" or not self.backend.supports_json_schema:
+            raise ValueError("M3 需要当前狼人观察及支持结构化解码的后端")
+        return self._chat_with_metadata(messages, temperature=0.7, max_tokens=2560,
+            response_format=response_format, n=1, top_p=1.0, presence_penalty=0.0, frequency_penalty=0.0,
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}, "top_k": 0,
+                        "min_p": 0.0, "repetition_penalty": 1.0})
+
     def plan_matrix_speech(self, observation, *, pre_speech_belief, snapshot, tasks, evidence, fixed_public_context=None):
         """由同一批 Cognition 选择各格计划和评分前首选。"""
         temperature, max_tokens = self._request_limits()

@@ -3,7 +3,7 @@
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 from functools import partial
-from math import fsum
+from math import fsum, isfinite
 
 import torch
 
@@ -122,6 +122,10 @@ class Forecast:
     log_q: torch.Tensor
 
 
+class PostSpeechAuditUnavailable(RuntimeError):
+    """真实发言边界已验证，但附加的独立向量推理不可用。"""
+
+
 class SpeechConsequencePredictor(CapsulePredictor):
     """在通过原 Capsule 来源校验的冻结图上运行独立假设计划。"""
 
@@ -135,13 +139,21 @@ class SpeechConsequencePredictor(CapsulePredictor):
         log_q[nonself] = torch.tensor(nonself_log_q).flatten()
         return Forecast(matrix, log_q)
 
-    def observe_after_speech(self, history, annotations, selected_forecast):
+    def observe_after_speech(self, history, annotations, selected_forecast, *, allow_forward_gap=False):
         """在真实发言后公开边界更新 Q，包括投票开始且尚未提交选票的时点。"""
         plan = plan_public_history(history, {annotation.event_id: annotation.actions for annotation in annotations},
                                    boundary_digest=history.digest)
         digest = _model_input_digest(plan)
         matched = digest == selected_forecast["model_input_digest"]
-        q = selected_forecast["q"] if matched else predict_structured_observers(plan, self._model, self._device)[0]
+        if matched:
+            q = selected_forecast["q"]
+        else:
+            try:
+                q = predict_structured_observers(plan, self._model, self._device)[0]
+            except (TimeoutError, FloatingPointError) as error:
+                if not allow_forward_gap:
+                    raise
+                raise PostSpeechAuditUnavailable(str(error)) from error
         return {"boundary_event_id": history.events[-1].event_id, "public_history_digest": history.digest,
                 "model_input_digest": digest, "reused_selected_prediction": matched, "q": q}
 
@@ -216,19 +228,40 @@ def score_consequence_plan(plan, contexts, current, model, forecast, cache):
     return forecast_record(plan, prediction, updated, current)
 
 
+def m3_count(contexts, forecast, mate_head):
+    """按绝对席位顺序计算唯一主效用，并保留无损浮点表示。"""
+    from werewolf.observer_dtrs.matrix_planner import report_panel
+
+    if not contexts:
+        raise ValueError("M3 后果评分缺少观察者")
+    features = [(ctx, probability.observer_report_features(ctx, forecast["q"][PLAYER_IDS.index(ctx.observer_id)]))
+                for ctx in contexts]
+    panel = report_panel(features, forecast["exposure"]["observers"], mate_head)
+    values = tuple(panel[ctx.observer_id]["ps" if wolf == ctx.acting_wolf else "pm"]
+                   for ctx in sorted(contexts, key=lambda c: c.observer_id) for wolf in sorted(ctx.alive_wolf_ids))
+    if not values or any(not isfinite(value) or not 0 <= value <= 1 for value in values):
+        raise ValueError("M3 后果评分的概率不合法")
+    loss = fsum(values) / len(values)
+    value = 1.0 - loss
+    return {"L_Count": loss, "V_Count": value, "L_Count_hex": loss.hex(), "V_Count_hex": value.hex()}
+
+
 def score_candidates(batch, known_wolf_ids, matrix, model, *, perceiver, predictor, perception_context=None,
-                     cache=None, record_forward=None):
+                     cache=None, record_forward=None, candidate_indices=None):
     """解析既有候选，重复输入共享同一预测，候选身份分别保留。"""
     pre = batch.pre
     contexts, current = current_exposure(pre, known_wolf_ids, matrix, model)
     cache = {} if cache is None else cache
     forecast = predictor.forecast if record_forward is None else partial(predictor.forecast, record_forward=record_forward)
     records = []
-    for i, candidate in enumerate(batch.candidates):
+    fixed_candidate = candidate_indices is not None
+    indices = range(len(batch.candidates)) if candidate_indices is None else candidate_indices
+    for i, candidate in zip(indices, batch.candidates, strict=True):
         with perception_context(i, candidate.text) if perception_context is not None else nullcontext():
             audit = perceiver.parse_with_audit(speaker=PLAYER_IDS.index(pre.current_speaker) + 1,
                                               speech=candidate.text, day=pre.public_temporal_state.day,
-                                              phase=PARSER_PHASE[pre.public_temporal_state.phase.value])
+                                              phase=PARSER_PHASE[pre.public_temporal_state.phase.value],
+                                              **({"fixed_candidate": True} if fixed_candidate else {}))
         record = {"index": i, **asdict(candidate), "text_sha256": sha256_bytes(candidate.text.encode()),
                   "parse": asdict(audit), "prediction": None}
         records.append(record)
