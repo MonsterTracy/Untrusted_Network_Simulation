@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.tom_llm.test_deepseek_responses import MockResponses, receipt, response
-from werewolf.artifact_io import canonical_json_bytes, publish_artifact
+from werewolf.artifact_io import ArtifactValidationError, canonical_json_bytes, publish_artifact
 from werewolf.tom_llm import api_smoke, experiment, live_runner, operations
 from werewolf.tom_llm.common import digest, strict_json
 from werewolf.tom_llm.model_spec import wire
@@ -18,6 +18,7 @@ from werewolf.tom_llm.output import EMPTY_SET, INVALID, NONEMPTY_SET, POSITIVE, 
 from werewolf.tom_llm.prompt import target_seats
 
 KEY = "mock-api-smoke-test-credential"
+INCOMPLETE_HALT = "DeepSeek Responses status=incomplete; API Smoke batch halted; no further dispatch"
 
 
 @pytest.fixture
@@ -176,6 +177,163 @@ class VariedResponses(MockResponses):
             weights = ([0] * 6, [0, 100, 0, 0, 0, 0], [12.5, 50, 0, 0, 0, 0])[position % 3]
             self.content = json.dumps({"weights": dict(zip(seats, weights, strict=True))})
         return super().send(request, request_id)
+
+
+class IncompleteResponses(MockResponses):
+    def __init__(self, position, reason):
+        super().__init__()
+        self.position = position
+        self.reason = reason
+        self.incomplete_receipt = None
+
+    def send(self, request, request_id):
+        reply = super().send(request, request_id)
+        if len(self.calls) != self.position:
+            return reply
+        native = strict_json(reply["body"])
+        native.update(status="incomplete", incomplete_details={"reason": self.reason})
+        native["output"][0]["status"] = "incomplete"
+        self.incomplete_receipt = receipt(native)
+        return self.incomplete_receipt
+
+
+def assert_incomplete_retained(run, transport, *, parsed=True):
+    journal = live_runner.Journal(run)
+    events = [strict_json(line) for line in journal.path.read_bytes().splitlines()]
+    original = transport.incomplete_receipt["body"]
+    payload = next(event["payload"] for event in events
+                   if event["kind"] == "received" and event["payload"]["body"] == original)
+    assert payload["http_status"] == 200
+    native = strict_json(payload["body"])
+    assert native["id"] == transport.calls[transport.position - 1][1]
+    assert native["status"] == "incomplete" and native["incomplete_details"]["reason"] == transport.reason
+    if parsed:
+        row = journal.rows[transport.position - 1]
+        assert row["reply_id"] == native["id"] and row["provider_response"]["status"] == "incomplete"
+        assert row["parse_status"] == INVALID and row["legal_output"] is False
+        assert row["prediction"]["probability"] is None
+    else:
+        assert journal.current == "received" and journal.received["body"] == original
+        assert len(journal.rows) == transport.position - 1
+    return journal
+
+
+@pytest.mark.parametrize("reason", ["max_output_tokens", "content_filter"])
+@pytest.mark.parametrize("arm, position, expected", [
+    ("set", 1, (1, 0)),
+    ("distribution", 1, (7, 1)),
+    ("set", 3, (3, 0)),
+    ("distribution", 3, (7, 3)),
+    ("set", 2, (2, 0)),
+    ("distribution", 7, (7, 7)),
+])
+def test_incomplete_halts_live_dispatch_loop_and_resume(smoke_root, arm, position, expected, reason):
+    stopped = IncompleteResponses(position, reason)
+    transports = {name: stopped if name == arm else MockResponses() for name in api_smoke.CONDITIONS}
+    with pytest.raises(ValueError, match=INCOMPLETE_HALT):
+        api_smoke.run_mock_smoke(smoke_root, transports)
+    assert (len(transports["set"].calls), len(transports["distribution"].calls)) == expected
+
+    runs = api_smoke._open_pair(smoke_root)
+    journal = assert_incomplete_retained(runs[arm], stopped)
+    assert journal.attempts == len(journal.rows) == position
+    assert all(row["provider_response"]["status"] == "completed" for row in journal.rows[:-1])
+    before = api_smoke.readback(smoke_root)
+    assert before["runs"][arm]["seal_digest"] is None
+    assert (before["runs"]["set"]["seal_digest"] is not None) == (arm == "distribution")
+
+    resumed = {name: MockResponses() for name in api_smoke.CONDITIONS}
+    for _ in range(2):
+        with pytest.raises(ValueError, match=INCOMPLETE_HALT):
+            api_smoke.run_mock_smoke(smoke_root, resumed, resume=True)
+    assert all(not transport.calls for transport in resumed.values())
+    assert api_smoke.readback(smoke_root) == before
+
+
+def _stop_fixture(_task):
+    raise RuntimeError("fixture stopped after durable event")
+
+
+@pytest.mark.parametrize("arm", ["set", "distribution"])
+def test_resume_recovers_both_arms_before_dispatching_past_incomplete(smoke_root, arm):
+    runs = api_smoke._open_pair(smoke_root)
+    if arm == "distribution":
+        with pytest.raises(RuntimeError, match="fixture stopped"):
+            live_runner.run_model(runs["set"], MockResponses(), before_dispatch=lambda: None,
+                                  after_completed=_stop_fixture)
+    incomplete = IncompleteResponses(1, "max_output_tokens")
+    with pytest.raises(RuntimeError, match="fixture stopped"):
+        live_runner.run_model(runs[arm], incomplete, before_dispatch=lambda: None, after_received=_stop_fixture)
+    pending = assert_incomplete_retained(runs[arm], incomplete, parsed=False)
+    assert pending.attempts == 1 and pending.sequence == 2
+
+    resumed = {name: MockResponses() for name in runs}
+    for _ in range(2):
+        with pytest.raises(ValueError, match=INCOMPLETE_HALT):
+            api_smoke.run_mock_smoke(smoke_root, resumed, resume=True)
+    assert all(not transport.calls for transport in resumed.values())
+    recovered = assert_incomplete_retained(runs[arm], incomplete)
+    assert recovered.attempts == len(recovered.rows) == 1 and recovered.sequence == 3
+    assert not (runs[arm].root / "seal").exists()
+    if arm == "distribution":
+        assert live_runner.Journal(runs["set"]).attempts == 1
+
+
+@pytest.mark.parametrize("already_sealed", [False, True])
+def test_distribution_history_blocks_unfinished_set(smoke_root, already_sealed):
+    runs = api_smoke._open_pair(smoke_root)
+    with pytest.raises(RuntimeError, match="fixture stopped"):
+        live_runner.run_model(runs["set"], MockResponses(), before_dispatch=lambda: None,
+                              after_completed=_stop_fixture)
+    incomplete = IncompleteResponses(1, "content_filter")
+    # 用共有 Runner 模拟旧 Smoke 写出的历史记录及已封存结果。
+    if already_sealed:
+        seal = live_runner.run_model(runs["distribution"], incomplete, before_dispatch=lambda: None)
+    else:
+        with pytest.raises(RuntimeError, match="fixture stopped"):
+            live_runner.run_model(runs["distribution"], incomplete, before_dispatch=lambda: None,
+                                  after_completed=_stop_fixture)
+    before = api_smoke.readback(smoke_root)
+    if already_sealed:
+        assert before["runs"]["distribution"]["seal_digest"] == seal.manifest_digest
+    assert_incomplete_retained(runs["distribution"], incomplete)
+    resumed = {name: MockResponses() for name in runs}
+    with pytest.raises(ValueError, match=INCOMPLETE_HALT):
+        api_smoke.run_mock_smoke(smoke_root, resumed, resume=True)
+    assert all(not transport.calls for transport in resumed.values())
+    assert api_smoke.readback(smoke_root) == before
+
+
+def test_existing_distribution_seal_is_verified_before_any_dispatch(smoke_root):
+    runs = api_smoke._open_pair(smoke_root)
+    seal = live_runner.run_model(runs["distribution"], MockResponses(), before_dispatch=lambda: None)
+    predictions = seal.path / "predictions.jsonl"
+    predictions.write_bytes(predictions.read_bytes() + b"\n")
+
+    resumed = {name: MockResponses() for name in runs}
+    with pytest.raises(ArtifactValidationError):
+        api_smoke.run_mock_smoke(smoke_root, resumed, resume=True)
+    assert all(not transport.calls for transport in resumed.values())
+    assert live_runner.Journal(runs["set"]).attempts == 0
+
+
+@pytest.mark.parametrize("arm, expected", [("set", (1, 0)), ("distribution", (7, 1))])
+def test_unknown_incomplete_reason_halts_and_keeps_the_undecoded_receipt(smoke_root, arm, expected):
+    incomplete = IncompleteResponses(1, "provider-specific-reason")
+    transports = {name: incomplete if name == arm else MockResponses() for name in api_smoke.CONDITIONS}
+    with pytest.raises(ValueError, match=INCOMPLETE_HALT):
+        api_smoke.run_mock_smoke(smoke_root, transports)
+    assert (len(transports["set"].calls), len(transports["distribution"].calls)) == expected
+    run = api_smoke._open_pair(smoke_root)[arm]
+    retained = assert_incomplete_retained(run, incomplete, parsed=False)
+    assert retained.attempts == 1 and retained.sequence == 2
+    before = retained.path.read_bytes()
+    resumed = {name: MockResponses() for name in transports}
+    for _ in range(2):
+        with pytest.raises(ValueError, match=INCOMPLETE_HALT):
+            api_smoke.run_mock_smoke(smoke_root, resumed, resume=True)
+    assert all(not transport.calls for transport in resumed.values())
+    assert retained.path.read_bytes() == before and not (run.root / "seal").exists()
 
 
 def test_mock_200_parser_journal_and_seal_full_readback(smoke_root):

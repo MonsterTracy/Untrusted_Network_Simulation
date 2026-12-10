@@ -17,7 +17,7 @@ from werewolf.canonical_collection import (
 from werewolf.canonical_collection.public_history import PLAYER_IDS
 from werewolf.tom_llm.common import digest, require, strict_json
 from werewolf.tom_llm.experiment import API_SMOKE_SCOPE, Run, open_run, row_keys, safe_path
-from werewolf.tom_llm.live_runner import HttpsTransport, Journal, read_predictions, run_lock, run_model
+from werewolf.tom_llm.live_runner import HttpsTransport, Journal, read_predictions, recover_received, run_lock, run_model
 from werewolf.tom_llm.model_spec import wire
 from werewolf.tom_llm.multimodel import source_identity
 from werewolf.tom_llm.provider_semantics import DEEPSEEK_PRICES, DeepSeekResponsesSpec
@@ -32,6 +32,7 @@ MAX_OUTPUT = 512
 CONTEXT_LENGTH = 1_000_000
 FEE_LIMIT = Decimal("1.00")
 PRICING_URL = "https://api-docs.deepseek.com/quick_start/pricing/"
+INCOMPLETE_HALT = "DeepSeek Responses status=incomplete; API Smoke batch halted; no further dispatch"
 KEY_ASSIGNMENT = re.compile(rb"^[ \t]*(?:export[ \t]+)?DEEPSEEK_API_KEY\b(.*)$")
 KEY_VALUE = re.compile(rb"""[ \t]*=[ \t]*(?:([A-Za-z0-9_.~-]+)|"([A-Za-z0-9_.~-]+)"|'([A-Za-z0-9_.~-]+)')[ \t]*(?:#.*)?""")
 
@@ -265,20 +266,60 @@ def readback(root=None):
             "observed_peak_upper_usd": _check_observed_fees(journals.values())}
 
 
+def _reject_incomplete(status):
+    require(status != "incomplete", INCOMPLETE_HALT)
+
+
+def _reject_undecoded_incomplete(journal):
+    # 未知的 incomplete 原因可能无法通过解码。只检查已持久化的 HTTP 回包，保留原事件。
+    if journal.current != "received":
+        return
+    try:
+        response = strict_json(journal.received["body"])
+    except ValueError:
+        return
+    if isinstance(response, dict):
+        _reject_incomplete(response.get("status"))
+
+
 def _run_pair(root, runs, transports, *, resume, after_received=None, live=False):
     with run_lock(runs["set"].root):
         journals = {arm: Journal(run) for arm, run in runs.items()}
-        require(all(journal.current in ("pending", "received") for journal in journals.values()),
-                "API Smoke stopped on an unresolved or rejected attempt; no resend")
         require(resume or all(journal.sequence == 0 for journal in journals.values()), "existing API Smoke requires resume")
+        sealed = [arm for arm, run in runs.items() if (run.root / "seal").exists()]
+        for arm in sealed:
+            read_predictions(runs[arm])
+        # 先在两组完成离线恢复，避免 Set 派发后才发现 Distribution 的 incomplete。
+        for arm, journal in journals.items():
+            if journal.current == "received":
+                try:
+                    recover_received(runs[arm], journal)
+                except ValueError:
+                    _reject_undecoded_incomplete(journal)
+                    raise
+        for journal in journals.values():
+            for row in journal.rows:
+                _reject_incomplete(row["provider_response"]["status"])
+        require(all(journal.current == "pending" for journal in journals.values()),
+                "API Smoke stopped on an unresolved or rejected attempt; no resend")
+
+        def check_completed(journal):
+            # 原始回包和完成事件已写入 Journal；异常时在下一条派发或封存之前停止。
+            _reject_incomplete(journal.rows[-1]["provider_response"]["status"])
+            _check_observed_fees(journals.values())
+
         for arm, run in runs.items():
-            if (run.root / "seal").exists():
-                read_predictions(run)
+            if arm in sealed:
                 continue
-            run_model(run, transports[arm], resume=resume, journal=journals[arm], after_received=after_received,
-                      before_dispatch=lambda: _check_observed_fees(
-                          journals.values(), reserve=_peak_cost(CONTEXT_LENGTH, MAX_OUTPUT)),
-                      after_completed=lambda _: _check_observed_fees(journals.values()), api_smoke_live=live)
+            journal = journals[arm]
+            try:
+                run_model(run, transports[arm], resume=resume, journal=journal, after_received=after_received,
+                          before_dispatch=lambda: _check_observed_fees(
+                              journals.values(), reserve=_peak_cost(CONTEXT_LENGTH, MAX_OUTPUT)),
+                          after_completed=lambda _: check_completed(journal), api_smoke_live=live)
+            except ValueError:
+                _reject_undecoded_incomplete(journal)
+                raise
         return readback(root)
 
 
