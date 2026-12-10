@@ -276,6 +276,7 @@ TOM_BASELINE_PY=/data/yuxiao/envs/untrusted-network-simulation-tom-baseline/bin/
 每次派发的工程门禁还按厂商完整上下文上限预留单次峰值费用。
 未知或已拒绝的派发冻结两组；已持久化回包只做离线重解析。
 
-本入口提供预检、准备和回读，真实派发须后续独立授权。合成合同的 scope 为
+本入口默认只执行所选的零网络操作。后续取得独立授权后，`api-smoke run`
+须显式提供 `--execute-live`，并回读已经冻结的两份合成合同。合成合同的 scope 为
 `api_smoke`，正式 Independent Test 入口仍有独立门禁。真实 Schema 接受率、
 合法响应率和各项 Schema 约束的服务端执行证据分别登记。

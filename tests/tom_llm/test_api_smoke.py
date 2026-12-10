@@ -4,6 +4,7 @@ from decimal import Decimal
 import http.client
 import json
 import os
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -53,7 +54,8 @@ def test_credential_loading_is_scoped_and_precedes_subprocess(credentials, monke
 
     monkeypatch.setattr(api_smoke, "HttpsTransport", transport)
     monkeypatch.setattr(api_smoke.subprocess, "run", child)
-    evidence = api_smoke._check_credentials(credentials, api_smoke._specs().values())
+    transports, evidence = api_smoke._credential_transports(credentials, api_smoke._specs())
+    assert set(transports) == set(api_smoke.CONDITIONS)
     assert constructed == list(api_smoke.CONDITIONS.values())
     assert evidence == {"credential_visible_during_initialization": True, "https_transports_constructed": 2,
                         "process_environment_restored": True, "credential_visible_in_verification_subprocess": False}
@@ -106,7 +108,7 @@ def test_credential_environment_restored_after_transport_failure(credentials, mo
 
     monkeypatch.setattr(api_smoke, "HttpsTransport", fail)
     with pytest.raises(ValueError, match="constructor failure"):
-        api_smoke._check_credentials(credentials, api_smoke._specs().values())
+        api_smoke._credential_transports(credentials, api_smoke._specs())
     assert os.environ[api_smoke.CREDENTIAL_ENV] == "previous-fixture"
 
 
@@ -365,7 +367,52 @@ def test_real_contract_and_independent_test_live_gates_are_separate(credentials,
         live_runner.run_model(runs["set"], MockResponses(), before_dispatch=lambda: None)
     with pytest.raises(ValueError, match="Mock contracts"):
         api_smoke.run_mock_smoke(root, {arm: MockResponses() for arm in runs})
+    with pytest.raises(ValueError, match="explicit --execute-live"):
+        operations.dispatch(SimpleNamespace(operation="api-smoke", smoke_action="run", credentials=None,
+                                            execute_live=False, resume=False))
     monkeypatch.setattr(operations, "sys", SimpleNamespace(platform="linux"))
     with pytest.raises(ValueError, match="separate JSON Schema qualification"):
         operations.execute({"cloud_runs": [spec.record()]}, SimpleNamespace(execute_live=True, run_id=spec.key))
     assert all(live_runner.Journal(run).attempts == 0 for run in runs.values())
+
+
+def test_explicit_live_entry_reuses_prepared_contracts_through_mock_https(credentials, tmp_path, monkeypatch):
+    source = {**api_smoke.source_identity(), "source_inventory_clean": True}
+    for module in (api_smoke, live_runner):
+        monkeypatch.setattr(module, "source_identity", lambda: source)
+    monkeypatch.setattr(api_smoke, "SMOKE_ROOT", tmp_path / "fixed-output")
+    monkeypatch.setattr(api_smoke, "CREDENTIALS", credentials)
+    mock = MockResponses()
+
+    class FakeConnection:
+        def __init__(self, hostname, **_):
+            assert hostname == "api.deepseek.com"
+
+        def connect(self):
+            pass
+
+        def request(self, method, path, body, headers):
+            assert method == "POST" and path == "/responses"
+            assert headers["Authorization"] == f"Bearer {KEY}"
+            assert KEY.encode() not in body and api_smoke.CREDENTIAL_ENV not in os.environ
+            self.response = mock.send(strict_json(body), f"mock-live-{len(mock.calls)}")
+
+        def getresponse(self):
+            return SimpleNamespace(status=200, read=lambda _: self.response["body"].encode(),
+                                   getheader=lambda _: None)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(live_runner.http.client, "HTTPSConnection", FakeConnection)
+    monkeypatch.setattr(api_smoke, "sys", SimpleNamespace(platform="linux", executable=sys.executable))
+    before = api_smoke.prepare_smoke()
+    observed = operations.dispatch(SimpleNamespace(operation="api-smoke", smoke_action="run", credentials=None,
+                                                  execute_live=True, resume=False))
+    assert len(mock.calls) == 14
+    assert observed["live_schema_acceptance"] is True and observed["live_schema_constraint_enforcement"] is None
+    assert all(observed["runs"][arm]["contract_digest"] == run["contract_digest"] and
+               observed["runs"][arm]["schema_evidence"]["legal_outputs"] == 7
+               for arm, run in before["runs"].items())
+    assert api_smoke.run_live_smoke(execute_live=True, resume=True) == observed
+    assert len(mock.calls) == 14

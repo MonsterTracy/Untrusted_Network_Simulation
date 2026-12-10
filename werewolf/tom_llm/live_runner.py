@@ -517,12 +517,13 @@ def recover_received(run, journal):
 
 
 def run_model(run, transport, *, resume=False, journal=None, after_received=None, after_completed=None,
-              before_dispatch=None):
+              before_dispatch=None, api_smoke_live=False):
     """统一执行；恢复已收到的响应时只重解析，不重新发送。"""
     require(run.tasks is not None,'loaded public tasks required')
     if run.record["scope"] == API_SMOKE_SCOPE:
-        require(run.record["mode"] == "mock" and not isinstance(transport, HttpsTransport)
-                and callable(before_dispatch), "API Smoke real dispatch requires separate authorization")
+        live = run.record["mode"] == "live"
+        require(callable(before_dispatch) and live == api_smoke_live == isinstance(transport, HttpsTransport),
+                "API Smoke real dispatch requires separate authorization")
     journal = journal if journal is not None else Journal(run)
     require(resume or journal.sequence==0,'existing requests require explicit --resume')
     require(not journal.summary()['blocked'],'unknown result; no automatic resend')

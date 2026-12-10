@@ -5,8 +5,13 @@ def register(commands):
     root.add_argument("--config", default="tom-llm.yaml")
     root.add_argument("--credentials", help="仅云端查询或生成读取的私有凭证文件")
     sub = root.add_subparsers(dest="operation", required=True)
-    smoke = sub.add_parser("api-smoke", help="独立 DeepSeek 合成 Smoke 的零网络预检、合同准备和回读")
-    smoke.add_argument("smoke_action", choices=("preflight", "prepare", "readback"))
+    smoke = sub.add_parser("api-smoke", help="独立 DeepSeek 合成 Smoke")
+    smoke_actions = smoke.add_subparsers(dest="smoke_action", required=True)
+    for action in ("preflight", "prepare", "readback"):
+        smoke_actions.add_parser(action)
+    dispatch_smoke = smoke_actions.add_parser("run", help="仅在另行获批后显式派发合成请求")
+    dispatch_smoke.add_argument("--execute-live", action="store_true")
+    dispatch_smoke.add_argument("--resume", action="store_true")
     for name in ("prepare", "run", "status", "stop", "metadata"):
         p = sub.add_parser(name)
         p.add_argument("--run-id", required=True)

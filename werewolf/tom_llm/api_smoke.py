@@ -72,12 +72,12 @@ def _read_key(path):
     return key.decode("ascii")
 
 
-def _check_credentials(path, specs):
+def _credential_transports(path, specs):
     # 凭证只在构造传输对象时注入，恢复环境后才启动任何子进程。
     previous = os.environ.get(CREDENTIAL_ENV)
     try:
         os.environ[CREDENTIAL_ENV] = _read_key(path)
-        transports = tuple(HttpsTransport(spec) for spec in specs)
+        transports = {arm: HttpsTransport(spec) for arm, spec in specs.items()}
         require(bool(os.environ.get(CREDENTIAL_ENV)) and len(transports) == len(CONDITIONS),
                 "API Smoke credential injection failed")
     finally:
@@ -91,9 +91,10 @@ def _check_credentials(path, specs):
         capture_output=True, check=False, timeout=10,
     )
     require(child.returncode == 0, "API Smoke credential leaked to the verification subprocess")
-    return {"credential_visible_during_initialization": True, "https_transports_constructed": len(transports),
-            "process_environment_restored": os.environ.get(CREDENTIAL_ENV) == previous,
-            "credential_visible_in_verification_subprocess": False}
+    evidence = {"credential_visible_during_initialization": True, "https_transports_constructed": len(transports),
+                "process_environment_restored": os.environ.get(CREDENTIAL_ENV) == previous,
+                "credential_visible_in_verification_subprocess": False}
+    return transports, evidence
 
 
 def _synthetic_prefix():
@@ -171,7 +172,7 @@ def _check_planned_fees(records):
 
 def _prepare_inputs(credential_path, mode):
     specs = _specs()
-    credentials = _check_credentials(credential_path, specs.values())
+    _, credentials = _credential_transports(credential_path, specs)
     source = source_identity()
     require(mode in ("mock", "live") and (mode == "mock" or source["source_inventory_clean"]),
             "API Smoke preparation requires committed Source")
@@ -256,17 +257,15 @@ def readback(root=None):
                                             "legal_outputs": sum(row["legal_output"] for row in journal.rows),
                                             "transport_failure": journal.smoke_transport_failure,
                                             "server_constraint_enforcement_verified": None}}
+    live_acceptance = True if all(run.record["mode"] == "live"
+                                  and journals[arm].outcomes["raw_receipts"] == ATTEMPTS
+                                  for arm, run in runs.items()) else None
     return {"scope": API_SMOKE_SCOPE, "runs": results, "real_dispatch_enabled": False,
-            "live_schema_acceptance": None, "live_schema_constraint_enforcement": None,
+            "live_schema_acceptance": live_acceptance, "live_schema_constraint_enforcement": None,
             "observed_peak_upper_usd": _check_observed_fees(journals.values())}
 
 
-def run_mock_smoke(root, transports, *, resume=False, after_received=None):
-    """供离线测试走完整 Journal 与 Seal 链，正式合同留待独立授权。"""
-    runs = _open_pair(root)
-    require(set(transports) == set(runs) and all(run.record["mode"] == "mock" for run in runs.values())
-            and not any(isinstance(transport, HttpsTransport) for transport in transports.values()),
-            "API Smoke offline rehearsal requires Mock contracts and transports")
+def _run_pair(root, runs, transports, *, resume, after_received=None, live=False):
     with run_lock(runs["set"].root):
         journals = {arm: Journal(run) for arm, run in runs.items()}
         require(all(journal.current in ("pending", "received") for journal in journals.values()),
@@ -279,5 +278,24 @@ def run_mock_smoke(root, transports, *, resume=False, after_received=None):
             run_model(run, transports[arm], resume=resume, journal=journals[arm], after_received=after_received,
                       before_dispatch=lambda: _check_observed_fees(
                           journals.values(), reserve=_peak_cost(CONTEXT_LENGTH, MAX_OUTPUT)),
-                      after_completed=lambda _: _check_observed_fees(journals.values()))
+                      after_completed=lambda _: _check_observed_fees(journals.values()), api_smoke_live=live)
         return readback(root)
+
+
+def run_mock_smoke(root, transports, *, resume=False, after_received=None):
+    """离线演练只消费 Mock 合同。"""
+    runs = _open_pair(root)
+    require(set(transports) == set(runs) and all(run.record["mode"] == "mock" for run in runs.values())
+            and not any(isinstance(transport, HttpsTransport) for transport in transports.values()),
+            "API Smoke offline rehearsal requires Mock contracts and transports")
+    return _run_pair(root, runs, transports, resume=resume, after_received=after_received)
+
+
+def run_live_smoke(*, execute_live=False, resume=False):
+    """只在独立授权后由操作者显式启用，使用已经封存的合成合同。"""
+    require(execute_live and sys.platform == "linux", "API Smoke requires explicit --execute-live on Ubuntu")
+    runs = _open_pair(SMOKE_ROOT)
+    require(all(run.record["mode"] == "live" for run in runs.values()), "API Smoke requires live contracts")
+    transports, _ = _credential_transports(CREDENTIALS, {arm: run.spec for arm, run in runs.items()})
+    # Schema 拒绝、未知终态和原始回包证据全部保留在原 Journal。
+    return _run_pair(SMOKE_ROOT, runs, transports, resume=resume, live=True)

@@ -200,9 +200,11 @@ def execute(c, args):
 
 def dispatch(args):
     if args.operation == "api-smoke":
-        from werewolf.tom_llm.api_smoke import preflight, prepare_smoke, readback
+        from werewolf.tom_llm.api_smoke import preflight, prepare_smoke, readback, run_live_smoke
 
         require(args.credentials is None, "API Smoke uses its fixed protected credential file")
+        if args.smoke_action == "run":
+            return run_live_smoke(execute_live=args.execute_live, resume=args.resume)
         return {"preflight": preflight, "prepare": prepare_smoke, "readback": readback}[args.smoke_action]()
     c = load_config(args.config)
     if args.operation == "metadata":
