@@ -496,7 +496,7 @@ def test_independent_set_report_requires_six_aligned_seals_before_supervision(
         distributed[run.root] = run_model(run, Replies()).manifest_digest
 
     dist_kwargs = {**kwargs, "protocol": DISTRIBUTION_PROTOCOL}
-    destination = tmp_path / "distribution-analysis"
+    destination = tmp_path / "distribution" / "analysis"
     with pytest.raises(ValueError, match="schema_version"):
         analyze_runs({**dict(list(distributed.items())[1:]), first.root: seals[first.root]}, destination, **dist_kwargs)
     with pytest.raises(ValueError, match="complete declared"):
@@ -524,6 +524,69 @@ def test_independent_set_report_requires_six_aligned_seals_before_supervision(
         assert joined["diagnostics"][method]["public"]["positive_sum"] == len(keys)
         same_model = joined["supplement"]["r3"]["by_epsilon"]["0.0"]["pairs"][name][method]
         assert (same_model["wins"], same_model["ties"], same_model["losses"]) == (0, 2, 0)
+
+    from tests.tom_llm.test_deepseek_responses import MockResponses, RUN_IDS, responses_spec
+
+    monkeypatch.setattr(baseline_analysis, "DISTRIBUTION_TEST_ROOT", destination.parent)
+    monkeypatch.setattr(baseline_analysis, "DISTRIBUTION_TEST_ANALYSIS", output.manifest_digest)
+    prior_sources = {
+        "9c25b1d71267a00ca2e4d30419706ccdca04246a": source,
+        "dbc447d9651099b09a94ac00fd743e3cb34115ff": dist_source,
+    }
+    monkeypatch.setattr(baseline_analysis, "committed_source", prior_sources.__getitem__)
+    monkeypatch.setattr(experiment, "TEST_PROMPT_TASK_DIGESTS", {
+        SET_PROTOCOL: digest(prepared["raw-non-thinking"].record["task_digests"]),
+        DISTRIBUTION_PROTOCOL: digest(experiment.open_run(destination.parent / "raw-non-thinking",
+                                                          protocol=DISTRIBUTION_PROTOCOL).record["task_digests"]),
+    })
+    flash_source = {**source, "source_revision": "e"*40}
+    for module in (baseline_analysis, experiment, live_runner):
+        monkeypatch.setattr(module, "source_identity", lambda: flash_source)
+
+    specs = {name: responses_spec(name) for name in RUN_IDS}
+    flash = {}
+    for name, spec in specs.items():
+        run = experiment.prepare_run(tmp_path / "flash" / name, run_id=name, cloud_spec=spec,
+                                     request_limit=len(keys), physical_attempt_limit=len(keys),
+                                     **{**args, "protocol": spec.protocol})
+        flash[run.root] = run_model(run, MockResponses()).manifest_digest
+
+    historical_paths = (result.path, output.path, *seals, *distributed)
+
+    def snapshot():
+        def hash_file(path):
+            with original(path, "rb") as stream:
+                return sha256_bytes(stream.read())
+        return {p: hash_file(p) for root in historical_paths for p in root.rglob("*") if p.is_file()}
+
+    originals = snapshot()
+    opened.clear()
+    flash_kwargs = {k: kwargs[k] for k in ("split_path", "collection", "reference_path", "reference_digest")}
+    flash_destination = tmp_path / "flash" / "analysis"
+    with pytest.raises(ValueError, match="separate|independent destination"):
+        baseline_analysis.analyze_deepseek_runs(flash, output.path.parent / "new-analysis",
+                                              expected_runs=specs, **flash_kwargs)
+    with pytest.raises(ValueError, match="source|contract identity"):
+        monkeypatch.setattr(baseline_analysis, "committed_source", lambda _: flash_source)
+        baseline_analysis.analyze_deepseek_runs(flash, flash_destination, expected_runs=specs, **flash_kwargs)
+    monkeypatch.setattr(baseline_analysis, "committed_source", prior_sources.__getitem__)
+    with pytest.raises(ValueError, match="prediction seal identity"):
+        first_flash = next(iter(flash))
+        baseline_analysis.analyze_deepseek_runs({**flash, first_flash: "0"*64}, flash_destination,
+                                              expected_runs=specs, **flash_kwargs)
+    assert not opened and not flash_destination.exists()
+
+    combined = baseline_analysis.analyze_deepseek_runs(flash, flash_destination, expected_runs=specs, **flash_kwargs)
+    scored = json.loads((combined.path / "analysis.json").read_bytes())
+    assert set(scored["system"]["cells"]) == set(joined["system"]["cells"]) | set(RUN_IDS)
+    assert len(scored["prediction_seals"]) == 14
+    assert scored["coverage"] == joined["coverage"]
+    assert scored["historical_analysis_seals"] == {SET_PROTOCOL: result.manifest_digest,
+                                                   DISTRIBUTION_PROTOCOL: output.manifest_digest}
+    assert all(scored["system"]["cells"][name] == cell for name, cell in joined["system"]["cells"].items())
+    assert len(opened) == 4 and snapshot() == originals
+    assert "deepseek-flash-distribution-nt - deepseek-flash-set-nt" in scored["system"]["paired_left_minus_right"]
+    assert combined.manifest["primary_identity_digest"] == output.manifest["primary_identity_digest"]
 
 
 def test_independent_supplement_ties_jsd_and_position_invariance():

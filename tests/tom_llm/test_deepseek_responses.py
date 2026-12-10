@@ -1,0 +1,353 @@
+"""用合成 PRE 和 HTTP 回包核验 DeepSeek Responses，测试不访问真实 API。"""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from werewolf.artifact_io import canonical_json_bytes
+from werewolf.tom_llm import experiment, live_runner, operations, selection
+from werewolf.tom_llm.common import digest, strict_json
+from werewolf.tom_llm.live_runner import HttpsTransport, Journal, NotExecuted, OutcomeUnknown, prediction_row
+from werewolf.tom_llm.model_spec import wire
+from werewolf.tom_llm.output import INVALID, POSITIVE, ZERO, EMPTY_SET, FULL_SET
+from werewolf.tom_llm.prompt import DISTRIBUTION_PROTOCOL, SET_PROTOCOL, target_seats
+from werewolf.tom_llm.provider_semantics import DEEPSEEK_DOCUMENTED_VERSION, DEEPSEEK_RESPONSES, open_cloud_spec
+from werewolf.tom_llm.task import ROW_FIELDS, public_tasks
+
+SET, DISTRIBUTION = DEEPSEEK_RESPONSES
+RUN_IDS = (SET, DISTRIBUTION)
+
+
+def responses_spec(name):
+    return open_cloud_spec({
+        "run_id": name, "provider": "deepseek", "interface": "responses", "history": "raw",
+        "endpoint": "https://api.deepseek.com/responses", "request_model": "deepseek-flash",
+        "expected_response_identity": "deepseek-flash", "reasoning": "none", "max_output_tokens": 512,
+        "input_token_budget": 10_000, "timeout_seconds": 60, "credential_env": "DEEPSEEK_API_KEY",
+    })
+
+
+def response(final_text, *, reply_id="mock-response", **updates):
+    return {"object": "response", "status": "completed", "id": reply_id, "model": "deepseek-flash",
+            "created_at": 1796900000, "reasoning": {"effort": "none"}, "temperature": 0.0,
+            "max_output_tokens": 512, "tools": [], "tool_choice": "none",
+            "output": [{"type": "message", "role": "assistant", "status": "completed", "phase": "final_answer",
+                        "content": [{"type": "output_text", "text": final_text}]}],
+            "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120,
+                      "input_tokens_details": {"cached_tokens": 30}, "output_tokens_details": {"reasoning_tokens": 0}},
+            **updates}
+
+
+def receipt(body):
+    return {"body": canonical_json_bytes(body).decode(), "http_status": 200, "credential_redacted": False,
+            "response_headers": {}}
+
+
+class MockResponses:
+    def __init__(self, content=None):
+        self.calls = []
+        self.content = content
+
+    def send(self, request, request_id):
+        self.calls.append((request, request_id))
+        spec = request["text"]["format"]
+        properties = spec["schema"]["properties"]
+        text = (json.dumps({"suspects": []}) if "suspects" in properties
+                else json.dumps({"weights": dict.fromkeys(properties["weights"]["required"], 1)}))
+        return receipt(response(self.content if self.content is not None else text, reply_id=request_id,
+                                text={"format": spec}))
+
+
+@pytest.fixture
+def make_responses_run(development, tmp_path, monkeypatch):
+    monkeypatch.setattr(selection, "TEST_SIZE", 1)
+    monkeypatch.setattr(selection, "TEST_COUNT", 1)
+    split, chosen = selection.open_selection(development.kwargs["split_path"], scope=experiment.TEST_SCOPE)
+    prefixes = [p for _, pres in experiment.public_games(split, development.collection, chosen) for p in pres]
+    keys = experiment.row_keys(public_tasks(prefixes, condition="qwen3-raw", protocol=SET_PROTOCOL))
+    monkeypatch.setattr(experiment, "TEST_PUBLIC_COUNTS", (1, len(prefixes), len(keys)))
+    monkeypatch.setattr(experiment, "TEST_SELECTION_DIGEST", digest(chosen))
+    monkeypatch.setattr(experiment, "TEST_PUBLIC_ROWS_DIGEST", digest(keys))
+    monkeypatch.setattr(experiment, "TEST_PROMPT_TASK_DIGESTS", {
+        protocol: digest([digest(t) for t in public_tasks(prefixes, condition="raw-non-thinking", protocol=protocol)])
+        for protocol in (SET_PROTOCOL, DISTRIBUTION_PROTOCOL)})
+
+    def make(name=SET, *, extra_attempts=0):
+        spec = responses_spec(name)
+        return experiment.prepare_run(tmp_path / name, run_id=name, cloud_spec=spec, protocol=spec.protocol,
+                                      scope=experiment.TEST_SCOPE, count_tokens=lambda _: 0, request_limit=len(keys),
+                                      physical_attempt_limit=len(keys) + extra_attempts, **development.kwargs)
+
+    return make, prefixes
+
+
+@pytest.mark.parametrize("name", RUN_IDS)
+def test_wire_contract_prompt_identity_and_seal(name, make_responses_run):
+    make, prefixes = make_responses_run
+    run = make(name)
+    tasks = list(public_tasks(prefixes, condition="qwen3-raw", protocol=run.protocol))
+    assert run.tasks == [{**task, "condition": name} for task in tasks]
+    assert run.record["historical_task_sequence_digest"] == experiment.TEST_PROMPT_TASK_DIGESTS[run.protocol]
+    assert all([t[k] for k in ROW_FIELDS] == [old[k] for k in ROW_FIELDS] for t, old in zip(run.tasks, tasks, strict=True))
+    transport = MockResponses()
+    seal = live_runner.run_model(run, transport)
+    loaded = experiment.open_run(run.root, protocol=run.protocol, check_source=True)
+    assert loaded.record == run.record and loaded.tasks == run.tasks
+    with pytest.raises(ValueError, match="schema_version"):
+        experiment.open_run(run.root, protocol=SET_PROTOCOL if run.protocol != SET_PROTOCOL else DISTRIBUTION_PROTOCOL)
+    verified, predictions = live_runner.read_predictions(loaded, seal.manifest_digest)
+    assert verified.manifest["summary"]["logical_requests"] == len(tasks)
+    assert verified.manifest["summary"]["physical_attempts"] == len(tasks)
+    assert verified.manifest["summary"]["cost_estimated_requests"] == len(tasks)
+    for (request, _), task, row in zip(transport.calls, tasks, predictions, strict=True):
+        assert set(request) == {"model", "input", "reasoning", "temperature", "max_output_tokens", "stream", "tools",
+                                "tool_choice", "text"}
+        assert request["input"] == task["messages"]
+        assert request["reasoning"] == {"effort": "none"} and request["temperature"] == 0
+        assert request["max_output_tokens"] == 512 and request["stream"] is False
+        assert request["model"] == "deepseek-flash" and request["tools"] == [] and request["tool_choice"] == "none"
+        assert request["text"]["format"]["type"] == "json_schema"
+        evidence = row["request_evidence"]
+        assert evidence["request_digest"] == digest(request) and evidence["prompt_digest"] == digest(task["messages"])
+        assert evidence["schema_digest"] == digest(request["text"]["format"]["schema"])
+        assert evidence["task_identity_digest"] == digest([task[k] for k in ROW_FIELDS])
+        assert evidence["task_id"] == digest({**task, "condition": name})
+        assert row["legal_output"] and row["parse_status"] == (EMPTY_SET if name == SET else POSITIVE)
+        assert row["provider_response"]["reasoning_tokens"] == 0
+        assert row["provider_response"]["documented_model_version"] == DEEPSEEK_DOCUMENTED_VERSION
+        assert row["provider_response"]["estimated_cost_usd"] == {"off_peak": "0.00002259", "peak": "0.00004518"}
+        assert row["provider_response"]["system_fingerprint"] is None and row["http_status"] == 200
+    raw = (run.root / "requests.jsonl").read_bytes()
+    (run.root / "requests.jsonl").write_bytes(raw + b"\n")
+    with pytest.raises(ValueError, match="sealed journal changed"):
+        live_runner.read_predictions(loaded, seal.manifest_digest)
+
+
+def test_prompt_change_detected_before_run_creation(make_responses_run, monkeypatch):
+    original = experiment.public_tasks
+
+    def altered(*args, **kwargs):
+        for task in original(*args, **kwargs):
+            yield {**task, "messages": [task["messages"][0], {"role": "user", "content": "changed"}]}
+
+    monkeypatch.setattr(experiment, "public_tasks", altered)
+    with pytest.raises(ValueError, match="historical Prompt drift"):
+        make_responses_run[0]()
+
+
+@pytest.mark.parametrize("observer", range(7))
+@pytest.mark.parametrize("name", RUN_IDS)
+def test_schema_and_strict_parser_matrix(name, observer):
+    spec = responses_spec(name)
+    execution = spec.execution()
+    own = f"player{observer + 1}"
+    seats = target_seats(observer)
+    task = {"game_id": "mock-game", "boundary_id": "mock-pre", "prefix_digest": "a"*64, "plan_digest": "b"*64,
+            "observer": observer, "condition": name, "protocol": spec.protocol,
+            "messages": [{"role": "system", "content": "mock"}, {"role": "user", "content": "mock"}]}
+    schema = wire(task, spec, execution)["text"]["format"]["schema"]
+    if name == SET:
+        assert schema["required"] == ["suspects"] and schema["additionalProperties"] is False
+        assert schema["properties"]["suspects"] == {
+            "type": "array", "maxItems": 6, "uniqueItems": True, "items": {"type": "string", "enum": seats}}
+        cases = [({"suspects": []}, EMPTY_SET), ({"suspects": seats}, FULL_SET),
+                 ({"suspects": [seats[0]] * 2}, INVALID), ({"suspects": [own]}, INVALID),
+                 ({"suspects": ["player8"]}, INVALID), ({"suspects": [], "extra": True}, INVALID)]
+    else:
+        weights = dict.fromkeys(seats, 0)
+        exact = {**weights, seats[0]: 100}
+        field = schema["properties"]["weights"]
+        assert schema["required"] == ["weights"] and schema["additionalProperties"] is False
+        assert field["required"] == seats and field["additionalProperties"] is False
+        assert field["properties"] == dict.fromkeys(seats, {"type": "number", "minimum": 0, "maximum": 100})
+        duplicate = '{"weights":' + json.dumps(weights)[:-1] + f',"{seats[0]}":1' + '}}'
+        cases = [({"weights": exact}, POSITIVE), ({"weights": weights}, ZERO),
+                 ({"weights": {**weights, seats[0]: 101}}, INVALID),
+                 ({"weights": {**weights, seats[0]: -1}}, INVALID),
+                 ({"weights": {**weights, seats[0]: float("nan")}}, INVALID),
+                 ({"weights": {**weights, seats[0]: float("inf")}}, INVALID),
+                 ({"weights": {s: 0 for s in seats[1:]}}, INVALID),
+                 ({"weights": {**weights, own: 1}}, INVALID),
+                 ({"weights": {**weights, "player8": 1}}, INVALID),
+                 ({"weights": weights, "extra": True}, INVALID), (duplicate, INVALID)]
+    for value, status in cases:
+        body = receipt(response(value if isinstance(value, str) else json.dumps(value)))
+        row = prediction_row(body["body"], task, spec, execution, 0.125, receipt=body)
+        assert row["parse_status"] == status and row["legal_output"] == (status != INVALID)
+
+
+@pytest.mark.parametrize("updates,reason", [
+    ({"id": ""}, "response id"),
+    ({"model": "other-model"}, "model/version"),
+    ({"reasoning": {"effort": "high"}}, "execution evidence"),
+    ({"usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5,
+                "output_tokens_details": {"reasoning_tokens": 1}}}, "reasoning tokens"),
+    ({"output": []}, "message count"),
+    ({"output": response("")["output"] * 2}, "message count"),
+    ({"output": [{"type": "reasoning"}]}, "final assistant"),
+    ({"text": {"format": {"type": "json_object"}}}, "schema echo mismatch"),
+])
+def test_rejects_conflicting_or_ambiguous_provider_evidence(updates, reason, make_responses_run):
+    run = make_responses_run[0]()
+    body = receipt(response('{"suspects":[]}', **updates))
+    with pytest.raises(ValueError, match=reason):
+        prediction_row(body["body"], run.tasks[0], run.spec, run.record["execution"], 0, receipt=body)
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+def test_missing_telemetry_and_invalid_received_results(truncated, make_responses_run):
+    run = make_responses_run[0]()
+    updates = {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}} if truncated else {}
+    body = receipt(response('{"suspects":', usage=None, reasoning=None, **updates))
+    row = prediction_row(body["body"], run.tasks[0], run.spec, run.record["execution"], 0, receipt=body)
+    assert row["parse_status"] == INVALID
+    assert row["prediction"]["failure_type"] == ("length" if truncated else "invalid_json")
+    assert row["provider_response"]["estimated_cost_usd"] is None and row["provider_response"]["reasoning_tokens"] is None
+    assert row["provider_response"]["native_usage"] is None and row["provider_response"]["reasoning"]["effort"] is None
+
+
+def test_single_final_message_can_have_multiple_text_parts(make_responses_run):
+    run = make_responses_run[0]()
+    body = response("")
+    body["output"][0]["content"] = [{"type": "output_text", "text": part} for part in ('{"suspects"', ':[]}')]
+    reply = receipt(body)
+    row = prediction_row(reply["body"], run.tasks[0], run.spec, run.record["execution"], 0, receipt=reply)
+    assert row["parse_status"] == EMPTY_SET and row["final_text"] == '{"suspects":[]}'
+
+
+def test_received_reparsed_after_interrupt_without_resend(make_responses_run):
+    run = make_responses_run[0](DISTRIBUTION)
+    initial = MockResponses(content="bad json")
+
+    def interrupt(_):
+        raise RuntimeError("interrupted after durable receipt")
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        live_runner.run_model(run, initial, after_received=interrupt)
+    assert len(initial.calls) == 1 and Journal(run).current == "received"
+    rest = MockResponses()
+    seal = live_runner.run_model(run, rest, resume=True)
+    assert len(rest.calls) == len(run.tasks) - 1
+    assert seal.manifest["summary"]["physical_attempts"] == len(run.tasks)
+    assert live_runner.read_predictions(run)[1][0]["prediction"]["failure_type"] == "invalid_json"
+
+
+def test_duplicate_native_response_id_cannot_be_replayed_as_another_task(make_responses_run):
+    run = make_responses_run[0]()
+
+    class Duplicate:
+        def send(self, request, request_id):
+            return receipt(response('{"suspects":[]}'))
+
+    with pytest.raises(ValueError, match="duplicate service reply identity"):
+        live_runner.run_model(run, Duplicate())
+    assert len(Journal(run).rows) == 1 and Journal(run).current == "received"
+    resumed = MockResponses()
+    with pytest.raises(ValueError, match="duplicate service reply identity"):
+        live_runner.run_model(run, resumed, resume=True)
+    assert not resumed.calls and not (run.root / "seal").exists()
+
+
+@pytest.mark.parametrize("failure", ["429", "before_send", "timeout", "503", "schema_400"])
+def test_transport_and_retry_ledger(failure, make_responses_run, monkeypatch):
+    run = make_responses_run[0](extra_attempts=1)
+    # 只把合成凭证交给假的 HTTPSConnection。
+    fake_key = "mock-deepseek-credential"
+    monkeypatch.setenv("DEEPSEEK_API_KEY", fake_key)
+    calls = []
+
+    class Connection:
+        def __init__(self, host, **_):
+            assert host == "api.deepseek.com"
+
+        def connect(self):
+            if failure == "before_send":
+                raise ConnectionRefusedError()
+
+        def request(self, method, path, *, body, headers):
+            calls.append(body)
+            assert method == "POST" and path == "/responses"
+            assert headers["Authorization"] == f"Bearer {fake_key}"
+            assert fake_key.encode() not in body
+
+        def getresponse(self):
+            if failure == "timeout":
+                raise TimeoutError()
+            status = {"429": 429, "503": 503, "schema_400": 400}[failure]
+            error = {"error": {"message": fake_key if failure == "schema_400" else "synthetic"}}
+            return SimpleNamespace(status=status, read=lambda _: canonical_json_bytes(error),
+                                   getheader=lambda key: "2" if key == "retry-after" and status == 429 else None)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(live_runner.http.client, "HTTPSConnection", Connection)
+    now = 1_000_000_000
+    monkeypatch.setattr(live_runner.time, "time_ns", lambda: now)
+    with pytest.raises(ValueError, match="DEEPSEEK_API_KEY"):
+        HttpsTransport(run.spec, credentials="/unused")
+    retryable = failure in ("before_send", "429")
+    with pytest.raises(NotExecuted if retryable else OutcomeUnknown):
+        live_runner.run_model(run, HttpsTransport(run.spec))
+    entries = [strict_json(line) for line in (run.root / "requests.jsonl").read_bytes().splitlines()]
+    assert fake_key not in json.dumps(entries)
+    assert len(calls) == (failure != "before_send")
+    if calls:
+        assert calls[0] == canonical_json_bytes(wire(run.tasks[0], run.spec, run.record["execution"]))
+    assert Journal(run).summary()["physical_attempts"] == Journal(run).summary()["logical_requests"] == 1
+    assert Journal(run).summary()["physical_dispatches_or_unknown"] == (failure != "before_send")
+    mock = MockResponses()
+    if not retryable:
+        assert entries[-1]["kind"] == "unknown"
+        if failure == "schema_400":
+            assert entries[-1]["payload"]["credential_redacted"]
+            assert "[REDACTED]" in entries[-1]["payload"]["body"]
+        with pytest.raises(ValueError, match="no automatic resend"):
+            live_runner.run_model(run, mock, resume=True)
+        assert not mock.calls
+        return
+    if failure == "429":
+        assert entries[-1]["payload"]["response_headers"]["retry-after"] == "2"
+        assert entries[-1]["payload"]["http_status"] == 429
+        with pytest.raises(ValueError, match="Retry-After"):
+            live_runner.run_model(run, mock, resume=True)
+        assert not mock.calls
+        now += 2 * 10**9
+    seal = live_runner.run_model(run, mock, resume=True)
+    assert len(mock.calls) == len(run.tasks)
+    assert seal.manifest["summary"]["physical_attempts"] == len(run.tasks) + 1
+    assert seal.manifest["summary"]["logical_requests"] == len(run.tasks)
+
+
+def test_physical_attempt_budget_is_independent(make_responses_run):
+    run = make_responses_run[0]()
+
+    class FailsBeforeSend:
+        def send(self, request, request_id):
+            raise NotExecuted("synthetic")
+
+    with pytest.raises(NotExecuted):
+        live_runner.run_model(run, FailsBeforeSend())
+    mock = MockResponses()
+    with pytest.raises(ValueError, match="physical attempt limit"):
+        live_runner.run_model(run, mock, resume=True)
+    assert len(mock.calls) == len(run.tasks) - 1
+    assert Journal(run).summary()["physical_attempts"] == len(run.tasks)
+    assert not (run.root / "seal").exists()
+
+
+def test_configuration_routes_both_protocols_and_blocks_live(tmp_path, make_responses_run, monkeypatch):
+    make, _ = make_responses_run
+    run = make(SET)
+    cfg = {"output_root": str(tmp_path), "scope": experiment.TEST_SCOPE, "cloud_runs": [
+        responses_spec(name).record() for name in RUN_IDS], "split": "/mock/split", "collection": "/mock/collection",
+        "checkpoint": "/mock/checkpoint", "report_runs": list(RUN_IDS)}
+    path = tmp_path / "mock.json"
+    path.write_bytes(canonical_json_bytes(cfg))
+    validated = operations.load_config(path)
+    assert operations.configured_run(validated, SET).record == run.record
+    assert operations.cloud_spec(validated, DISTRIBUTION).protocol == DISTRIBUTION_PROTOCOL
+    monkeypatch.setattr(operations, "sys", SimpleNamespace(platform="linux"))
+    with pytest.raises(ValueError, match="separate JSON Schema qualification"):
+        operations.execute(validated, SimpleNamespace(execute_live=True, run_id=SET))

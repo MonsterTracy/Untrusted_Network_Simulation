@@ -254,3 +254,28 @@ Top-1 NU、Tie-aware Top-1 NU、未平滑 JSD 和平滑敏感性。联合 Analys
 绑定并回放。报告保留原 Epoch 35 Seal。两个协议的十二份公开预测与评价身份核验通过后，
 才读取同一 150 局监督。联合表中 `distribution/<run-id>` 表示直接概率分布方法，
 并输出同模型 Distribution 减 Set 的配对结果。
+
+## DeepSeek Responses 合成 Smoke
+
+在 Ubuntu 正式 checkout 中用 TomBaseline 专用 Python 执行以下零网络命令。
+凭证仅从已有 `/data/yuxiao/TomBaseline-data/credentials/providers.env` 读取目标变量。
+目录和文件须归执行用户所有，权限分别为 700 和 600，路径各级拒绝符号链接。
+
+```bash
+cd /home/dell/yuxiao/Untrusted_Network_Simulation
+TOM_BASELINE_PY=/data/yuxiao/envs/untrusted-network-simulation-tom-baseline/bin/python
+"$TOM_BASELINE_PY" -B -m werewolf.cli tom-llm api-smoke preflight
+"$TOM_BASELINE_PY" -B -m werewolf.cli tom-llm api-smoke prepare
+"$TOM_BASELINE_PY" -B -m werewolf.cli tom-llm api-smoke readback
+```
+
+输出根为 `/data/yuxiao/TomBaseline-data/experiments/deepseek-flash-api-smoke/`。
+`set/` 和 `distribution/` 各绑定同一合成 PRE 的七个有序观察者及独立合同。
+每组最多七次物理尝试，每个观察者一次。两个 Run 共享 1.00 USD 费用上限。
+预检费用以完整 Wire 字节数及固定输入余量估算，按峰时无缓存报价；
+每次派发的工程门禁还按厂商完整上下文上限预留单次峰值费用。
+未知或已拒绝的派发冻结两组；已持久化回包只做离线重解析。
+
+本入口提供预检、准备和回读，真实派发须后续独立授权。合成合同的 scope 为
+`api_smoke`，正式 Independent Test 入口仍有独立门禁。真实 Schema 接受率、
+合法响应率和各项 Schema 约束的服务端执行证据分别登记。

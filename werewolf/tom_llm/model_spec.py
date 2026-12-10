@@ -7,7 +7,7 @@ from pathlib import Path
 from werewolf.artifact_io import sha256_bytes
 from werewolf.tom_llm.common import digest, require, strict_json
 from werewolf.tom_llm.prompt import CONDITIONS, SET_PROTOCOL, schema, set_grammar
-from werewolf.tom_llm.provider_semantics import CloudSpec
+from werewolf.tom_llm.provider_semantics import CloudSpec, DeepSeekResponsesSpec
 from werewolf.tom_llm.task import RAW_LOCAL_MODELS, validate_task
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -97,7 +97,8 @@ def wire(request, spec, execution):
     if isinstance(spec, CloudSpec):
         validate_task(request, cloud_condition=spec.key)
         require(execution == spec.execution(), "cloud execution settings drift")
-        return spec.request(request["messages"], schema(request["observer"]), execution)
+        protocol = spec.protocol if isinstance(spec, DeepSeekResponsesSpec) else None
+        return spec.request(request["messages"], schema(request["observer"], protocol=protocol), execution)
     validate_task(request)
     require(execution == execution_settings(spec, request["condition"]), "local execution settings drift")
     row = spec.record()

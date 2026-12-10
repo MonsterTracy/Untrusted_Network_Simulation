@@ -7,7 +7,7 @@ from werewolf.tom_llm.common import require,strict_json
 from werewolf.tom_llm.experiment import TEST_SCOPE, VERSION,safe_path,prepare_run,open_run
 from werewolf.tom_llm.model_spec import BASELINE_MODEL, LOCAL_MODELS, ModelSpec, execution_settings
 from werewolf.tom_llm.prompt import CONDITIONS, DISTRIBUTION_PROTOCOL, SET_PROTOCOL
-from werewolf.tom_llm.provider_semantics import CloudSpec
+from werewolf.tom_llm.provider_semantics import CloudSpec, DeepSeekResponsesSpec, open_cloud_spec
 from werewolf.tom_llm.task import ORIGINAL_SET_REPORT, RAW_LOCAL_MODELS, SET_CONDITIONS, SET_REPORT_METHODS
 
 
@@ -34,10 +34,20 @@ def load_config(path):
             and all(type(path) is str and path for path in extra_models.values()), "unknown local model/directory")
     entries = c.get("cloud_runs", [])
     require(type(entries) is list and (local <= set(c) or entries), "no Baseline runtime configured")
-    specs = [CloudSpec(entry) for entry in entries]
+    specs = [open_cloud_spec(entry) for entry in entries]
     cloud_ids = {spec.key for spec in specs}
     require(len(cloud_ids) == len(specs), "duplicate cloud run id")
     require(not cloud_ids.intersection(LOCAL_MODELS), "cloud run id conflicts with a local model")
+    if any(isinstance(spec, DeepSeekResponsesSpec) for spec in specs):
+        require(all(isinstance(spec, DeepSeekResponsesSpec) for spec in specs)
+                and not set(c) & all_local and c.get("scope") == TEST_SCOPE and "protocol" not in c,
+                "DeepSeek Test requires an isolated configuration with protocol bound by run id")
+        if "report_runs" in c:
+            runs = c["report_runs"]
+            require(type(runs) is list and all(type(name) is str for name in runs)
+                    and len(runs) == len(cloud_ids) and set(runs) == cloud_ids,
+                    "DeepSeek report runs differ from the configuration")
+        return c
     require(len({(entry["provider"], entry["history"]) for entry in entries}) == len(entries),
             "duplicate cloud provider/history condition")
     if "report_runs" in c:
@@ -59,7 +69,7 @@ def load_config(path):
 
 
 def cloud_spec(c, run_id):
-    return next((CloudSpec(r) for r in c.get("cloud_runs", []) if r["run_id"] == run_id), None)
+    return next((open_cloud_spec(r) for r in c.get("cloud_runs", []) if r["run_id"] == run_id), None)
 
 
 def local_directory(c, run_id):
@@ -70,15 +80,20 @@ def local_directory(c, run_id):
 
 
 def run_root(c, run_id):
+    cloud = cloud_spec(c, run_id)
+    if isinstance(cloud, DeepSeekResponsesSpec):
+        return safe_path(c["output_root"]) / run_id
     require(c.get("protocol") != SET_PROTOCOL or run_id in SET_CONDITIONS, "Set requires a local Raw condition")
-    require(local_directory(c, run_id) is not None or cloud_spec(c, run_id) is not None, 'invalid run-id')
+    require(local_directory(c, run_id) is not None or cloud is not None, 'invalid run-id')
     require((c.get("scope") != TEST_SCOPE and c.get("protocol") != DISTRIBUTION_PROTOCOL)
             or run_id in SET_REPORT_METHODS, "run is outside the frozen model list")
     return safe_path(c['output_root'])/run_id
 
 
 def configured_run(c, run_id, **kwargs):
-    run = open_run(run_root(c, run_id), protocol=c.get("protocol", VERSION), **kwargs)
+    cloud = cloud_spec(c, run_id)
+    protocol = cloud.protocol if isinstance(cloud, DeepSeekResponsesSpec) else c.get("protocol", VERSION)
+    run = open_run(run_root(c, run_id), protocol=protocol, **kwargs)
     require((run.record["scope"] == TEST_SCOPE) == (c.get("scope") == TEST_SCOPE),
             "Run scope differs from configuration")
     return run
@@ -97,6 +112,15 @@ def prepare(c, args):
     from werewolf.tom_llm.deployment import baseline_root, profile
     root = run_root(c, args.run_id)
     cloud = cloud_spec(c, args.run_id)
+    physical_limit = getattr(args, "physical_attempt_limit", None)
+    require(physical_limit is None or isinstance(cloud, DeepSeekResponsesSpec),
+            "physical attempt limit is specific to DeepSeek Responses")
+    if isinstance(cloud, DeepSeekResponsesSpec):
+        baseline_root(root)
+        return prepare_run(root, run_id=args.run_id, split_path=safe_path(c["split"]),
+                           collection=safe_path(c["collection"]), checkpoint=safe_path(c["checkpoint"]),
+                           cloud_spec=cloud, smoke=args.smoke, request_limit=args.request_limit,
+                           physical_attempt_limit=physical_limit, protocol=cloud.protocol, scope=TEST_SCOPE)
     if cloud is not None:
         baseline_root(root)
         return prepare_run(root, run_id=args.run_id, split_path=safe_path(c["split"]),
@@ -116,6 +140,8 @@ def prepare(c, args):
 def execute(c, args):
     from werewolf.tom_llm.live_runner import HttpsTransport, Journal,run_lock,run_model,recover_received,read_predictions
     require(args.execute_live and sys.platform=='linux','explicit --execute-live on Ubuntu required')
+    require(not isinstance(cloud_spec(c, args.run_id), DeepSeekResponsesSpec),
+            "DeepSeek Responses live execution requires separate JSON Schema qualification")
     root = run_root(c, args.run_id)
     run = configured_run(c, args.run_id, check_source=True)
     require(run.record["mode"] == "live", "CPU/Mock Run cannot start a real model")
@@ -173,15 +199,33 @@ def execute(c, args):
 
 
 def dispatch(args):
+    if args.operation == "api-smoke":
+        from werewolf.tom_llm.api_smoke import preflight, prepare_smoke, readback
+
+        require(args.credentials is None, "API Smoke uses its fixed protected credential file")
+        return {"preflight": preflight, "prepare": prepare_smoke, "readback": readback}[args.smoke_action]()
     c = load_config(args.config)
     if args.operation == "metadata":
         from werewolf.tom_llm.live_runner import HttpsTransport
 
         spec = cloud_spec(c, args.run_id)
         require(spec is not None, "metadata requires a configured cloud run id")
+        require(not isinstance(spec, DeepSeekResponsesSpec),
+                "DeepSeek Responses live requests require separate authorization")
         return HttpsTransport(spec, credentials=getattr(args, "credentials", None)).metadata()
     if args.operation == "report":
         from werewolf.tom_llm.baseline_analysis import HISTORICAL_SET_ROOT, HISTORICAL_SET_SEALS, analyze_runs
+        if any(isinstance(open_cloud_spec(entry), DeepSeekResponsesSpec) for entry in c.get("cloud_runs", [])):
+            from werewolf.tom_llm.baseline_analysis import analyze_deepseek_runs
+            from werewolf.tom_llm.provider_semantics import DEEPSEEK_RESPONSES
+
+            submitted = keyed(args.sealed_run)
+            require(set(submitted) == set(DEEPSEEK_RESPONSES), "both DeepSeek Prediction Seals are required")
+            return analyze_deepseek_runs(
+                {run_root(c, run_id): seal for run_id, seal in submitted.items()}, safe_path(args.output),
+                split_path=safe_path(c["split"]), collection=safe_path(c["collection"]),
+                reference_path=safe_path(args.epoch35), reference_digest=args.epoch35_digest,
+                expected_runs={run_id: cloud_spec(c, run_id) for run_id in submitted})
         planned = c.get("report_runs", list(CONDITIONS))
         submitted = keyed(args.sealed_run)
         require(set(submitted) == set(planned), "provided seals differ from the configured report run list")

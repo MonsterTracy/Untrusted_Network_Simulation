@@ -6,6 +6,7 @@ from werewolf.tom_llm.common import observer_seat, require, require_digest
 from werewolf.tom_llm.prompt import (
     ASSETS, CONDITIONS, DISTRIBUTION_PROTOCOL, DISTRIBUTION_SYSTEM, SET_PROTOCOL, SET_SYSTEM, messages, public_history,
 )
+from werewolf.tom_llm.provider_semantics import DEEPSEEK_RESPONSES
 
 ROW_FIELDS = ("game_id", "boundary_id", "prefix_digest", "plan_digest", "observer")
 RAW_LOCAL_MODELS = {
@@ -24,13 +25,17 @@ ORIGINAL_SET_REPORT = ("raw-non-thinking", "qwen3-raw", "yi-raw", "mistral-raw",
 
 
 def public_tasks(prefixes, *, condition, history=None, protocol=None):
+    remote_protocol = DEEPSEEK_RESPONSES.get(condition)
+    if remote_protocol is not None:
+        require(protocol == remote_protocol and history == "raw", "DeepSeek condition requires its frozen Raw protocol")
     if history is None:
         require(condition in CONDITIONS or condition in RAW_LOCAL_MODELS, "unsupported Baseline condition")
         history = CONDITIONS[condition][0] if condition in CONDITIONS else "raw"
     registered = protocol in (SET_PROTOCOL, DISTRIBUTION_PROTOCOL)
     if registered:
         allowed = SET_CONDITIONS if protocol == SET_PROTOCOL else SET_REPORT_METHODS
-        require(condition in allowed and history == "raw", "prediction protocol requires a registered local Raw condition")
+        require((condition in allowed or remote_protocol == protocol) and history == "raw",
+                "prediction protocol requires a registered Raw condition")
         system = SET_SYSTEM if protocol == SET_PROTOCOL else DISTRIBUTION_SYSTEM
     else:
         system = (ASSETS / "system.txt").read_text(encoding="utf-8")
@@ -49,10 +54,13 @@ def public_tasks(prefixes, *, condition, history=None, protocol=None):
 def validate_task(task, *, cloud_condition=None):
     require(type(task) is dict, "invalid public task fields")
     fields = set(ROW_FIELDS) | {"condition", "messages"}
+    remote_protocol = DEEPSEEK_RESPONSES.get(cloud_condition)
+    require(remote_protocol is None or task.get("protocol") == remote_protocol, "DeepSeek task protocol drift")
     if "protocol" in task:
         allowed = {SET_PROTOCOL: SET_CONDITIONS, DISTRIBUTION_PROTOCOL: SET_REPORT_METHODS}
         protocol = task["protocol"]
-        require(type(protocol) is str and cloud_condition is None and task.get("condition") in allowed.get(protocol, ()),
+        require(type(protocol) is str and (protocol == remote_protocol
+                or cloud_condition is None and task.get("condition") in allowed.get(protocol, ())),
                 "invalid public prediction task protocol")
         fields.add("protocol")
     require(set(task) == fields, "invalid public task fields")

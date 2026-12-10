@@ -17,6 +17,7 @@ from werewolf.tom_llm.common import digest, require
 from werewolf.tom_llm.experiment import row_keys
 from werewolf.tom_llm.output import EPSILON, INVALID, POSITIVE, ZERO, output_counts
 from werewolf.tom_llm.prompt import DISTRIBUTION_PROTOCOL, SET_PROTOCOL
+from werewolf.tom_llm.provider_semantics import DEEPSEEK_RESPONSES
 from werewolf.tom_llm.task import SET_REPORT_METHODS
 
 BOOTSTRAP = {"replicates": 10000, "confidence": .95, "seed": 1729,
@@ -49,6 +50,12 @@ DISTRIBUTION_EVALUATION_PROTOCOL = {
     "paired": {**TEST_EVALUATION_PROTOCOL["paired"], "within_model": "distribution_minus_set"},
 }
 DISTRIBUTION_EVALUATION_DIGEST = digest(DISTRIBUTION_EVALUATION_PROTOCOL)
+DEEPSEEK_EVALUATION_PROTOCOL = {
+    **DISTRIBUTION_EVALUATION_PROTOCOL,
+    "study": "deepseek_flash_responses_same_test_population",
+    "methods": [*DISTRIBUTION_EVALUATION_PROTOCOL["methods"], *DEEPSEEK_RESPONSES],
+}
+DEEPSEEK_EVALUATION_DIGEST = digest(DEEPSEEK_EVALUATION_PROTOCOL)
 
 
 def _mix(row, probability, epsilon=EPSILON):

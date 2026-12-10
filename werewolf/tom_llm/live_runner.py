@@ -3,6 +3,8 @@
 from base64 import b64encode
 from collections import Counter
 from contextlib import contextmanager
+from decimal import Decimal
+from email.utils import parsedate_to_datetime
 import fcntl
 import http.client
 import math
@@ -16,13 +18,13 @@ from urllib.parse import urlparse
 from werewolf.artifact_io import canonical_json_bytes,canonical_jsonl_bytes,publish_artifact,verify_artifact,sha256_bytes
 from werewolf.artifact_io.canonical import _fsync_directory
 from werewolf.tom_llm.common import digest,require,strict_json
-from werewolf.tom_llm.experiment import safe_path
+from werewolf.tom_llm.experiment import API_SMOKE_SCOPE, safe_path
 from werewolf.tom_llm.multimodel import source_identity
 from werewolf.tom_llm.model_spec import input_limit, wire
-from werewolf.tom_llm.output import output_counts, parse_task_output, validate_prediction
+from werewolf.tom_llm.output import INVALID, output_counts, parse_task_output, validate_prediction
 from werewolf.tom_llm.task import ROW_FIELDS
 from werewolf.tom_llm.provider_semantics import (
-    CloudSpec, DEEPSEEK_DOCUMENTED_VERSION, NotExecuted, OutcomeUnknown, decode_response,
+    CloudSpec, DEEPSEEK_DOCUMENTED_VERSION, DeepSeekResponsesSpec, NotExecuted, OutcomeUnknown, decode_response,
 )
 
 
@@ -113,10 +115,13 @@ class HttpsTransport:
 
     def __init__(self, spec, *, credentials=None):
         require(isinstance(spec, CloudSpec), "validated cloud configuration required")
+        require(not isinstance(spec, DeepSeekResponsesSpec) or credentials is None,
+                "DeepSeek Responses credentials must come from DEEPSEEK_API_KEY")
         r = spec.record()
         self.endpoint = urlparse(r["endpoint"])
         self.timeout = r["timeout_seconds"]
         self.provider = r["provider"]
+        self.responses = isinstance(spec, DeepSeekResponsesSpec)
         self.model = r["request_model"]
         name = r["credential_env"]
         self._key = os.environ.get(name, "")
@@ -216,7 +221,9 @@ class HttpsTransport:
             connection.close()
         if receipt["http_status"] != 200:
             error_cls = OutcomeUnknown
-            if response.status in (401, 403, 429):
+            if self.responses and response.status == 429 and not receipt["credential_redacted"]:
+                error_cls = NotExecuted
+            elif response.status in (401, 403, 429):
                 try:
                     rejection = strict_json(receipt["body"])
                 except ValueError:
@@ -227,6 +234,29 @@ class HttpsTransport:
             error.evidence = receipt
             raise error
         return receipt
+
+
+def _responses_request_evidence(task, request, execution):
+    return {"task_id": digest(task), "task_identity_digest": digest([task[k] for k in ROW_FIELDS]),
+            "request_digest": digest(request), "prompt_digest": digest(request["input"]),
+            "schema_digest": digest(request["text"]["format"]["schema"]),
+            "requested_model": request["model"], "documented_model_version": execution["documented_model_version"],
+            "reasoning": request["reasoning"], "temperature": request["temperature"],
+            "max_output_tokens": request["max_output_tokens"]}
+
+
+def _retry_after_ns(receipt):
+    value = receipt.get("response_headers", {}).get("retry-after")
+    if receipt.get("http_status") != 429 or value is None:
+        return None
+    if value.isascii() and value.isdecimal() and len(value) <= 12:
+        return receipt["at_unix_ns"] + int(value) * 10**9
+    try:
+        date = parsedate_to_datetime(value)
+        require(date.tzinfo is not None, "Retry-After date has no time zone")
+        return int(date.timestamp() * 10**9)
+    except (ValueError, OverflowError):
+        raise ValueError("invalid Retry-After; review before dispatch") from None
 
 
 def prediction_row(raw, task, spec, execution, elapsed, *, receipt=None):
@@ -240,10 +270,22 @@ def prediction_row(raw, task, spec, execution, elapsed, *, receipt=None):
                 and all(type(v) is str for v in receipt["response_headers"].values()),
                 "untrusted cloud response metadata")
         reply_id, content, finish, usage, provider_response = decode_response(raw, spec, execution)
-        return {**{k: task[k] for k in ROW_FIELDS}, "task_digest": digest(task),
-                "prediction": parse_task_output(content, task, finish_reason=finish), "usage": usage,
+        prediction = parse_task_output(content, task, finish_reason=finish)
+        row = {**{k: task[k] for k in ROW_FIELDS}, "task_digest": digest(task),
+                "prediction": prediction, "usage": usage,
                 "elapsed_seconds": elapsed, "reply_id": reply_id, "provider_response": provider_response,
                 "final_text": content}
+        if isinstance(spec, DeepSeekResponsesSpec):
+            request = wire(task, spec, execution)
+            expected = request["text"]["format"]
+            echoed = provider_response["text_format"]
+            require(echoed is None or echoed.get("type") == "json_schema"
+                    and all(echoed[key] == expected[key] for key in ("schema", "name") if key in echoed),
+                    "DeepSeek Responses schema echo mismatch")
+            row.update(request_evidence=_responses_request_evidence(task, request, execution),
+                       http_status=receipt["http_status"], response_body_sha256=sha256_bytes(raw.encode("utf-8")),
+                       parse_status=prediction["status"], legal_output=prediction["status"] != INVALID)
+        return row
     body = strict_json(raw)
     require(type(body) is dict and body.get("model") == spec.record()["model"]
             and type(body.get("id")) is str and bool(body["id"])
@@ -283,12 +325,18 @@ def prediction_row(raw, task, spec, execution, elapsed, *, receipt=None):
             "elapsed_seconds": elapsed, "reply_id": body["id"]}
 
 
+def _journal_path(run):
+    directory = run.root / "journal" if run.record["scope"] == API_SMOKE_SCOPE else run.root
+    return safe_path(directory / "requests.jsonl")
+
+
 class Journal:
     """每进程只读一次历史，之后在内存维护状态；每条事件追加并 fsync。"""
     def __init__(self, run):
         self.run = run
         self.cloud = isinstance(run.spec, CloudSpec)
-        self.path = safe_path(run.root/'requests.jsonl')
+        self.responses = isinstance(run.spec, DeepSeekResponsesSpec)
+        self.path = _journal_path(run)
         self.ids = run.record['task_digests']
         self.rows = []
         self.reply_ids = set()
@@ -296,6 +344,9 @@ class Journal:
         self.received = None
         self.attempt = 0
         self.attempts = 0
+        self.logical_requests = 0
+        self.last_rejection = None
+        self.smoke_transport_failure = None
         self.outcomes = Counter()
         self.sequence = 0
         self.previous = '0'*64
@@ -322,14 +373,34 @@ class Journal:
         if kind=='dispatch':
             require(self.current in ('pending','not_executed') and event['attempt']==self.attempt+1,
                     'unknown/received/completed task cannot be dispatched again')
+            if self.run.record["scope"] == API_SMOKE_SCOPE:
+                require(self.attempt == 0, "API Smoke permits one attempt per task")
             fields = {"wire_digest", "at_unix_ns"} if self.cloud else {"wire_digest"}
+            if self.responses:
+                fields.add("request_evidence")
             require(set(payload) == fields, 'dispatch wire identity missing')
             if self.cloud:
                 limit = self.run.record["budget"]["request_limit"]
                 require(self.attempts - self.outcomes["not_executed"] < limit, "cloud request limit reached")
                 if self.first_dispatch_at_ns is None:
                     self.first_dispatch_at_ns = at
-            if replay and self.run.tasks is not None:
+            if self.responses:
+                require(self.attempts < self.run.record["budget"]["physical_attempt_limit"],
+                        "physical attempt limit reached")
+                evidence = payload["request_evidence"]
+                require(evidence.get("task_id") == event["task_id"]
+                        and evidence.get("request_digest") == payload["wire_digest"], "DeepSeek dispatch identity drift")
+                if self.run.tasks is not None:
+                    task = self.run.tasks[len(self.rows)]
+                    request = wire(task, self.run.spec, self.run.record["execution"])
+                    require(evidence == _responses_request_evidence(task, request, self.run.record["execution"]),
+                            "DeepSeek dispatch evidence drift")
+                if self.last_rejection is not None:
+                    deadline = _retry_after_ns(self.last_rejection)
+                    require(deadline is None or at >= deadline, "Retry-After has not elapsed")
+                self.logical_requests += self.attempt == 0
+                self.last_rejection = None
+            if not self.responses and replay and self.run.tasks is not None:
                 require(payload['wire_digest']==digest(wire(self.run.tasks[len(self.rows)],self.run.spec,self.run.record["execution"])),
                         'dispatched wire differs from task/model')
             self.current = 'dispatched';self.attempt = event['attempt'];self.attempts += 1
@@ -338,6 +409,15 @@ class Journal:
             if kind in ('not_executed','unknown'):
                 require(self.current=='dispatched' and type(payload.get('error')) is str,'failure state drift')
                 self.current = kind;self.outcomes[kind] += 1
+                if self.run.record["scope"] == API_SMOKE_SCOPE:
+                    self.smoke_transport_failure = {k: payload.get(k) for k in
+                                                    ("http_status", "body_incomplete", "credential_redacted")}
+                if self.responses and kind == 'not_executed':
+                    self.last_rejection = payload
+                    outcome = "rate_limited" if payload.get("http_status") == 429 else "before_send"
+                    if "http_status" in payload and outcome != "rate_limited":
+                        outcome = "http_rejected"
+                    self.outcomes[outcome] += 1
             elif kind=='received':
                 require(self.current=='dispatched' and type(payload.get('body')) is str
                         and type(payload.get('elapsed_seconds')) in (int,float)
@@ -396,6 +476,15 @@ class Journal:
             summary.update(first_dispatch_unix_ns=start, last_event_unix_ns=end,
                            wall_seconds=(end - start) / 1e9 if start is not None and end >= start else None,
                            usage_reported_requests=len(self.rows), known_billed_requests=None)
+        if self.responses:
+            costs = [r["provider_response"]["estimated_cost_usd"] for r in self.rows
+                     if r["provider_response"]["estimated_cost_usd"] is not None]
+            summary.update(logical_requests=self.logical_requests, physical_attempts=self.attempts,
+                           physical_dispatches_or_unknown=self.attempts - self.outcomes["before_send"],
+                           usage_reported_requests=sum(bool(row["usage"]) for row in self.rows),
+                           cost_estimated_requests=len(costs),
+                           estimated_cost_usd={tier: str(sum(Decimal(c[tier]) for c in costs))
+                                               for tier in costs[0]} if costs else None)
         return summary
 
 
@@ -427,9 +516,13 @@ def recover_received(run, journal):
         journal.append('completed',row)
 
 
-def run_model(run, transport, *, resume=False, journal=None, after_received=None, after_completed=None):
+def run_model(run, transport, *, resume=False, journal=None, after_received=None, after_completed=None,
+              before_dispatch=None):
     """统一执行；恢复已收到的响应时只重解析，不重新发送。"""
     require(run.tasks is not None,'loaded public tasks required')
+    if run.record["scope"] == API_SMOKE_SCOPE:
+        require(run.record["mode"] == "mock" and not isinstance(transport, HttpsTransport)
+                and callable(before_dispatch), "API Smoke real dispatch requires separate authorization")
     journal = journal if journal is not None else Journal(run)
     require(resume or journal.sequence==0,'existing requests require explicit --resume')
     require(not journal.summary()['blocked'],'unknown result; no automatic resend')
@@ -439,14 +532,20 @@ def run_model(run, transport, *, resume=False, journal=None, after_received=None
             received = journal.received
         else:
             request = wire(task,run.spec,run.record['execution'])
-            journal.append('dispatch',{'wire_digest':digest(request)})
+            dispatch = {'wire_digest':digest(request)}
+            if isinstance(run.spec, DeepSeekResponsesSpec):
+                dispatch["request_evidence"] = _responses_request_evidence(task, request, run.record["execution"])
+            if before_dispatch is not None:
+                before_dispatch()
+            journal.append('dispatch', dispatch)
             start = time.perf_counter()
             cloud = isinstance(run.spec, CloudSpec)
             try:
                 request_id = f"{task_id}-{journal.attempt}" if cloud else task_id
                 raw = transport.send(request, request_id)
             except NotExecuted as error:
-                evidence = {"error": str(error)}
+                evidence = {"error": "DeepSeek request rejected or failed before send"
+                            if isinstance(run.spec, DeepSeekResponsesSpec) else str(error)}
                 if cloud:
                     evidence.update(getattr(error, "evidence", {}), elapsed_seconds=time.perf_counter() - start)
                 journal.append('not_executed', evidence)
@@ -498,7 +597,7 @@ def read_predictions(run, expected=None):
             and m['run_digest']==run.artifact.manifest_digest and m['model']==run.key
             and m['mode']==run.record['mode'] and m['scope']==run.record['scope'] and set(m['file_table'])=={'predictions.jsonl'},
             'prediction seal identity drift')
-    require(m['journal_sha256']==sha256_bytes(safe_path(run.root/'requests.jsonl').read_bytes()),'sealed journal changed')
+    require(m['journal_sha256']==sha256_bytes(_journal_path(run).read_bytes()),'sealed journal changed')
     journal = Journal(run)
     rows = [strict_json(line) for line in (seal.path/'predictions.jsonl').read_bytes().splitlines()]
     require(digest(rows)==m['rows_digest'] and [r['task_digest'] for r in rows]==run.record['task_digests'],
