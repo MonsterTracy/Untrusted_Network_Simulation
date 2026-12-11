@@ -1,12 +1,14 @@
 """用合成 PRE 和 HTTP 回包核验 DeepSeek Responses，测试不访问真实 API。"""
 
+from dataclasses import replace
+from decimal import Decimal
 import json
 from types import SimpleNamespace
 
 import pytest
 
 from werewolf.artifact_io import canonical_json_bytes
-from werewolf.tom_llm import experiment, live_runner, operations, selection
+from werewolf.tom_llm import api_smoke, experiment, live_runner, operations, selection
 from werewolf.tom_llm.common import digest, strict_json
 from werewolf.tom_llm.live_runner import HttpsTransport, Journal, NotExecuted, OutcomeUnknown, prediction_row
 from werewolf.tom_llm.model_spec import wire
@@ -349,5 +351,88 @@ def test_configuration_routes_both_protocols_and_blocks_live(tmp_path, make_resp
     assert operations.configured_run(validated, SET).record == run.record
     assert operations.cloud_spec(validated, DISTRIBUTION).protocol == DISTRIBUTION_PROTOCOL
     monkeypatch.setattr(operations, "sys", SimpleNamespace(platform="linux"))
-    with pytest.raises(ValueError, match="separate JSON Schema qualification"):
+    with pytest.raises(ValueError, match="explicit positive --max-fee-usd"):
         operations.execute(validated, SimpleNamespace(execute_live=True, run_id=SET))
+    def reject(_):
+        raise ValueError("separate JSON Schema qualification")
+    monkeypatch.setattr(api_smoke, "verify_formal_qualification", reject)
+    with pytest.raises(ValueError, match="separate JSON Schema qualification"):
+        operations.execute(validated, SimpleNamespace(execute_live=True, run_id=SET, max_fee_usd="1"))
+    assert Journal(run).attempts == 0
+
+
+@pytest.mark.parametrize("name", RUN_IDS)
+def test_qualified_execution_uses_public_test_scope_and_frozen_protocol(name, make_responses_run, development,
+                                                                tmp_path, monkeypatch):
+    run = make_responses_run[0](name)
+    run = replace(run, record={**run.record, "mode": "live"})
+    cfg = {"output_root": tmp_path, "scope": experiment.TEST_SCOPE, "cloud_runs": [run.spec.record()],
+           "split": development.kwargs["split_path"], "collection": development.collection,
+           "checkpoint": tmp_path / "must-not-open"}
+    monkeypatch.setattr(operations, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(operations, "configured_run", lambda *a, **kw: run)
+    verified = []
+    monkeypatch.setattr(api_smoke, "verify_formal_qualification", verified.append)
+    transport = MockResponses(content='{"invalid": true}')
+    send = transport.send
+    def receive(request, request_id):
+        raw = send(request, request_id)
+        if len(transport.calls) == 1:
+            body = strict_json(raw["body"])
+            body.update(status="incomplete", incomplete_details={"reason": "max_output_tokens"})
+            return receipt(body)
+        return raw
+    transport.send = receive
+    monkeypatch.setattr(api_smoke, "_credential_transports", lambda p, specs: ({name: transport}, {}))
+
+    seal = operations.execute(cfg, SimpleNamespace(execute_live=True, run_id=name, max_fee_usd="1", resume=False))
+    journal = Journal(run)
+    assert verified == [run.spec]
+    assert len(transport.calls) == len(run.tasks) == len(journal.rows)
+    assert all(row["parse_status"] == INVALID for row in journal.rows)
+    assert journal.rows[0]["prediction"]["failure_type"] == "length"
+    assert seal.manifest["scope"] == experiment.TEST_SCOPE
+
+
+def test_formal_fee_guard_reserves_for_new_and_unmetered_requests():
+    reserve = api_smoke._peak_cost(api_smoke.CONTEXT_LENGTH, api_smoke.MAX_OUTPUT)
+    journal = SimpleNamespace(rows=[])
+    before = api_smoke.formal_fee_guard(journal, reserve + Decimal("0.0001"))
+    before()
+    journal.rows.append({"usage": {"input_tokens": 100, "output_tokens": 20}})
+    before()
+    before()
+    journal.rows.append({"usage": {}})
+    with pytest.raises(ValueError, match="insufficient peak reserve"):
+        before()
+
+
+@pytest.mark.parametrize("fault", [None, "schema", "thinking", "source", "seal"])
+def test_formal_qualification_binds_seal_and_response_evidence(fault, monkeypatch):
+    spec = api_smoke._specs()["set"]
+    contract, seal = api_smoke.QUALIFIED_SMOKE["set"]
+    historical = {"source_revision": api_smoke.QUALIFIED_SMOKE_SOURCE}
+    row = {"legal_output": True, "http_status": 200, "provider_response": {
+        "status": "completed", "reasoning": {"effort": "none"},
+        "reasoning_tokens": 1 if fault == "thinking" else 0,
+        "text_format": {"type": "json_object" if fault == "schema" else "json_schema"},
+    }}
+    run = SimpleNamespace(artifact=SimpleNamespace(manifest_digest=contract), spec=spec,
+                          record={"mode": "live", "source": {} if fault == "source" else historical})
+    def open_smoke(path, **options):
+        assert path == api_smoke.SMOKE_ROOT / "set"
+        assert options == dict(protocol=spec.protocol, api_smoke=True, check_source=False)
+        return run
+    def read(current, expected):
+        assert current is run and expected == seal
+        if fault == "seal":
+            raise ValueError("prediction seal identity drift")
+        return None, [row] * 7
+    monkeypatch.setattr(api_smoke, "open_run", open_smoke)
+    monkeypatch.setattr(api_smoke, "committed_source", lambda sha: historical)
+    monkeypatch.setattr(api_smoke, "read_predictions", read)
+    if fault:
+        with pytest.raises(ValueError, match="qualification|seal identity drift"):
+            api_smoke.verify_formal_qualification(spec)
+    else:
+        api_smoke.verify_formal_qualification(spec)

@@ -529,8 +529,9 @@ def test_real_contract_and_independent_test_live_gates_are_separate(credentials,
         operations.dispatch(SimpleNamespace(operation="api-smoke", smoke_action="run", credentials=None,
                                             execute_live=False, resume=False))
     monkeypatch.setattr(operations, "sys", SimpleNamespace(platform="linux"))
-    with pytest.raises(ValueError, match="separate JSON Schema qualification"):
-        operations.execute({"cloud_runs": [spec.record()]}, SimpleNamespace(execute_live=True, run_id=spec.key))
+    with pytest.raises(ValueError, match="JSON Schema qualification identity drift"):
+        operations.execute({"cloud_runs": [spec.record()]},
+                           SimpleNamespace(execute_live=True, run_id=spec.key, max_fee_usd="1"))
     assert all(live_runner.Journal(run).attempts == 0 for run in runs.values())
 
 

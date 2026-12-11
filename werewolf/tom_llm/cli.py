@@ -23,6 +23,7 @@ def register(commands):
             p.add_argument("--execute-live", action="store_true")
         if name == "run":
             p.add_argument("--resume", action="store_true")
+            p.add_argument("--max-fee-usd", help="DeepSeek Responses 正式运行的已批准费用硬上限")
     p = sub.add_parser("predict-epoch35", help="封存固定 Development 人口的 Epoch 35 公开预测")
     p.add_argument("--temporal", required=True)
     p.add_argument("--device", default="cpu", choices=("cpu", "cuda"))

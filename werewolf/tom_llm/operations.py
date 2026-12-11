@@ -140,12 +140,22 @@ def prepare(c, args):
 def execute(c, args):
     from werewolf.tom_llm.live_runner import HttpsTransport, Journal,run_lock,run_model,recover_received,read_predictions
     require(args.execute_live and sys.platform=='linux','explicit --execute-live on Ubuntu required')
-    require(not isinstance(cloud_spec(c, args.run_id), DeepSeekResponsesSpec),
-            "DeepSeek Responses live execution requires separate JSON Schema qualification")
+    cloud = cloud_spec(c, args.run_id)
+    responses = isinstance(cloud, DeepSeekResponsesSpec)
+    fee_option = getattr(args, "max_fee_usd", None)
+    if responses:
+        from werewolf.tom_llm.api_smoke import (
+            CREDENTIALS, _credential_transports, formal_fee_guard, formal_fee_limit, verify_formal_qualification,
+        )
+
+        require(getattr(args, "credentials", None) is None, "DeepSeek Responses uses its fixed protected credential file")
+        limit = formal_fee_limit(fee_option)
+        verify_formal_qualification(cloud)
+    else:
+        require(fee_option is None, "--max-fee-usd is specific to DeepSeek Responses")
     root = run_root(c, args.run_id)
     run = configured_run(c, args.run_id, check_source=True)
     require(run.record["mode"] == "live", "CPU/Mock Run cannot start a real model")
-    cloud = cloud_spec(c, args.run_id)
     require(cloud == run.spec if isinstance(run.spec, CloudSpec) else cloud is None,
             "Run provider differs from current configuration")
     with run_lock(root):
@@ -163,14 +173,22 @@ def execute(c, args):
             from werewolf.tom_llm.selection import open_selection
             from werewolf.tom_llm.task import public_tasks
 
-            split, selection = open_selection(safe_path(c["split"]), checkpoint=safe_path(c["checkpoint"]))
+            if responses:
+                split, selection = open_selection(safe_path(c["split"]), scope=TEST_SCOPE)
+            else:
+                split, selection = open_selection(safe_path(c["split"]), checkpoint=safe_path(c["checkpoint"]))
             expected = [task for _, prefixes in public_games(split, safe_path(c["collection"]), selection)
-                        for task in public_tasks(prefixes, condition=cloud.key, history=cloud.record()["history"])]
+                        for task in public_tasks(prefixes, condition=cloud.key, history=cloud.record()["history"],
+                                                 protocol=run.protocol if responses else None)]
             if run.record["scope"] == "smoke":
                 smoke_keys = {(t["game_id"], t["boundary_id"], t["observer"]) for t in run.tasks}
                 expected = [t for t in expected if (t["game_id"], t["boundary_id"], t["observer"]) in smoke_keys]
             require(selection == run.record["selection"] and expected == run.tasks,
                     "cloud tasks differ from the authorized public population")
+            if responses:
+                transports, _ = _credential_transports(CREDENTIALS, {cloud.key: cloud})
+                return run_model(run, transports[cloud.key], resume=args.resume, journal=journal,
+                                 before_dispatch=formal_fee_guard(journal, limit))
             return run_model(run, HttpsTransport(run.spec, credentials=getattr(args, "credentials", None)),
                              resume=args.resume, journal=journal)
         from werewolf.tom_llm.service_manager import Service

@@ -1,6 +1,6 @@
 """隔离 DeepSeek 合成 Smoke、进程级凭证和共享预算。"""
 
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import os
 from pathlib import Path
 import re
@@ -19,7 +19,7 @@ from werewolf.tom_llm.common import digest, require, strict_json
 from werewolf.tom_llm.experiment import API_SMOKE_SCOPE, Run, open_run, row_keys, safe_path
 from werewolf.tom_llm.live_runner import HttpsTransport, Journal, read_predictions, recover_received, run_lock, run_model
 from werewolf.tom_llm.model_spec import wire
-from werewolf.tom_llm.multimodel import source_identity
+from werewolf.tom_llm.multimodel import committed_source, source_identity
 from werewolf.tom_llm.provider_semantics import DEEPSEEK_PRICES, DeepSeekResponsesSpec
 from werewolf.tom_llm.task import public_tasks
 
@@ -27,6 +27,13 @@ SMOKE_ROOT = Path("/data/yuxiao/TomBaseline-data/experiments/deepseek-flash-api-
 CREDENTIALS = Path("/data/yuxiao/TomBaseline-data/credentials/providers.env")
 CREDENTIAL_ENV = "DEEPSEEK_API_KEY"
 CONDITIONS = {"set": "deepseek-flash-set-nt", "distribution": "deepseek-flash-distribution-nt"}
+QUALIFIED_SMOKE_SOURCE = "2c08d25d78337dc58e68614160e31727a7d79e7a"
+QUALIFIED_SMOKE = {
+    "set": ("7515587ae7979401061740b87d4cd4c48ae5bcc3aa784b7fdc233b803863b807",
+            "61c13e331e8b5cffda33ee000d5a81dc0ba6c00c7fb73721e97e773fb50a9950"),
+    "distribution": ("a165f04403a0ea3a7647086abf49c012c2251ca351c8ed780abaedb8da4ec675",
+                     "c4d4000dc48fe6ce3a11c54d17d6c7ba3a4567188105db79694cc78cbb14790a"),
+}
 ATTEMPTS = len(PLAYER_IDS)
 MAX_OUTPUT = 512
 CONTEXT_LENGTH = 1_000_000
@@ -79,7 +86,7 @@ def _credential_transports(path, specs):
     try:
         os.environ[CREDENTIAL_ENV] = _read_key(path)
         transports = {arm: HttpsTransport(spec) for arm, spec in specs.items()}
-        require(bool(os.environ.get(CREDENTIAL_ENV)) and len(transports) == len(CONDITIONS),
+        require(bool(os.environ.get(CREDENTIAL_ENV)) and len(transports) == len(specs),
                 "API Smoke credential injection failed")
     finally:
         if previous is None:
@@ -239,6 +246,52 @@ def _check_observed_fees(journals, *, reserve=Decimal(0)):
                else _peak_cost(CONTEXT_LENGTH, MAX_OUTPUT) for row in rows)
     require(cost + reserve <= FEE_LIMIT, "API Smoke shared fee limit: insufficient peak reserve")
     return str(cost)
+
+
+def verify_formal_qualification(spec):
+    """回读对应实测 Seal，用现行构造器重验七席 Prompt、Schema 与 Wire。"""
+    arm = next((name for name, run_id in CONDITIONS.items() if run_id == spec.key), None)
+    require(arm in QUALIFIED_SMOKE, "DeepSeek Responses requires separate JSON Schema qualification")
+    contract_digest, seal_digest = QUALIFIED_SMOKE[arm]
+    run = open_run(SMOKE_ROOT / arm, protocol=spec.protocol, api_smoke=True, check_source=False)
+    require(run.artifact.manifest_digest == contract_digest and run.record["mode"] == "live"
+            and run.record["source"] == committed_source(QUALIFIED_SMOKE_SOURCE)
+            and run.spec == spec, "DeepSeek Responses JSON Schema qualification identity drift")
+    _, rows = read_predictions(run, seal_digest)
+    require(len(rows) == ATTEMPTS and all(
+        row["legal_output"] and row["http_status"] == 200
+        and row["provider_response"]["status"] == "completed"
+        and row["provider_response"]["reasoning"]["effort"] == "none"
+        and row["provider_response"]["reasoning_tokens"] == 0
+        and (row["provider_response"]["text_format"] or {}).get("type") == "json_schema"
+        for row in rows), "DeepSeek Responses JSON Schema qualification evidence incomplete")
+
+
+def formal_fee_limit(value):
+    try:
+        limit = Decimal(value) if isinstance(value, str) else Decimal(0)
+    except InvalidOperation:
+        limit = Decimal(0)
+    require(limit.is_finite() and limit > 0,
+            "DeepSeek Responses requires an explicit positive --max-fee-usd")
+    return limit
+
+
+def formal_fee_guard(journal, limit):
+    """按峰时记账，派发前为尚无用量的新请求预留最大上下文费用。"""
+    reserve = _peak_cost(CONTEXT_LENGTH, MAX_OUTPUT)
+    seen, cost = 0, Decimal(0)
+
+    def before_dispatch():
+        nonlocal seen, cost
+        for row in journal.rows[seen:]:
+            usage = row["usage"]
+            cost += (_peak_cost(usage["input_tokens"], usage["output_tokens"],
+                                usage.get("cached_input_tokens", 0)) if usage else reserve)
+        seen = len(journal.rows)
+        require(cost + reserve <= limit, "DeepSeek Responses fee limit: insufficient peak reserve")
+
+    return before_dispatch
 
 
 def readback(root=None):
