@@ -1,49 +1,66 @@
-from types import SimpleNamespace as NS
+"""在现存实现上复核 D2a 诊断的不变量。"""
 
 import pytest
 
-from scripts.diagnose_observer_dtrs_dataset import (
-    describe, game_partition, historical_rng_seed, weighted_quantile,
-)
+from werewolf.observer_dtrs.d2_protocol import frozen_protocol
+from werewolf.observer_dtrs.estimation import TrainingRow, cell_stats, train_edges
+from werewolf.observer_dtrs.features import ObserverFeatures
+from werewolf.observer_dtrs.splits import game_partition
+from werewolf.tom import backbone_execution
 
 
-def row(game, y, r=.3):
-    return NS(legal=NS(context=NS(game_id=game), features=NS(r=r)),
-              supervision=NS(event_label_y=y, raw_suspicion_support=("player1",)))
+def row(game, y, *, sample_id=None, r=.3):
+    features = ObserverFeatures(s=r / 2, m=r / 2, r=r, dW=0, phase="discussion", nW=2)
+    return TrainingRow(sample_id or game, game, features, y)
 
 
 def test_record_and_game_equal_are_different_targets():
-    rows = [row("large", 1) for _ in range(9)] + [row("small", 0)]
-    result = describe(rows, {"large": 9, "small": 1})
-    assert result["record_prevalence"] == .9
-    assert result["game_weighted_conditional_prevalence"] == pytest.approx(.5)
-    assert result["effective_games_kish"] == pytest.approx(2)
-    # A subgroup keeps FULL game sizes, not subgroup counts per game.
-    sub = describe([rows[0], rows[-1]], {"large": 9, "small": 1})
-    assert sub["game_weighted_conditional_prevalence"] == pytest.approx(.1)
+    rows = [row("large", 1, sample_id=f"large-{i}") for i in range(9)] + [row("small", 0)]
+    record = cell_stats(rows, dict.fromkeys((r.sample_id for r in rows), 1))
+    weights = {r.sample_id: 1 / 9 if r.game_id == "large" else 1 for r in rows}
+    game = cell_stats(rows, weights)
+    assert record.positive_mass / record.mass == pytest.approx(.9)
+    assert game.positive_mass / game.mass == pytest.approx(.5)
+    assert game.kish_games == pytest.approx(2)
+    # 子组继续使用整局权重，不按子组内的记录数重新加权。
+    sub = cell_stats([rows[0], rows[-1]], weights)
+    assert sub.positive_mass / sub.mass == pytest.approx(.1)
 
 
 def test_weighted_quantile_is_left_inverse_and_tie_stable():
-    assert weighted_quantile([.2, .2, .8], [1, 1, 2], .5) == .2
-    assert weighted_quantile([.2, .2, .8], [1, 1, 2], .75) == .8
-    assert weighted_quantile([], [], .5) is None
+    histogram = frozen_protocol().record["histogram"]
+    rows = [row(f"g-{i}", 0, r=.2 if i < 10 else .5 if i < 20 else .8) for i in range(40)]
+    mass = {.2: 2, .5: 1, .8: .5}
+    weights = {r.sample_id: mass[r.features.r] for r in rows}
+    uniform = dict.fromkeys(weights, 1)
+    assert train_edges(rows, uniform, 2, histogram) == (.5,)
+    assert train_edges(rows, weights, 2, histogram) == (.2,)
+    assert train_edges(rows[::-1], weights, 4, histogram) == (.2, .5)
+    assert train_edges([], {}, 2, histogram) == ()
 
 
 def test_hash_preview_is_order_independent_balanced_and_parent_specific():
     games = [f"g-{i}" for i in range(300)]
-    args = dict(tom_fold=2, folds=5)
-    first = game_partition(games, **args)
-    assert first == game_partition(reversed(games), **args)
-    assert [sum(x == j for x in first.values()) for j in range(5)] == [60] * 5
-    assert game_partition(games, **args, parent_outer=1) != first
+    args = dict(protocol=frozen_protocol(), tom_fold=2)
+    outer = game_partition(games, folds=5, **args)
+    assert outer == game_partition(reversed(games), folds=5, **args)
+    assert [sum(x == j for x in outer.values()) for j in range(5)] == [60] * 5
+    inner = game_partition(games, folds=3, parent_outer=0, **args)
+    assert inner != game_partition(games, folds=3, parent_outer=1, **args)
 
 
-def test_historical_provenance_field_is_a_numeric_rng_input():
+def test_historical_provenance_field_is_a_numeric_rng_input(monkeypatch):
+    observed = []
+    monkeypatch.setattr(backbone_execution.random, "seed", observed.append)
+    monkeypatch.setattr(backbone_execution.np.random, "seed", lambda _: None)
+    monkeypatch.setattr(backbone_execution.torch, "manual_seed", lambda _: None)
+    monkeypatch.setattr(backbone_execution.torch.cuda, "is_available", lambda: False)
     binding = {"architecture": "qwen3", "fold": 0,
                "protocol_seed": 8223107198166168390,
                "study": "f4ff88373da25caf21e8bc608fd049eba8cc378e886fb28a0ef0646d1a21907a",
                "version": "backbone_training_rng_v1"}
-    assert historical_rng_seed(binding) == 3981651915
-    assert historical_rng_seed(binding) == historical_rng_seed(dict(reversed(list(binding.items()))))
-    # Hypothetical metadata substitution only; no claim about changed weights/scores.
-    assert historical_rng_seed(binding) != historical_rng_seed({**binding, "study": "0" * 64})
+    backbone_execution._reset_rng({"training_rng": binding})
+    backbone_execution._reset_rng({"training_rng": dict(reversed(list(binding.items())))})
+    backbone_execution._reset_rng({"training_rng": {**binding, "study": "0" * 64}})
+    assert observed[:2] == [3981651915, 3981651915]
+    assert len(observed) == 3 and observed[2] != observed[0]

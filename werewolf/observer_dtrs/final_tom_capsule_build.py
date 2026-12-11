@@ -13,7 +13,7 @@ from werewolf.artifact_io import canonical_json_bytes, publish_artifact, read_ar
 from werewolf.observer_dtrs import final_tom_audit as audit
 from werewolf.observer_dtrs.final_tom_capsule import (
     TYPE, VERSION, ROOT, TEMPORAL_FILES, digest, sha, require, public_contract,
-    loader_source, source_observation, runtime_identity, validate_origin,
+    source_observation, runtime_identity, validate_origin,
 )
 from werewolf.observer_dtrs.final_tom_graph import InferenceGraph, graph_identity
 from werewolf.artifact_io.tensor_state import decode_tensor_container
@@ -28,18 +28,36 @@ REUSED_AUDIT_READERS = (
     'configs/paper/tom-backbone-study-v1.json',
 )
 
-# 仅接受已核对的等价重构；每项同时绑定审计旧字节与当前新字节。
+# 每条边绑定一次已核对的重构，按登记顺序衔接历史审计和编译源码。
+CANONICAL_READER = 'werewolf/artifact_io/canonical.py'
 READER_REFACTOR_SHA256 = {
-    'werewolf/artifact_io/canonical.py': (
-        '5063a6f47906fa7beb3183abc8d85faaa277d42173402e472d05d879b9a0f3f6',
-        'a1ac5a7a755f93d832be6df1d11d3c25e9073b6d6d48606a13676c900245ecd8'),
+    CANONICAL_READER: (
+        ('5063a6f47906fa7beb3183abc8d85faaa277d42173402e472d05d879b9a0f3f6',
+         'a1ac5a7a755f93d832be6df1d11d3c25e9073b6d6d48606a13676c900245ecd8'),
+        ('a1ac5a7a755f93d832be6df1d11d3c25e9073b6d6d48606a13676c900245ecd8',
+         '34b4ff04764b6e8b0c33019a239fcb9d44681653fc12babea304d4debb225b24'),
+    ),
     'werewolf/canonical_collection/pre.py': (
-        '36c9e0330a6507acea9149af15eb09627720e63ac863af6d19dee48338446812',
-        '51474cd2deeb9ba58653ab074f2bda0f5002e96bdc0953457cbd62d13cf7a498'),
+        ('36c9e0330a6507acea9149af15eb09627720e63ac863af6d19dee48338446812',
+         '51474cd2deeb9ba58653ab074f2bda0f5002e96bdc0953457cbd62d13cf7a498'),),
     'werewolf/structured_history.py': (
-        '6c102b1834eac70d649f6bc55a5749c724ad433b98153afd4e777d677cba5777',
-        'ab2be9ba4547aebd9bf261091397df567a99c41fb55c57796b53fd0d09fe3409'),
+        ('6c102b1834eac70d649f6bc55a5749c724ad433b98153afd4e777d677cba5777',
+         'ab2be9ba4547aebd9bf261091397df567a99c41fb55c57796b53fd0d09fe3409'),),
 }
+ADDITIONAL_READER_SHA256 = {
+    'werewolf/artifact_io/strict_json.py': '85d050ec517c27e127612bc1e1df37ed28e71298eb0a1aba0f15ac604944b25a',
+}
+
+
+def _reviewed_reader_bytes(name, audited, actual):
+    if audited == actual:
+        return True
+    for previous, reviewed in READER_REFACTOR_SHA256.get(name, ()):
+        if audited == previous:
+            audited = reviewed
+            if audited == actual:
+                return True
+    return False
 
 
 def _audit_packet(path, expected_raw_sha256, pins, *, controlled):
@@ -106,10 +124,17 @@ def compile_capsule(fit_path, destination, *, audit_path, expected_audit_raw_sha
     if _pins is None:
         readers = c['reader_sources']['sha256']
         require(set(readers) == set(REUSED_AUDIT_READERS)
-                and all(readers[n] == actual_readers[n]
-                        or READER_REFACTOR_SHA256.get(n) == (readers[n], actual_readers[n])
-                        for n in REUSED_AUDIT_READERS),
+                and all(_reviewed_reader_bytes(n, readers[n], actual_readers[n]) for n in REUSED_AUDIT_READERS),
                 'reused historical readers differ from audited bytes')
+    require(actual_readers[CANONICAL_READER] == READER_REFACTOR_SHA256[CANONICAL_READER][-1][1],
+            'current canonical reader differs from approved bytes')
+    additional_readers = {}
+    for name, expected in ADDITIONAL_READER_SHA256.items():
+        path = ROOT / name
+        require(path.is_file() and path.resolve() == path, 'additional reader source path mismatch')
+        actual = sha256_bytes(path.read_bytes())
+        require(actual == expected, 'additional reader bytes differ from approved bytes')
+        additional_readers[name] = actual
     fit = audit._envelope(fit_path, 'qwen3_all_development_final', audit.FIT_VERSION,
                           'qwen3_final_manifest.json')
     m, p = fit.manifest, fit.manifest['protocol_inputs']
@@ -148,9 +173,14 @@ def compile_capsule(fit_path, destination, *, audit_path, expected_audit_raw_sha
         'full_semantic_recovery': 'NOT_RUN', 'inference_qualification': 'NOT_RUN'}
     scope = 'CONTROLLED_FIXTURE' if _pins is not None else 'PINNED_FINAL_INFERENCE_UNQUALIFIED'
     validate_origin(origin, scope)
+    compiler_source = source_observation()
+    loader = compiler_source['loader']
+    require(all(loader['file_sha256'].get(name) == expected for name, expected in
+                {**additional_readers, CANONICAL_READER: actual_readers[CANONICAL_READER]}.items()),
+            'loader bytes differ from approved reader bytes')
     spec = {'graph': graph_identity(), 'public_contract': public_contract(), 'model_container': container,
             'temporal_digest': temporal_artifact.manifest_digest, 'temporal_parent_protocol': m['protocol_digest'],
-            'loader_source': loader_source()}
+            'loader_source': loader}
     files = {'model.bin': payload, 'inference.json': canonical_json_bytes(spec)}
     files.update({'temporal/' + n: (temporal_artifact.path / n).read_bytes() for n in TEMPORAL_FILES})
     require(sha256_bytes(files['temporal/phase_codebook.manifest.json'])
@@ -164,10 +194,11 @@ def compile_capsule(fit_path, destination, *, audit_path, expected_audit_raw_sha
         again = audit._envelope(a.path, a.manifest['artifact_type'], a.manifest['schema_version'], a.manifest_name)
         require(again.manifest_digest == a.manifest_digest, 'source manifest changed during compilation')
     require(_destination(output, fit.path, runs) == output, 'output path changed')
-    compiler = {'source': source_observation(), 'runtime': runtime_identity(torch.device('cpu')),
+    compiler = {'source': compiler_source, 'runtime': runtime_identity(torch.device('cpu')),
                 'module_raw_sha256': sha256_bytes(Path(__file__).read_bytes()),
                 'audit_reader_raw_sha256': sha256_bytes(Path(audit.__file__).read_bytes()),
                 'reader_sources_sha256': actual_readers,
+                'additional_reader_sources_sha256': additional_readers,
                 'forward': 'NOT_RUN', 'scope': 'INFERENCE_ONLY_EXPORT_NOT_QUALIFICATION'}
     return publish_artifact(output, manifest_fields={
         'artifact_type': TYPE, 'schema_version': VERSION, 'scope': scope,

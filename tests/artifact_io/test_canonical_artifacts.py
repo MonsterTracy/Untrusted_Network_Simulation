@@ -1,6 +1,8 @@
+import ast
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 
 import numpy as np
 import pytest
@@ -17,12 +19,54 @@ from werewolf.artifact_io import (
     verify_tensor_state,
 )
 from werewolf.artifact_io.canonical import require_sha256
+from werewolf.artifact_io.strict_json import strict_json
 from werewolf.canonical_collection import (
     attempt_ledger,
     failure_evidence,
     pre,
     trajectory_evidence,
 )
+
+
+@pytest.mark.parametrize('raw', [b'{"a":1,"a":2}', b'{"x":{"a":1,"\\u0061":2}}',
+                                b'[NaN]', b'[Infinity]', b'[-Infinity]'])
+def test_strict_json_rejects_duplicate_keys_and_nonstandard_constants(raw):
+    with pytest.raises(ValueError, match='duplicate JSON object key|non-finite JSON constant'):
+        strict_json(raw)
+
+
+def test_canonical_reader_parser_matches_both_reviewed_source_versions():
+    from werewolf.artifact_io import canonical
+
+    root = Path(canonical.__file__).resolve().parents[2]
+    parsers = [canonical._load_canonical_json]
+    names = {'_json_value', 'canonical_json_bytes', '_reject_json_constant',
+             '_reject_duplicate_keys', '_load_canonical_json'}
+    for revision, expected in (
+            ('f199a9e6c64168a412de91ff8ca04d0c795c57e2',
+             '5063a6f47906fa7beb3183abc8d85faaa277d42173402e472d05d879b9a0f3f6'),
+            ('9168329c29d551bc81333156e064e60b64834182',
+             'a1ac5a7a755f93d832be6df1d11d3c25e9073b6d6d48606a13676c900245ecd8')):
+        source = subprocess.check_output(['git', '-C', str(root), 'show',
+                                          f'{revision}:werewolf/artifact_io/canonical.py'])
+        assert hashlib.sha256(source).hexdigest() == expected
+        # 只执行已锚定版本的纯解析和编码函数，避免导入历史运行环境。
+        body = [node for node in ast.parse(source).body if getattr(node, 'name', None) in names]
+        namespace = vars(canonical).copy()
+        exec(compile(ast.Module(body=body, type_ignores=[]), revision, 'exec'), namespace)
+        parsers.append(namespace['_load_canonical_json'])
+
+    assert [parse('{"a":[1,true,null],"中文":2}'.encode()) for parse in parsers] == [
+        {'a': [1, True, None], '中文': 2}] * 3
+    cases = (b'{"a":1,"a":2}', b'{"x":{"a":1,"\\u0061":2}}', b'[NaN]', b'[Infinity]',
+             b'[-Infinity]', b'[1e999]', b'{"a": 1}', b'{"b":2,"a":1}', b'{', b'\xff')
+    for raw in cases:
+        failures = []
+        for parse in parsers:
+            with pytest.raises(ValueError) as failure:
+                parse(raw)
+            failures.append((type(failure.value), str(failure.value)))
+        assert failures[0] == failures[1] == failures[2], raw
 
 
 ARTIFACT_TYPE = "artifact_fixture"

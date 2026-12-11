@@ -351,3 +351,40 @@ def test_capsule_accepts_only_the_verified_snapshot_as_alternate_service_root(qu
     assert _qualified_capsule(*args, execution_root=source.path / 'sources') == report
     with pytest.raises(ValueError, match='snapshot service root'):
         _qualified_capsule(*args, execution_root=tmp_path)
+
+
+def test_client_accepts_historical_loader_only_with_its_frozen_snapshot(qualified_metadata, tmp_path):
+    import subprocess
+
+    from tests.observer_dtrs.test_final_tom_capsule import republish
+    from werewolf.artifact_io import canonical_json_bytes, publish_artifact, sha256_bytes
+    from werewolf.observer_dtrs.final_tom_client import _qualified_capsule
+    from werewolf.observer_dtrs.final_tom_wire import ROOT, digest, service_source
+    from werewolf.observer_dtrs.qual_sources import VERSION
+
+    _, artifact, _, original, reference, manifest = qualified_metadata
+    report, reference, manifest = deepcopy((original, reference, manifest))
+    revision = 'c10b459fd6ea06a49c2cea5c58bae0c08e54cdfd'
+    loader = report['capsule_identity']['loader_source']['loader']
+    names = set(loader['file_sha256']) - {'werewolf/artifact_io/strict_json.py'}
+    sources = {n: subprocess.check_output(['git', '-C', str(ROOT), 'show', f'{revision}:{n}'])
+               for n in names | set(service_source()['sha256'])}
+    loader['file_sha256'] = {n: sha256_bytes(sources[n]) for n in names}
+    loader['implementation_digest'] = digest(loader['file_sha256'])
+    assert len(names) == 22
+    assert loader['implementation_digest'] == 'bd80bdbe10dcd005b708018f910835b59350e71be2707ffbb68651b250a37fd2'
+    snapshot = publish_artifact(tmp_path/'source', manifest_fields={'artifact_type': VERSION, 'schema_version': VERSION},
+        files={'snapshot.json': canonical_json_bytes({'base_head': revision,
+            'inventory': {n: {'sha256': sha256_bytes(raw)} for n, raw in sources.items()}}),
+            **{f'sources/{n}': raw for n, raw in sources.items()}})
+    historical = republish(artifact, tmp_path/'capsule', spec_change=lambda spec: spec.update(loader_source=loader))
+    reference['capsule_digest'] = report['capsule_identity']['capsule_digest'] = historical.manifest_digest
+    report.update(base_head=revision, source_snapshot_digest=snapshot.manifest_digest)
+    manifest.update(capsule_digest=historical.manifest_digest, source_commit=revision,
+                    source_snapshot_digest=snapshot.manifest_digest)
+    qualification = publish_artifact(tmp_path/'qualification', manifest_fields=manifest, files={
+        'report.json': canonical_json_bytes(report), 'reference.json': canonical_json_bytes(reference)})
+    args = (historical.path, historical.manifest_digest, qualification.path, qualification.manifest_digest, snapshot.path)
+    assert _qualified_capsule(*args, execution_root=snapshot.path/'sources') == report
+    with pytest.raises(ValueError, match='qualified loader/service core changed'):
+        _qualified_capsule(*args)

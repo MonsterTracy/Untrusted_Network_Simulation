@@ -178,3 +178,22 @@ PYTHONDONTWRITEBYTECODE=1 /data/yuxiao/envs/untrusted-network-simulation/bin/pyt
 固定历史 ToM/DEV 与历史 RNG 来源限制保留；CAL/TEST 仍是 PROPOSED、不能执行。
 
 **可开始 D4c-2b-2 的人工驻留服务与有界客户端开发；尚不具备真实 ToM 上线或 CAL/TEST 冻结条件。**
+
+## Mainline Reader 和 Loader 身份升级
+
+上面的 22 文件清单、原 `forward` AST 对照及验收结论描述 D4c-2b-1 历史实现。当前静态回归从 `_ObserverConditionedBackbone` 取得 `BackboneToM` 实际继承的 `forward`，验证 Temporal 转发及固定 256 维嵌入，再比较完整 AST。原 CPU 数值对照继续适用。
+
+历史外部 Reader Audit 仍绑定原九个文件及各自字节。编译器按审核次序验证 `canonical.py` 的两段迁移，保留 `pre.py` 和 `structured_history.py` 的原批准映射。
+
+| 原始 SHA-256 | 目标 SHA-256 | 变更 |
+| --- | --- | --- |
+| `5063a6f47906fa7beb3183abc8d85faaa277d42173402e472d05d879b9a0f3f6` | `a1ac5a7a755f93d832be6df1d11d3c25e9073b6d6d48606a13676c900245ecd8` | 提取共享 SHA-256 文本校验，见 `9168329` 和 `c10b459` |
+| `a1ac5a7a755f93d832be6df1d11d3c25e9073b6d6d48606a13676c900245ecd8` | `34b4ff04764b6e8b0c33019a239fcb9d44681653fc12babea304d4debb225b24` | 提取共享严格 JSON 解析，见 `07c03bc`，三版 Canonical 解析回归覆盖相同拒绝行为 |
+
+新增依赖 `werewolf/artifact_io/strict_json.py` 独立于九文件外部审计。编译器核对其 SHA-256 `85d050ec517c27e127612bc1e1df37ed28e71298eb0a1aba0f15ac604944b25a`，并在 Manifest 的 `compiler.additional_reader_sources_sha256` 记录路径和摘要。`compiler.reader_sources_sha256` 保留九文件口径。
+
+当前 Final-ToM Capsule 继续使用 v1 格式。新编译产物的 `inference.json.loader_source` 和 `compiler.source.loader` 绑定同一份 23 文件清单及实现摘要。Loader 检查每个登记模块的导入路径、文件字节和无符号链接约束。独立进程测试要求实际导入闭包精确等于清单。Capsule、Client 资格校验和驻留服务继续执行精确身份匹配。`source_observation()` 逐文件比较当前字节对应的 Git blob 与 HEAD，对未提交的 Loader 字节如实报告不一致。
+
+历史 Capsule `001ca7cc…` 和 `2f4f3d3e…` 保留各自的 22 文件 Loader 摘要和旧来源。历史复现使用各自匹配的冻结源码。Report-Event 继续通过已封存的 Source Snapshot 传递旧 Loader 身份并在该快照中执行。新 Mainline Loader 与旧 Capsule、旧资格及旧服务信任摘要均不可混用。身份升级本身不授予新资格。
+
+Epoch 35 保留独立 Capsule schema、冻结 Checkpoint 和模型摘要。其 `inference.json` 不绑定 Final-ToM 的 Loader 清单。Epoch 35 运行时通过共享 `source_observation()` 记录当前 23 文件身份。已有 Epoch 35 Capsule 的 Manifest 无需重写或重编译。

@@ -28,6 +28,8 @@ from werewolf.tom.temporal import TemporalCodeProvider, publish_temporal
 from tests.observer_dtrs.conftest import prefix_for
 from tests.observer_dtrs.test_final_tom_audit import git
 
+STRICT_JSON_READER = 'werewolf/artifact_io/strict_json.py'
+
 
 def contents(root):
     return {str(p.relative_to(root)): (sha256_bytes(p.read_bytes()), p.stat().st_mode)
@@ -45,6 +47,7 @@ def audited_readers(tmp_path, monkeypatch):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(raw)
         hashes[name] = sha256_bytes(raw)
+    (root/STRICT_JSON_READER).write_bytes((capsule.ROOT/STRICT_JSON_READER).read_bytes())
     hashes.update({
         'werewolf/artifact_io/canonical.py': '5063a6f47906fa7beb3183abc8d85faaa277d42173402e472d05d879b9a0f3f6',
         'werewolf/canonical_collection/pre.py': '36c9e0330a6507acea9149af15eb09627720e63ac863af6d19dee48338446812',
@@ -59,14 +62,40 @@ def audited_readers(tmp_path, monkeypatch):
     return root, hashes
 
 
-@pytest.mark.parametrize('already_current', [(), ('canonical',), ('pre',), ('canonical', 'pre')])
+@pytest.mark.parametrize('already_current', [(), ('canonical',), ('pre',), ('canonical', 'pre'),
+                                             ('canonical_intermediate',)])
 def test_compiler_accepts_reviewed_reader_refactor(audited_readers, tmp_path, already_current):
     root, hashes = audited_readers
     paths = {'canonical': 'werewolf/artifact_io/canonical.py', 'pre': 'werewolf/canonical_collection/pre.py'}
     for name in already_current:
-        path = paths[name]
-        hashes[path] = sha256_bytes((root/path).read_bytes())
+        if name == 'canonical_intermediate':
+            hashes[paths['canonical']] = 'a1ac5a7a755f93d832be6df1d11d3c25e9073b6d6d48606a13676c900245ecd8'
+        else:
+            path = paths[name]
+            hashes[path] = sha256_bytes((root/path).read_bytes())
     with pytest.raises(RuntimeError, match='reader gate passed'):
+        compile_capsule(tmp_path/'fit', tmp_path/'output', audit_path=tmp_path/'audit',
+                        expected_audit_raw_sha256='a'*64)
+    assert not (tmp_path/'output').exists()
+
+
+def test_matching_unauthorized_canonical_bytes_cannot_bypass_review(audited_readers, tmp_path):
+    root, hashes = audited_readers
+    name = 'werewolf/artifact_io/canonical.py'
+    path = root/name
+    path.write_bytes(path.read_bytes() + b'\n# unreviewed change\n')
+    hashes[name] = sha256_bytes(path.read_bytes())
+    with pytest.raises(ValueError, match='current canonical reader differs from approved bytes'):
+        compile_capsule(tmp_path/'fit', tmp_path/'output', audit_path=tmp_path/'audit',
+                        expected_audit_raw_sha256='a'*64)
+    assert not (tmp_path/'output').exists()
+
+
+def test_compiler_rejects_modified_additional_reader(audited_readers, tmp_path):
+    root, _ = audited_readers
+    path = root/STRICT_JSON_READER
+    path.write_bytes(path.read_bytes() + b'\n# unreviewed change\n')
+    with pytest.raises(ValueError, match='additional reader bytes differ from approved bytes'):
         compile_capsule(tmp_path/'fit', tmp_path/'output', audit_path=tmp_path/'audit',
                         expected_audit_raw_sha256='a'*64)
     assert not (tmp_path/'output').exists()
@@ -83,13 +112,15 @@ def test_compiler_rejects_unreviewed_reader_bytes(audited_readers, tmp_path, nam
     assert not (tmp_path/'output').exists()
 
 
-@pytest.mark.parametrize('change', ['missing', 'extra', 'wrong_canonical_origin', 'wrong_pre_origin'])
+@pytest.mark.parametrize('change', ['missing', 'extra', 'additional_reader', 'wrong_canonical_origin', 'wrong_pre_origin'])
 def test_compiler_rejects_changed_reader_audit(audited_readers, tmp_path, change):
     _, hashes = audited_readers
     if change == 'missing':
         hashes.pop('werewolf/artifact_io/canonical.py')
     elif change == 'extra':
         hashes['unreviewed.py'] = 'a'*64
+    elif change == 'additional_reader':
+        hashes[STRICT_JSON_READER] = sha256_bytes((capsule.ROOT/STRICT_JSON_READER).read_bytes())
     else:
         name = ('werewolf/artifact_io/canonical.py' if change == 'wrong_canonical_origin'
                 else 'werewolf/canonical_collection/pre.py')
@@ -253,12 +284,43 @@ def test_original_tensor_temporal_and_numeric_equivalence(artificial, phase, dea
 
 
 def test_forward_implementation_is_reviewed_exact_projection():
-    old = ast.parse((capsule.ROOT/'werewolf/tom/backbone_model.py').read_text())
-    new = ast.parse((capsule.ROOT/'werewolf/observer_dtrs/final_tom_graph.py').read_text())
-    def method(tree, name):
-        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == name)
-        return ast.dump(next(n for n in cls.body if getattr(n, 'name', '') == 'forward'), include_attributes=False)
-    assert method(old, 'BackboneToM') == method(new, 'InferenceGraph')
+    backbone_tree = ast.parse((capsule.ROOT/'werewolf/tom/backbone_model.py').read_text())
+    inference_tree = ast.parse((capsule.ROOT/'werewolf/observer_dtrs/final_tom_graph.py').read_text())
+
+    def named_node(body, kind, name):
+        node, = (n for n in body if isinstance(n, kind) and n.name == name)
+        return node
+
+    def matching_call(tree, expression):
+        expected = ast.dump(ast.parse(expression, mode='eval').body)
+        call, = (n for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.dump(n) == expected)
+        return call
+
+    backbone = named_node(backbone_tree.body, ast.ClassDef, 'BackboneToM')
+    parent = named_node(backbone_tree.body, ast.ClassDef, '_ObserverConditionedBackbone')
+    inference = named_node(inference_tree.body, ast.ClassDef, 'InferenceGraph')
+    assert [ast.unparse(base) for base in backbone.bases] == ['_ObserverConditionedBackbone']
+    assert all(getattr(n, 'name', None) not in ('forward', '_temporal_code') for n in backbone.body)
+
+    delegate = named_node(parent.body, ast.FunctionDef, '_temporal_code')
+    expected_delegate = ast.parse('def _temporal_code(self, day_ids, phase_ids):\n'
+                                  '    return self.temporal.code(day_ids, phase_ids)').body[0]
+    assert ast.dump(delegate) == ast.dump(expected_delegate)
+    assert BackboneToM('qwen3', None, study_seed=0, fold=0).observer_embedding.embedding_dim == 256
+
+    original = named_node(parent.body, ast.FunctionDef, 'forward')
+    projected = named_node(inference.body, ast.FunctionDef, 'forward')
+    # 仅将推理图中的两处已审定差异展开为父类的写法，再对照完整 AST。
+    temporal = matching_call(projected, 'self.temporal.code(day_ids, phase_ids)')
+    temporal.func = ast.parse('self._temporal_code', mode='eval').body
+    batch_shape = ast.dump(ast.parse('batch, length = shape').body[0])
+    batch_index, = (i for i, n in enumerate(projected.body) if ast.dump(n) == batch_shape)
+    projected.body.insert(batch_index + 1, ast.parse('width = self.observer_embedding.embedding_dim').body[0])
+    for expression in ('relative.reshape(batch * 7, length, 256)',
+                       'queries.reshape(batch * 7, 1, 256)',
+                       'context.reshape(batch, 7, 256)'):
+        matching_call(projected, expression).args[-1] = ast.Name(id='width', ctx=ast.Load())
+    assert ast.dump(original) == ast.dump(projected)
 
 
 def test_compile_whitelist_and_restricted_payloads_never_open(artificial, tmp_path, monkeypatch):
@@ -278,6 +340,12 @@ def test_compile_whitelist_and_restricted_payloads_never_open(artificial, tmp_pa
     assert a.manifest['compiler']['reader_sources_sha256'] == {
         name: sha256_bytes((capsule.ROOT/name).read_bytes()) for name in capsule_build.REUSED_AUDIT_READERS}
     spec = json.loads((a.path/'inference.json').read_bytes())
+    compiler = a.manifest['compiler']
+    assert STRICT_JSON_READER not in compiler['reader_sources_sha256']
+    assert compiler['additional_reader_sources_sha256'] == {
+        STRICT_JSON_READER: '85d050ec517c27e127612bc1e1df37ed28e71298eb0a1aba0f15ac604944b25a'}
+    assert spec['loader_source'] == compiler['source']['loader']
+    assert spec['loader_source']['file_sha256'][STRICT_JSON_READER] == compiler['additional_reader_sources_sha256'][STRICT_JSON_READER]
     assert len(spec['model_container']['tensors']) == len(artificial['model'].state_dict())
     text = canonical_json_bytes(a.manifest)+canonical_json_bytes(spec)
     for forbidden in (b'SENTINEL', b'artificial-game-', b'primary.json', b'optimizer_scalars', b'role_assignment'):
@@ -315,7 +383,24 @@ print(json.dumps({'status':'PASS_INDEPENDENT_PUBLIC_ONLY','runtime_modules':len(
     result = subprocess.run([sys.executable, '-B', '-c', code, str(a.path), a.manifest_digest, str(prefix)],
                             capture_output=True, text=True, env=env, timeout=60)
     assert result.returncode == 0, result.stdout+result.stderr
-    assert 'PASS_INDEPENDENT_PUBLIC_ONLY' in result.stdout
+    assert json.loads(result.stdout) == {'status': 'PASS_INDEPENDENT_PUBLIC_ONLY', 'runtime_modules': 23}
+
+
+@pytest.mark.parametrize('change', ['legacy_22', 'unregistered_file'])
+def test_loader_rejects_rehashed_inexact_source_inventory(artificial, tmp_path, change):
+    def change_loader(spec):
+        loader = spec['loader_source']
+        sources = loader['file_sha256']
+        if change == 'legacy_22':
+            assert len(sources) == 23
+            sources.pop(STRICT_JSON_READER)
+        else:
+            sources['werewolf/unregistered.py'] = 'a'*64
+        loader['implementation_digest'] = capsule.digest(sources)
+
+    modified = republish(artificial['capsule'], tmp_path/'capsule', spec_change=change_loader)
+    with pytest.raises(ValueError, match='loader source bytes mismatch'):
+        load(modified)
 
 
 @pytest.mark.parametrize('case', ['raw', 'missing', 'extra', 'manifest_pin', 'scope', 'source', 'graph',
@@ -504,9 +589,14 @@ def test_loader_refuses_capsule_alias_and_non_fp32_graph(artificial, tmp_path):
         torch.set_default_dtype(dtype)
 
 
-def test_source_inventory_refuses_wrong_import_origin(tmp_path, monkeypatch):
-    substitute = tmp_path/'substitute.py';substitute.write_text('# not an authorized runtime source\n')
-    monkeypatch.setattr(sys.modules['werewolf.tom.state'], '__file__', str(substitute))
+@pytest.mark.parametrize('alias', [False, True])
+def test_source_inventory_refuses_wrong_import_origin(tmp_path, monkeypatch, alias):
+    substitute = tmp_path/'substitute.py'
+    if alias:
+        substitute.symlink_to(capsule.ROOT/STRICT_JSON_READER)
+    else:
+        substitute.write_text('# not an authorized runtime source\n')
+    monkeypatch.setattr(sys.modules['werewolf.artifact_io.strict_json'], '__file__', str(substitute))
     with pytest.raises(ValueError, match='module origin'):
         capsule.loader_source()
 

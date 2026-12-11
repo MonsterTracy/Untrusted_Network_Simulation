@@ -58,6 +58,9 @@ def test_resident_multiple_requests_exact_Q_source_and_rng(factory, artificial):
     visible = {'prompt': 'fixed artificial prompt', 'votes': [1, 2], 'winner': None, 'events': []}
     before = deepcopy(visible)
     assert owner.start()
+    loader = owner.session['capsule']['loader_source']['loader']
+    assert loader == original.identity['loader_source']['loader'] and len(loader['file_sha256']) == 23
+    assert loader['implementation_digest'] == owner.trust.loader_digest
     pid, epoch, instance = owner.pid, owner.epoch, owner.session['instance']
     for ordinal, (phase, dead) in enumerate((('discussion', ()), ('pk_discussion', ()),
                                            ('discussion', ('player2',)), ('pk_discussion', ('player2', 'player7')))):
@@ -324,12 +327,13 @@ def test_mutated_owner_source_contract_is_rejected_before_spawn(factory):
     assert not owner.start() and owner.state == 'UNHEALTHY' and owner._process is None
 
 
-@pytest.mark.parametrize('field', ['loader_digest', 'capsule_digest'])
-def test_capsule_loader_trust_mismatch(factory, field):
+@pytest.mark.parametrize('field,wrong_digest', [('loader_digest', 'e'*64), ('capsule_digest', 'e'*64),
+    ('loader_digest', 'bd80bdbe10dcd005b708018f910835b59350e71be2707ffbb68651b250a37fd2')])
+def test_capsule_loader_trust_mismatch(factory, field, wrong_digest):
     make, model = factory;i = model.identity
     trust = ServiceTrust(i['capsule_digest'], i['scope'],
                           i['loader_source']['loader']['implementation_digest'], digest(i['runtime']))
-    owner = make(trust_override=replace(trust, **{field: 'e'*64}))
+    owner = make(trust_override=replace(trust, **{field: wrong_digest}))
     assert not owner.start() and owner.state == 'UNHEALTHY' and owner._process.poll() is not None
 
 

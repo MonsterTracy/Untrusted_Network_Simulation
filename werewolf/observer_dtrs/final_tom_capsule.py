@@ -83,6 +83,7 @@ def loader_source():
         'werewolf/__init__.py', 'werewolf/observer_dtrs/__init__.py',
         'werewolf/observer_dtrs/final_tom_capsule.py', 'werewolf/observer_dtrs/final_tom_graph.py',
         'werewolf/artifact_io/__init__.py', 'werewolf/artifact_io/canonical.py',
+        'werewolf/artifact_io/strict_json.py',
         'werewolf/artifact_io/tensor_state.py', 'werewolf/structured_history.py',
         'werewolf/tom/__init__.py', 'werewolf/tom/final_capacity.py',
         'werewolf/tom/temporal.py', 'werewolf/tom/state.py',
@@ -94,8 +95,8 @@ def loader_source():
         module_name = n.removesuffix('.py').replace('/', '.').removesuffix('.__init__')
         module = sys.modules.get(module_name)
         expected = ROOT / n
-        require(module is not None and Path(module.__file__).resolve(strict=True) == expected
-                and not expected.is_symlink(), 'runtime module origin mismatch')
+        require(module is not None and Path(module.__file__) == expected
+                and expected.resolve(strict=True) == expected, 'runtime module origin mismatch')
         hashes[n] = sha256_bytes(expected.read_bytes())
     return {'file_sha256': hashes, 'implementation_digest': digest(hashes)}
 

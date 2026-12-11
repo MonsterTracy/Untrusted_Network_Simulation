@@ -28,6 +28,7 @@ setup(
             "transformers>=4.47.1",
         ],
         "dev": [
+            "httpx>=0.28,<1",
             "pytest",
         ],
         "mapper": [

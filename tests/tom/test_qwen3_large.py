@@ -72,10 +72,13 @@ def test_epoch35_capsule_uses_native_weights_and_extends_temporal(model, tmp_pat
     from werewolf import artifact_io
     from werewolf.artifact_io.tensor_state import encode_tensor_container
     from werewolf.observer_dtrs import epoch35_capsule as capsule
+    from werewolf.observer_dtrs.final_tom_capsule import source_observation
     from werewolf.tom import makto
     from werewolf.tom.dataset import tensorize_public_pre
     from werewolf.tom.state import model_tensor_values
 
+    assert capsule.CHECKPOINT_DIGEST == '6229037415e6aec74f3e615f3f4838f269a6ff1634b6bd9e83dbd291b9ef1609'
+    assert capsule.MODEL_SHA256 == '28409af7d7584f85aef6f78ae0d1765908e56ad35562dc1137745e0b38abaa6a'
     parent = capsule.TRAINING_TEMPORAL_PARENT
     training = publish_temporal(tmp_path / "training", 5, parent)
     temporal = TemporalCodeProvider.explicit(training.path, parent)
@@ -90,7 +93,15 @@ def test_epoch35_capsule_uses_native_weights_and_extends_temporal(model, tmp_pat
     monkeypatch.setattr(makto, "_open_epoch35_checkpoint", lambda path: checkpoint)
     monkeypatch.setattr(artifact_io, "read_artifact_file", lambda envelope, name: payload)
     artifact = capsule.compile_epoch35_capsule("checkpoint", training.path, tmp_path / "capsule")
+    manifest_before = (artifact.path / 'manifest.json').read_bytes()
     predictor = capsule.Epoch35CapsulePredictor(artifact.path, expected_manifest_digest=artifact.manifest_digest)
+    assert artifact.manifest['schema_version'] == capsule.TYPE
+    assert predictor.identity['checkpoint_digest'] == capsule.CHECKPOINT_DIGEST
+    assert predictor.identity['model_sha256'] == artifact_io.sha256_bytes(payload)
+    source = predictor.identity['loader_source']
+    assert source == source_observation()
+    assert len(source['loader']['file_sha256']) == 23
+    assert 'werewolf/artifact_io/strict_json.py' in source['loader']['file_sha256']
     extended = predictor._model.temporal
     assert extended.day.shape == (257, 128)
     assert temporal.day.tobytes() == extended.day[:6].tobytes()
@@ -103,6 +114,7 @@ def test_epoch35_capsule_uses_native_weights_and_extends_temporal(model, tmp_pat
         expected = model(**{name: a.unsqueeze(0) for name, a in tensors.kwargs().items()})[0].exp()
     actual = torch.tensor(predictor.predict(pre).probabilities)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert (artifact.path / 'manifest.json').read_bytes() == manifest_before
 
 
 def test_large_temporal_zero_extension_preserves_original_code(model, example):
