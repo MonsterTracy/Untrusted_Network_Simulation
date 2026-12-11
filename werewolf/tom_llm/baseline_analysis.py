@@ -3,7 +3,7 @@
 from collections import Counter
 from pathlib import Path
 
-from werewolf.artifact_io import canonical_json_bytes, open_artifact_envelope, publish_artifact
+from werewolf.artifact_io import canonical_json_bytes, open_artifact_envelope, publish_artifact, verify_artifact
 from werewolf.tom.final_evaluation import primary_prediction_rows
 from werewolf.tom_llm.common import digest, require, require_digest
 from werewolf.tom_llm.evaluation import (
@@ -24,7 +24,7 @@ from werewolf.tom_llm.prompt import CONDITIONS, DISTRIBUTION_PROTOCOL, SET_PROTO
 from werewolf.tom_llm.provider_semantics import DEEPSEEK_RESPONSES, CloudSpec, DeepSeekResponsesSpec
 from werewolf.tom_llm.reference import TEST_PARENT_ANALYSIS, open_development_reference, open_test_public_reference
 from werewolf.tom_llm.selection import open_selection
-from werewolf.tom_llm.task import ORIGINAL_SET_REPORT, SET_REPORT_METHODS, public_tasks
+from werewolf.tom_llm.task import ORIGINAL_SET_REPORT, SET_REPORT_METHODS, THINKING_PAIRS, public_tasks
 
 PRIMARY_COUNTS = (1456, 1063)
 LOCAL_CONTRASTS = (("raw-thinking", "raw-non-thinking"), ("structured-non-thinking", "raw-non-thinking"))
@@ -34,6 +34,8 @@ SET_TEST_ANALYSIS = "01bd3e8af662c7b5964f9cecc9bd0348f9b67ce16727a5b19d605495be8
 DISTRIBUTION_TEST_ROOT = SET_TEST_ROOT.with_name("distribution-based-independent-test")
 DISTRIBUTION_TEST_ANALYSIS = "46bc65ed179514537794cd4cd31b17ddf4c77383367d8be33c24317c2ac97dc3"
 DEEPSEEK_ANALYSIS = "deepseek_flash_responses_independent_test"
+THINKING_ANALYSIS = "local_thinking_independent_test"
+JOINT_THINKING_ANALYSIS = "tom_baseline_thinking_joint_independent_test"
 HISTORICAL_SET_SEALS = {
     "raw-non-thinking": "fe42563a6bfc1447be4970b751759e56ecad92aa2522c2d2266f35905acf4a5e",
     "qwen3-raw": "bd7f10742f6a90113a4b5eff3f49c56a0ea09da539ff0ffcb83143e1805eb253",
@@ -276,26 +278,50 @@ def analyze_runs(sealed_runs, destination, *, split_path, collection, checkpoint
 
 
 def analyze_deepseek_runs(sealed_runs, destination, *, split_path, collection, reference_path, reference_digest,
-                          expected_runs):
+                          expected_runs, thinking_runs=None, base_analysis=None):
     """复核各自冻结的历史合同，使用同一评价函数独立封存 16 方法报告。"""
+    return _analyze_test_extension(
+        sealed_runs, destination, split_path=split_path, collection=collection, reference_path=reference_path,
+        reference_digest=reference_digest, expected_runs=expected_runs, thinking_runs=thinking_runs,
+        base_analysis=base_analysis)
+
+
+def analyze_thinking_runs(sealed_runs, destination, *, split_path, collection, reference_path, reference_digest,
+                          protocol):
+    """在两份历史分析锚点上增加一个协议的同模型思考开关配对。"""
+    require(protocol in (SET_PROTOCOL, DISTRIBUTION_PROTOCOL), "unsupported Thinking report protocol")
+    return _analyze_test_extension(
+        sealed_runs, destination, split_path=split_path, collection=collection, reference_path=reference_path,
+        reference_digest=reference_digest, thinking_protocol=protocol)
+
+
+def _analyze_test_extension(sealed_runs, destination, *, split_path, collection, reference_path, reference_digest,
+                            expected_runs=None, thinking_protocol=None, thinking_runs=None, base_analysis=None):
     from werewolf.tom_llm.deployment import baseline_root
 
     destination = new_destination(destination)
     baseline_root(destination)
     roots = {safe_path(root): require_digest(seal) for root, seal in sealed_runs.items()}
+    additions = {safe_path(root): (protocol, require_digest(seal))
+                 for root, (protocol, seal) in (thinking_runs or {}).items()}
+    require(bool(additions) == (base_analysis is not None), "Thinking requires a frozen 16-method analysis anchor")
     historical = (
         (SET_TEST_ROOT, SET_PROTOCOL, SET_TEST_ANALYSIS, TEST_EVALUATION_DIGEST, "",
          "9c25b1d71267a00ca2e4d30419706ccdca04246a"),
         (DISTRIBUTION_TEST_ROOT, DISTRIBUTION_PROTOCOL, DISTRIBUTION_TEST_ANALYSIS, DISTRIBUTION_EVALUATION_DIGEST,
          "distribution/", "dbc447d9651099b09a94ac00fd743e3cb34115ff"),
     )
-    require(all(not destination.is_relative_to(path) for path in (*roots, *(h[0] for h in historical))),
-            "DeepSeek report requires an independent destination")
-    require(len(roots) == 2 and {p.name for p in roots} == set(expected_runs) == set(DEEPSEEK_RESPONSES)
-            and all(isinstance(spec, DeepSeekResponsesSpec) and spec.key == name
-                    for name, spec in expected_runs.items()), "two explicit DeepSeek contracts are required")
-    spec_records = [{k: v for k, v in spec.record().items() if k != "run_id"} for spec in expected_runs.values()]
-    require(spec_records[0] == spec_records[1], "DeepSeek comparison requires matching execution conditions")
+    require(all(not destination.is_relative_to(path) for path in (*roots, *additions, *(h[0] for h in historical))),
+            "extension report requires an independent destination")
+    if thinking_protocol is None:
+        require(len(roots) == 2 and {p.name for p in roots} == set(expected_runs) == set(DEEPSEEK_RESPONSES)
+                and all(isinstance(spec, DeepSeekResponsesSpec) and spec.key == name
+                        for name, spec in expected_runs.items()), "two explicit DeepSeek contracts are required")
+        spec_records = [{k: v for k, v in spec.record().items() if k != "run_id"} for spec in expected_runs.values()]
+        require(spec_records[0] == spec_records[1], "DeepSeek comparison requires matching execution conditions")
+    else:
+        require(len(roots) == len(THINKING_PAIRS) and {p.name for p in roots} == set(THINKING_PAIRS),
+                "three explicit Thinking contracts are required")
     source = source_identity()
     require(source["source_inventory_clean"], "formal report requires committed Source")
     split, selection = open_selection(split_path, scope=TEST_SCOPE)
@@ -305,13 +331,14 @@ def analyze_deepseek_runs(sealed_runs, destination, *, split_path, collection, r
     require_test_population(selection, keys)
     selection_digest, public_digest = digest(selection), digest(keys)
     models, protocols, seals, sources, efficiency = {}, {}, {}, {}, {}
+    execution_sources = {}
     anchors, primary_digests = {}, set()
 
     def load(root, protocol, seal_digest, run_source, method, cloud=None):
         run = open_run(root, protocol=protocol)
         record = run.record
         require(record["scope"] == TEST_SCOPE and record["mode"] == "live"
-                and record["selection"] == selection and record["source"] == run_source
+                and record["selection"] == selection
                 and record["run_id"] == root.name, "prediction contract identity differs")
         require(run.spec == cloud if cloud is not None else not isinstance(run.spec, CloudSpec),
                 "prediction provider identity differs")
@@ -319,9 +346,25 @@ def analyze_deepseek_runs(sealed_runs, destination, *, split_path, collection, r
             prefixes, condition=root.name, history="raw" if cloud is not None else None, protocol=protocol)]
         seal, rows = read_predictions(run, seal_digest)
         require(run.tasks == generated and row_keys(rows) == keys, "prediction public task identity differs")
-        models[method], protocols[method], seals[method], sources[method] = rows, protocol, seal.manifest_digest, run_source
         summary = seal.manifest["summary"]
+        replacement = summary.get("replacement")
+        parent_source = record["source"]
+        if replacement is not None:
+            # Seal 回放已核对续跑授权、未知前缀与 Wire；分别验证两段 Git Source。
+            resume_source = replacement["resume_source"]
+            require(isinstance(run.spec, DeepSeekResponsesSpec)
+                    and parent_source == committed_source(parent_source["source_revision"])
+                    and resume_source == committed_source(resume_source["source_revision"]),
+                    "DeepSeek continuation Source differs")
+            execution_sources[method] = {"resume_source": resume_source,
+                                         "authorization_digest": replacement["authorization_digest"]}
+        else:
+            require(parent_source == run_source, "prediction contract identity differs")
+        models[method], protocols[method], seals[method], sources[method] = rows, protocol, seal.manifest_digest, parent_source
         efficiency[method] = _efficiency(rows, summary, cloud=cloud is not None)
+        if "finish_reasons" in summary:
+            efficiency[method].update(finish_reasons=summary["finish_reasons"], execution=record["execution"],
+                                      runtime=record["runtime"])
         if cloud is not None:
             efficiency[method].update({k: summary[k] for k in
                                        ("logical_requests", "physical_attempts", "cost_estimated_requests",
@@ -341,8 +384,54 @@ def analyze_deepseek_runs(sealed_runs, destination, *, split_path, collection, r
         for name in SET_REPORT_METHODS:
             load(path / name, protocol, m["prediction_seals"][name], historical_source, prefix + name)
     require(len(primary_digests) == 1, "historical Analysis Primary populations differ")
-    for path, seal in roots.items():
-        load(path, DEEPSEEK_RESPONSES[path.name], seal, source, path.name, expected_runs[path.name])
+    paired = tuple((f"distribution/{name}", name) for name in SET_REPORT_METHODS)
+    if thinking_protocol is None:
+        for path, seal in roots.items():
+            load(path, DEEPSEEK_RESPONSES[path.name], seal, source, path.name, expected_runs[path.name])
+        paired += (("deepseek-flash-distribution-nt", "deepseek-flash-set-nt"),)
+        schema_version, evaluation, evaluation_digest = (
+            DEEPSEEK_ANALYSIS, DEEPSEEK_EVALUATION_PROTOCOL, DEEPSEEK_EVALUATION_DIGEST)
+        if additions:
+            base_path, base_digest = base_analysis
+            base = verify_artifact(safe_path(base_path), expected_artifact_type="tom_baseline_analysis",
+                                   expected_schema_version=DEEPSEEK_ANALYSIS)
+            expected_base = {"scope": TEST_SCOPE, "mode": "live", "prediction_seals": seals,
+                             "historical_analysis_seals": anchors, "epoch35_seal": reference_digest,
+                             "selection_digest": selection_digest, "public_identity_digest": public_digest,
+                             "evaluation_protocol_digest": DEEPSEEK_EVALUATION_DIGEST}
+            require(base.manifest_digest == require_digest(base_digest)
+                    and all(base.manifest[key] == value for key, value in expected_base.items())
+                    and not destination.is_relative_to(base.path), "16-method Analysis identity differs")
+            primary_digests.add(require_digest(base.manifest["primary_identity_digest"]))
+            require(len(primary_digests) == 1, "16-method Analysis Primary population differs")
+            design = {(path.name, protocol) for path, (protocol, _) in additions.items()}
+            require(len(design) == len(additions) and {name for name, _ in design} <= THINKING_PAIRS.keys()
+                    and design == {(name, protocol) for name, _ in design
+                                   for protocol in (SET_PROTOCOL, DISTRIBUTION_PROTOCOL)},
+                    "Thinking requires paired Set and Distribution Seals per model")
+            matched = []
+            for path, (protocol, seal) in additions.items():
+                prefix = "distribution/" if protocol == DISTRIBUTION_PROTOCOL else ""
+                on, off = prefix + path.name, prefix + THINKING_PAIRS[path.name]
+                load(path, protocol, seal, source, on)
+                matched.append((on, off))
+            paired += tuple(matched)
+            schema_version = JOINT_THINKING_ANALYSIS
+            evaluation = {**evaluation, "study": schema_version,
+                          "methods": [*evaluation["methods"], *(on for on, _ in matched)],
+                          "thinking_pairs": [list(pair) for pair in matched]}
+            evaluation_digest = digest(evaluation)
+    else:
+        prefix = "distribution/" if thinking_protocol == DISTRIBUTION_PROTOCOL else ""
+        within_model = tuple((prefix + on, prefix + off) for on, off in THINKING_PAIRS.items())
+        for path, seal in roots.items():
+            load(path, thinking_protocol, seal, source, prefix + path.name)
+        paired += within_model
+        schema_version = THINKING_ANALYSIS
+        evaluation = {**DISTRIBUTION_EVALUATION_PROTOCOL, "study": schema_version,
+                      "methods": [*DISTRIBUTION_EVALUATION_PROTOCOL["methods"], *(on for on, _ in within_model)],
+                      "thinking_protocol": thinking_protocol, "thinking_pairs": [list(pair) for pair in within_model]}
+        evaluation_digest = digest(evaluation)
 
     reference, _, inputs, coverage = open_test_public_reference(
         split_path, collection, reference_path, selection, public_keys=keys, expected=reference_digest)
@@ -350,23 +439,23 @@ def analyze_deepseek_runs(sealed_runs, destination, *, split_path, collection, r
     primary_digest = digest(population)
     nu_count = sum(row["nu"] for row in population)
     require(primary_digest in primary_digests and nu_count > 0, "Primary or NU population differs")
-    paired = (*((f"distribution/{name}", name) for name in SET_REPORT_METHODS),
-              ("deepseek-flash-distribution-nt", "deepseek-flash-set-nt"))
     contrasts = (*((name, "epoch35") for name in models), *((name, "uniform") for name in (*models, "epoch35")), *paired)
     result = compare(primary, models, selection["game_bundles"], epoch35=True, contrasts=contrasts,
                      protocol=DISTRIBUTION_PROTOCOL, method_protocols=protocols)
-    require(set(result["system"]["cells"]) == set(DEEPSEEK_EVALUATION_PROTOCOL["methods"]),
-            "DeepSeek joint report methods differ")
+    require(set(result["system"]["cells"]) == set(evaluation["methods"]), "joint report methods differ")
     assets = {"historical_analysis_seals": anchors, "prediction_seals": seals,
               "epoch35_seal": reference.manifest_digest}
-    fields = {"artifact_type": "tom_baseline_analysis", "schema_version": DEEPSEEK_ANALYSIS, "scope": TEST_SCOPE,
+    if additions:
+        assets["base_analysis_seal"] = base.manifest_digest
+    fields = {"artifact_type": "tom_baseline_analysis", "schema_version": schema_version, "scope": TEST_SCOPE,
               "mode": "live", **assets, "selection_digest": selection_digest, "public_identity_digest": public_digest,
-              "primary_identity_digest": primary_digest, "evaluation_protocol_digest": DEEPSEEK_EVALUATION_DIGEST}
+              "primary_identity_digest": primary_digest, "evaluation_protocol_digest": evaluation_digest}
     efficiency["epoch35"] = {**reference.manifest.get("timing", {}), "device": reference.manifest["device"]}
     result.update(
         scope=TEST_SCOPE, mode="live", selection=selection, source=source, test_identity=fields,
-        evaluation_protocol=DEEPSEEK_EVALUATION_PROTOCOL, llm_metric_protocols=protocols,
-        prediction_sources=sources, epoch35_source=reference.manifest["source"], efficiency=efficiency, **assets,
+        evaluation_protocol=evaluation, llm_metric_protocols=protocols,
+        prediction_sources=sources, prediction_continuation_sources=execution_sources,
+        epoch35_source=reference.manifest["source"], efficiency=efficiency, **assets,
         supplement=independent_test_diagnostics(primary, models, result["system"], paired_methods=paired),
         coverage={"games": coverage["game_count"], "pre": coverage["pre_count"],
                   "public_requests_per_condition": len(keys), "epoch35_rows": coverage["public_prediction_row_count"],

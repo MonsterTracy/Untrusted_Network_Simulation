@@ -32,4 +32,8 @@ def register(commands):
     p.add_argument("--sealed-run", action="append", required=True, help="为配置声明的每组提供运行名=可信 Seal 摘要")
     p.add_argument("--epoch35", required=True, help="Epoch 35 Development 预测资产路径")
     p.add_argument("--epoch35-digest", required=True, help="可信 Epoch 35 Development Seal 摘要")
+    p.add_argument("--thinking-set-config", help="Thinking Set 正式配置")
+    p.add_argument("--thinking-distribution-config", help="Thinking Distribution 正式配置")
+    p.add_argument("--base-analysis", help="已封存的 16 方法 Analysis")
+    p.add_argument("--base-analysis-digest", help="可信 16 方法 Analysis 摘要")
     p.add_argument("--output", required=True)

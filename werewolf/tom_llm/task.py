@@ -22,6 +22,15 @@ SET_CONDITIONS = ("raw-non-thinking", *RAW_LOCAL_MODELS)
 EXPANSION_RUNS = ("gemma4-raw", "hunyuan7b-raw")
 SET_REPORT_METHODS = ("raw-non-thinking", "qwen3-raw", "mistral-raw", "glm4-raw", *EXPANSION_RUNS)
 ORIGINAL_SET_REPORT = ("raw-non-thinking", "qwen3-raw", "yi-raw", "mistral-raw", "glm4-raw", "ministral-raw")
+THINKING_PAIRS = {
+    "qwen35-raw-thinking": "raw-non-thinking",
+    "qwen3-raw-thinking": "qwen3-raw",
+    "gemma4-raw-thinking": "gemma4-raw",
+}
+REGISTERED_RAW_CONDITIONS = {
+    SET_PROTOCOL: (*SET_CONDITIONS, *THINKING_PAIRS),
+    DISTRIBUTION_PROTOCOL: (*SET_REPORT_METHODS, *THINKING_PAIRS),
+}
 
 
 def public_tasks(prefixes, *, condition, history=None, protocol=None):
@@ -29,11 +38,12 @@ def public_tasks(prefixes, *, condition, history=None, protocol=None):
     if remote_protocol is not None:
         require(protocol == remote_protocol and history == "raw", "DeepSeek condition requires its frozen Raw protocol")
     if history is None:
-        require(condition in CONDITIONS or condition in RAW_LOCAL_MODELS, "unsupported Baseline condition")
+        require(condition in CONDITIONS or condition in RAW_LOCAL_MODELS
+                or condition in REGISTERED_RAW_CONDITIONS.get(protocol, ()), "unsupported Baseline condition")
         history = CONDITIONS[condition][0] if condition in CONDITIONS else "raw"
     registered = protocol in (SET_PROTOCOL, DISTRIBUTION_PROTOCOL)
     if registered:
-        allowed = SET_CONDITIONS if protocol == SET_PROTOCOL else SET_REPORT_METHODS
+        allowed = REGISTERED_RAW_CONDITIONS[protocol]
         require((condition in allowed or remote_protocol == protocol) and history == "raw",
                 "prediction protocol requires a registered Raw condition")
         system = SET_SYSTEM if protocol == SET_PROTOCOL else DISTRIBUTION_SYSTEM
@@ -57,10 +67,9 @@ def validate_task(task, *, cloud_condition=None):
     remote_protocol = DEEPSEEK_RESPONSES.get(cloud_condition)
     require(remote_protocol is None or task.get("protocol") == remote_protocol, "DeepSeek task protocol drift")
     if "protocol" in task:
-        allowed = {SET_PROTOCOL: SET_CONDITIONS, DISTRIBUTION_PROTOCOL: SET_REPORT_METHODS}
         protocol = task["protocol"]
         require(type(protocol) is str and (protocol == remote_protocol
-                or cloud_condition is None and task.get("condition") in allowed.get(protocol, ())),
+                or cloud_condition is None and task.get("condition") in REGISTERED_RAW_CONDITIONS.get(protocol, ())),
                 "invalid public prediction task protocol")
         fields.add("protocol")
     require(set(task) == fields, "invalid public task fields")
@@ -69,7 +78,8 @@ def validate_task(task, *, cloud_condition=None):
     require(all(type(task[k]) is str and task[k] for k in ("game_id", "boundary_id")), "missing task identity")
     observer_seat(task["observer"])
     require(task["condition"] == cloud_condition if cloud_condition is not None
-            else task["condition"] in CONDITIONS or task["condition"] in RAW_LOCAL_MODELS,
+            else task["condition"] in CONDITIONS or task["condition"] in RAW_LOCAL_MODELS
+            or "protocol" in task and task["condition"] in THINKING_PAIRS,
             "unknown Baseline condition")
     payload = task["messages"]
     require(type(payload) is list and len(payload) == 2 and all(

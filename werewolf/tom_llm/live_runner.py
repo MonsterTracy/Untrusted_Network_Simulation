@@ -321,9 +321,20 @@ def prediction_row(raw, task, spec, execution, elapsed, *, receipt=None):
                 and sum(native.values()) <= usage["output_tokens"], "invalid native completion token counts")
         usage.update(native)
     prediction = parse_task_output(None if refusal is not None else content, task, finish_reason=finish_reason)
-    return {**{k: task[k] for k in ROW_FIELDS},
+    result = {**{k: task[k] for k in ROW_FIELDS},
             "task_digest": digest(task), "prediction": prediction, "usage": usage,
             "elapsed_seconds": elapsed, "reply_id": body["id"]}
+    if "reasoning_boundary_ids" in execution:
+        start_id, end_id = execution["reasoning_boundary_ids"]
+        ids = choice.get("token_ids")
+        prompt_ids = body.get("prompt_token_ids")
+        end = ids.index(end_id) if isinstance(ids, list) and end_id in ids else None
+        start = ids.index(start_id) if isinstance(ids, list) and start_id in ids else None
+        suffix = prompt_ids[-7:] if isinstance(prompt_ids, list) else None
+        result.update(finish_reason=finish_reason,
+                      reasoning_present=bool(message.get("reasoning") or message.get("reasoning_content")),
+                      reasoning_boundaries={"start_index": start, "end_index": end, "prompt_suffix_ids": suffix})
+    return result
 
 
 def _journal_path(run):
@@ -336,6 +347,7 @@ class Journal:
     def __init__(self, run):
         self.run = run
         self.cloud = isinstance(run.spec, CloudSpec)
+        self.timed = self.cloud or "reasoning_boundary_ids" in run.record["execution"]
         self.responses = isinstance(run.spec, DeepSeekResponsesSpec)
         self.path = _journal_path(run)
         self.ids = run.record['task_digests']
@@ -372,9 +384,9 @@ class Journal:
         require(len(self.rows)<len(self.ids) and event['task_id']==self.ids[len(self.rows)],
                 'journal task coverage/order drift')
         kind = event['kind'];payload = event['payload']
-        if self.cloud:
+        if self.timed:
             at = payload.get("at_unix_ns")
-            require(type(at) is int and at > 0, "missing cloud event timestamp")
+            require(type(at) is int and at > 0, "missing event timestamp")
             self.last_event_at_ns = at
         if kind=='dispatch':
             replacing = self.current == "replacement_ready"
@@ -382,7 +394,7 @@ class Journal:
                     'unknown/received/completed task cannot be dispatched again')
             if self.run.record["scope"] == API_SMOKE_SCOPE:
                 require(self.attempt == 0, "API Smoke permits one attempt per task")
-            fields = {"wire_digest", "at_unix_ns"} if self.cloud else {"wire_digest"}
+            fields = {"wire_digest", "at_unix_ns"} if self.timed else {"wire_digest"}
             if self.responses:
                 fields.add("request_evidence")
             require(set(payload) == fields, 'dispatch wire identity missing')
@@ -390,8 +402,8 @@ class Journal:
                 limit = self.run.record["budget"]["request_limit"]
                 require(self.attempts - self.outcomes["not_executed"] - self.outcomes["replacement_dispatches"]
                         - replacing < limit, "cloud request limit reached")
-                if self.first_dispatch_at_ns is None:
-                    self.first_dispatch_at_ns = at
+            if self.timed and self.first_dispatch_at_ns is None:
+                self.first_dispatch_at_ns = at
             if self.responses:
                 require(self.attempts < self.run.record["budget"]["physical_attempt_limit"],
                         "physical attempt limit reached")
@@ -464,7 +476,7 @@ class Journal:
                 if replay and self.run.tasks is not None:
                     task = self.run.tasks[len(self.rows)]
                     row = _received_prediction(self.run, task, self.received)
-                    if self.cloud:
+                    if self.timed:
                         row["at_unix_ns"] = at
                     require(payload == row, 'completion differs from durable response')
                 self.reply_ids.add(payload['reply_id'])
@@ -474,7 +486,7 @@ class Journal:
         self.previous = event['event_digest'];self.sequence += 1
 
     def append(self, kind, payload):
-        if self.cloud:
+        if self.timed:
             payload = {**payload, "at_unix_ns": time.time_ns()}
         event = {'sequence':self.sequence,'previous':self.previous,'run_digest':self.run.artifact.manifest_digest,
                  'task_id':self.ids[len(self.rows)],'kind':kind,
@@ -502,11 +514,13 @@ class Journal:
                 "attempts": self.attempts, "transport_outcomes": dict(self.outcomes),
                 "state": self.current, "blocked": self.current in ("dispatched", "unknown", "replacement_stopped"),
                 "elapsed_seconds": sum(r["elapsed_seconds"] for r in self.rows), "output_directory": str(self.run.root)}
-        if self.cloud:
+        if self.timed:
             start, end = self.first_dispatch_at_ns, self.last_event_at_ns
             summary.update(first_dispatch_unix_ns=start, last_event_unix_ns=end,
                            wall_seconds=(end - start) / 1e9 if start is not None and end >= start else None,
                            usage_reported_requests=len(self.rows), known_billed_requests=None)
+        if self.timed and not self.cloud:
+            summary["finish_reasons"] = dict(Counter(row["finish_reason"] for row in self.rows))
         if self.responses:
             costs = [r["provider_response"]["estimated_cost_usd"] for r in self.rows
                      if r["provider_response"]["estimated_cost_usd"] is not None]

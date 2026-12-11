@@ -100,6 +100,10 @@ def profile(spec, *, root, model_directory, environment_prefix, gpu_uuid, cache_
             # 顶层 parser 同时配置 OpenAI 响应和引擎推理逻辑。
             options["reasoning-parser"] = execution["reasoning_parser"]
             options["structured-outputs-config"]["enable_in_reasoning"] = False
+        if execution.get("thinking_token_budget") is not None:
+            options["reasoning-config"] = {"reasoning_start_str": "<think>", "reasoning_end_str": "</think>"}
+        if execution.get("model_runner") == "V1":
+            variables["VLLM_USE_V2_MODEL_RUNNER"] = "0"
     return {'root':str(root),'environment_prefix':str(prefix),'gpu_uuid':gpu_uuid,
             'argv_options':options,'environment':variables,'cache_root':str(base/'runtime-cache'/spec.key),
             'ipc_root':variables['VLLM_RPC_BASE_PATH']}

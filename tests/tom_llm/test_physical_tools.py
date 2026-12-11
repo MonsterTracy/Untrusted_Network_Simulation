@@ -229,6 +229,18 @@ def _runtime_paths(tmp_path,monkeypatch):
         assert options["structured-outputs-config"] == ({"backend": "xgrammar", "enable_in_reasoning": False}
                                                         if thinking else {"backend": "xgrammar"})
         assert options.get("reasoning-parser") == ("qwen3" if thinking else None)
+    for condition, key, length, runner in (
+            ("qwen35-raw-thinking", "qwen35", 8192, None),
+            ("qwen3-raw-thinking", "qwen3", 8192, "0"),
+            ("gemma4-raw-thinking", "gemma4", 10240, None)):
+        spec = ModelSpec(key)
+        bound = dep.profile(spec, root=root, model_directory=model, environment_prefix=prefix,
+                            gpu_uuid="GPU-example", execution=execution_settings(spec, condition))
+        options = bound["argv_options"]
+        assert (options["max-model-len"], options["max-num-seqs"]) == (length, 1)
+        assert bound["environment"].get("VLLM_USE_V2_MODEL_RUNNER") == runner
+        assert options.get("reasoning-config") == (None if key == "gemma4" else
+                                                  {"reasoning_start_str": "<think>", "reasoning_end_str": "</think>"})
     assert not root.exists()
     external = Path('/data/yuxiao/Untrusted_Network_Simulation/tom_sft')
     with pytest.raises(ValueError,match='baseline roots'):

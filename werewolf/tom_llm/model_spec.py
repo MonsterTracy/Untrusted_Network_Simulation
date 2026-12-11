@@ -8,13 +8,16 @@ from werewolf.artifact_io import sha256_bytes
 from werewolf.tom_llm.common import digest, require, strict_json
 from werewolf.tom_llm.prompt import CONDITIONS, SET_PROTOCOL, schema, set_grammar
 from werewolf.tom_llm.provider_semantics import CloudSpec, DeepSeekResponsesSpec
-from werewolf.tom_llm.task import RAW_LOCAL_MODELS, validate_task
+from werewolf.tom_llm.task import RAW_LOCAL_MODELS, THINKING_PAIRS, validate_task
 
 ROOT = Path(__file__).resolve().parents[2]
 REGISTRY = ROOT / 'configs/paper/tom-llm-models-v1.json'
 REGISTRY_SHA256 = "2cacfa555cfc4d49aa8fda2ae780d320d5423bca7f654efd0c9e0759551b63af"
 BASELINE_MODEL = "qwen35"
 LOCAL_MODELS = {**dict.fromkeys(CONDITIONS, BASELINE_MODEL), **RAW_LOCAL_MODELS}
+LOCAL_MODELS.update({on: LOCAL_MODELS[off] for on, off in THINKING_PAIRS.items()})
+# 已在真实回包中验证的模型原生思考边界。
+THINKING_BOUNDARIES = {"qwen35": (248068, 248069), "qwen3": (151667, 151668), "gemma4": (100, 101)}
 
 
 def registry():
@@ -47,8 +50,17 @@ class ModelSpec:
         return digest(self.record())
 
 
-def template_bytes(spec, *, row=None, model_directory=None):
+def template_bytes(spec, *, row=None, model_directory=None, reasoning_parser=None):
     require(type(spec) is ModelSpec, 'explicit ModelSpec required')
+    if spec.key == "qwen3" and reasoning_parser == "qwen3":
+        # 历史模板固定走关闭思考的分支。开启思考时使用同一权重版本的原生模板。
+        path = Path(model_directory) / "tokenizer_config.json"
+        require(path.is_file() and not any(p.is_symlink() for p in (path, *path.parents)),
+                "Qwen3 native tokenizer config missing/symlink")
+        raw = path.read_bytes()
+        require(sha256_bytes(raw) == spec._record["assets"]["tokenizer_config.json"]["sha256"],
+                "Qwen3 native tokenizer config drift")
+        return strict_json(raw)["chat_template"].encode("utf-8")
     source = spec._record["chat_template"]
     if spec.key == BASELINE_MODEL or source.get("model_directory", False):
         p = Path(model_directory) / source["path"]
@@ -75,16 +87,26 @@ def execution_settings(spec, condition):
         require(condition == spec.key, "cloud condition/model mismatch")
         return spec.execution()
     require(LOCAL_MODELS.get(condition) == spec.key, "unknown Baseline condition/model")
-    thinking = condition in CONDITIONS and CONDITIONS[condition][1]
+    formal_thinking = condition in THINKING_PAIRS
+    thinking = formal_thinking or condition in CONDITIONS and CONDITIONS[condition][1]
     row = spec.record()
     kwargs = row["chat_template"]["kwargs"]
-    if spec.key == BASELINE_MODEL:
+    if thinking or spec.key == BASELINE_MODEL:
         kwargs = {**kwargs, "enable_thinking": thinking}
-    return {"context_length": row["context_length"],
+    execution = {"context_length": row["context_length"],
             "decoding": {**row["decoding"], "max_tokens": 2048 if thinking else row["decoding"]["max_tokens"]},
             "chat_template_kwargs": kwargs,
-            "reasoning_parser": "qwen3" if thinking else None, "include_reasoning": thinking,
+            "reasoning_parser": ("gemma4" if spec.key == "gemma4" else "qwen3") if thinking else None,
+            "include_reasoning": thinking,
             "http_timeout_seconds": 120}
+    if formal_thinking:
+        gemma = spec.key == "gemma4"
+        execution["context_length"] = 10240 if gemma else 8192
+        execution["decoding"]["max_tokens"] = 4096 if gemma else 1024
+        execution["thinking_token_budget"] = None if gemma else 512
+        execution["reasoning_boundary_ids"] = list(THINKING_BOUNDARIES[spec.key])
+        execution["model_runner"] = "V1" if spec.key == "qwen3" else "auto"
+    return execution
 
 
 def input_limit(execution):
@@ -105,6 +127,10 @@ def wire(request, spec, execution):
     d = execution["decoding"]
     extra = {"chat_template_kwargs": execution["chat_template_kwargs"],
              "include_reasoning": execution["include_reasoning"], "top_k": d["top_k"], "min_p": d["min_p"]}
+    if "reasoning_boundary_ids" in execution:
+        extra["return_token_ids"] = True
+        if execution["thinking_token_budget"] is not None:
+            extra["thinking_token_budget"] = execution["thinking_token_budget"]
     if row["termination"]["extra_stop_token_ids"]:
         extra["stop_token_ids"] = row["termination"]["extra_stop_token_ids"]
     params = {"model": row["model"], "messages": request["messages"], "temperature": d["temperature"],
@@ -156,7 +182,8 @@ def check_cpu_parity(requests, spec, model_directory, execution):
         from transformers import AutoTokenizer
 
         tokenizer = AutoTokenizer.from_pretrained(model_directory, local_files_only=True, trust_remote_code=False)
-        template = template_bytes(spec, model_directory=model_directory).decode("utf-8")
+        template = template_bytes(spec, model_directory=model_directory,
+                                  reasoning_parser=execution["reasoning_parser"]).decode("utf-8")
         if spec.key != "qwen3":
             require(tokenizer.get_chat_template() == template, "native CPU and serving chat templates differ")
     kwargs = {"add_generation_prompt": True, **execution["chat_template_kwargs"]}

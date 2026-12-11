@@ -46,6 +46,24 @@ def test_config_rejects_old_execution_settings_and_duplicate_keys(make_run, tmp_
         ops.load_config(path)
 
 
+@pytest.mark.parametrize("protocol", [ops.SET_PROTOCOL, ops.DISTRIBUTION_PROTOCOL])
+def test_thinking_test_requires_separate_model_list(protocol, tmp_path):
+    path = tmp_path / "config.json"
+    c = {"output_root": str(tmp_path / "thinking"), "split": "/split", "collection": "/collection",
+         "checkpoint": "/checkpoint", "gpu_uuid": "GPU-test", "model_directory": "/qwen35",
+         "environment_prefix": "/env", "local_model_directories": {"qwen3": "/qwen3", "gemma4": "/gemma4"},
+         "scope": ex.TEST_SCOPE, "protocol": protocol, "report_runs": list(ops.THINKING_PAIRS)}
+    path.write_text(json.dumps(c))
+    assert ops.load_config(path) == c
+    assert ops.run_root(c, "gemma4-raw-thinking") == tmp_path / "thinking" / "gemma4-raw-thinking"
+    with pytest.raises(ValueError, match="separate Independent Test"):
+        ops.run_root(c, "gemma4-raw")
+    for runs in ([*ops.THINKING_PAIRS, "gemma4-raw"], ["qwen35-raw-thinking"]):
+        path.write_text(json.dumps({**c, "report_runs": runs}))
+        with pytest.raises(ValueError, match="separate three-model"):
+            ops.load_config(path)
+
+
 def test_over_budget_preparation_writes_nothing(make_run, tmp_path):
     with pytest.raises(ValueError, match="budget"):
         make_run(count=7681)

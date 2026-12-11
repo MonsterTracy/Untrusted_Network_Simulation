@@ -526,6 +526,7 @@ def test_independent_set_report_requires_six_aligned_seals_before_supervision(
         assert (same_model["wins"], same_model["ties"], same_model["losses"]) == (0, 2, 0)
 
     from tests.tom_llm.test_deepseek_responses import MockResponses, RUN_IDS, responses_spec
+    from werewolf.tom_llm import responses_recovery
 
     monkeypatch.setattr(baseline_analysis, "DISTRIBUTION_TEST_ROOT", destination.parent)
     monkeypatch.setattr(baseline_analysis, "DISTRIBUTION_TEST_ANALYSIS", output.manifest_digest)
@@ -545,11 +546,36 @@ def test_independent_set_report_requires_six_aligned_seals_before_supervision(
 
     specs = {name: responses_spec(name) for name in RUN_IDS}
     flash = {}
+    resume_source = {**flash_source, "source_revision": "c" * 40}
+    prior_sources.update({s["source_revision"]: s for s in (flash_source, resume_source)})
     for name, spec in specs.items():
         run = experiment.prepare_run(tmp_path / "flash" / name, run_id=name, cloud_spec=spec,
-                                     request_limit=len(keys), physical_attempt_limit=len(keys),
+                                     request_limit=len(keys), physical_attempt_limit=len(keys) + 1,
                                      **{**args, "protocol": spec.protocol})
-        flash[run.root] = run_model(run, MockResponses()).manifest_digest
+        class Interrupted(MockResponses):
+            def send(self, wire, request_id):
+                if self.calls:
+                    raise live_runner.OutcomeUnknown("response lost")
+                return super().send(wire, request_id)
+
+        with pytest.raises(live_runner.OutcomeUnknown):
+            run_model(run, Interrupted())
+        from werewolf.tom_llm import multimodel
+
+        monkeypatch.setattr(multimodel, "source_identity", lambda: resume_source)
+        monkeypatch.setattr(live_runner, "source_identity", lambda: resume_source)
+        monkeypatch.setattr(responses_recovery, "check_dispatch_window", lambda _: None)
+        binding = responses_recovery.replacement_binding(live_runner.Journal(run))
+        root = tmp_path / "flash-resumed" / name
+        authority = responses_recovery.prepare_replacement(
+            run.root, root, protocol=spec.protocol,
+            **{key: binding[key] for key in ("unknown_event", "task_id", "wire_digest")},
+            researcher_reference="offline test", dispatch_start="2026-12-11T18:00:00+08:00",
+            dispatch_end="2026-12-14T09:00:00+08:00")
+        continuation = experiment.open_run(root, protocol=spec.protocol)
+        flash[root] = run_model(continuation, MockResponses(), resume=True, before_dispatch=lambda: None,
+                                replacement_digest=authority.manifest_digest).manifest_digest
+    monkeypatch.setattr(live_runner, "source_identity", lambda: flash_source)
 
     historical_paths = (result.path, output.path, *seals, *distributed)
 
@@ -580,6 +606,9 @@ def test_independent_set_report_requires_six_aligned_seals_before_supervision(
     scored = json.loads((combined.path / "analysis.json").read_bytes())
     assert set(scored["system"]["cells"]) == set(joined["system"]["cells"]) | set(RUN_IDS)
     assert len(scored["prediction_seals"]) == 14
+    assert all(scored["prediction_sources"][name] == flash_source
+               and scored["prediction_continuation_sources"][name]["resume_source"] == resume_source
+               for name in RUN_IDS)
     assert scored["coverage"] == joined["coverage"]
     assert scored["historical_analysis_seals"] == {SET_PROTOCOL: result.manifest_digest,
                                                    DISTRIBUTION_PROTOCOL: output.manifest_digest}
@@ -587,6 +616,80 @@ def test_independent_set_report_requires_six_aligned_seals_before_supervision(
     assert len(opened) == 4 and snapshot() == originals
     assert "deepseek-flash-distribution-nt - deepseek-flash-set-nt" in scored["system"]["paired_left_minus_right"]
     assert combined.manifest["primary_identity_digest"] == output.manifest["primary_identity_digest"]
+
+    from werewolf.tom_llm.model_spec import execution_settings, input_limit
+    from werewolf.tom_llm.task import THINKING_PAIRS
+
+    class ThinkingReplies(Replies):
+        def send(self, request, task_id):
+            raw = json.loads(super().send(request, task_id))
+            assert request["extra_body"]["include_reasoning"]
+            assert request["extra_body"]["chat_template_kwargs"]["enable_thinking"] is True
+            assert request["extra_body"]["return_token_ids"] is True
+            raw["choices"][0]["message"]["reasoning"] = "不是应评分的 JSON"
+            if len(self.calls) == 1:
+                raw["usage"]["completion_tokens_details"] = {"reasoning_tokens": 4, "answer_tokens": 6}
+            return json.dumps(raw)
+
+    all_thinking = {}
+    for protocol, historical, method_prefix in ((SET_PROTOCOL, seals, ""),
+                                                 (DISTRIBUTION_PROTOCOL, distributed, "distribution/")):
+        opened.clear()
+        thinking = {}
+        for on, off in THINKING_PAIRS.items():
+            run = experiment.prepare_run(tmp_path / "thinking" / protocol / on, run_id=on,
+                                         runtime=runtime, **{**args, "protocol": protocol})
+            off_root = next(root for root in historical if root.name == off)
+            old_run = experiment.open_run(off_root, protocol=protocol)
+            assert experiment.open_run(run.root, protocol=protocol, check_source=True).tasks == run.tasks
+            assert [{**task, "condition": off} for task in run.tasks] == old_run.tasks
+            assert run.record["model_evidence"] == old_run.record["model_evidence"]
+            active = run.record["execution"]
+            assert input_limit(active) == (6144 if on == "gemma4-raw-thinking" else 7168)
+            assert active["reasoning_parser"] == ("gemma4" if on == "gemma4-raw-thinking" else "qwen3")
+            assert active["thinking_token_budget"] == (None if on == "gemma4-raw-thinking" else 512)
+            disabled = execution_settings(run.spec, off)
+            assert not disabled["include_reasoning"]
+            assert {**active["decoding"], "max_tokens": disabled["decoding"]["max_tokens"]} == disabled["decoding"]
+            reply = ThinkingReplies()
+            seal = run_model(run, reply)
+            _, rows = live_runner.read_predictions(run, seal.manifest_digest)
+            assert all(row["prediction"]["status"].startswith("valid_") for row in rows)
+            assert rows[0]["usage"]["reasoning_tokens_native"] == 4
+            assert "reasoning_tokens_native" not in rows[1]["usage"]
+            assert all(row["reasoning_present"] and row["finish_reason"] == "stop" for row in rows)
+            assert seal.manifest["summary"]["finish_reasons"] == {"stop": len(keys)}
+            thinking[run.root] = seal.manifest_digest
+            all_thinking[run.root] = (protocol, seal.manifest_digest)
+
+        destination = tmp_path / "thinking" / protocol / "analysis"
+        assert not opened
+        with pytest.raises(ValueError, match="three explicit Thinking"):
+            baseline_analysis.analyze_thinking_runs(dict(list(thinking.items())[:-1]), destination,
+                                                    protocol=protocol, **flash_kwargs)
+        assert not opened and not destination.exists()
+        combined_thinking = baseline_analysis.analyze_thinking_runs(
+            thinking, destination, protocol=protocol, **flash_kwargs)
+        report = json.loads((combined_thinking.path / "analysis.json").read_bytes())
+        assert len(opened) == 4 and snapshot() == originals
+        assert report["coverage"] == joined["coverage"]
+        assert len(report["system"]["cells"]) == 17
+        assert report["historical_analysis_seals"] == scored["historical_analysis_seals"]
+        for on, off in THINKING_PAIRS.items():
+            on, off = method_prefix + on, method_prefix + off
+            assert report["efficiency"][on]["reasoning_tokens_native"] == {"sum": 4, "observed_requests": 1}
+            assert f"{on} - {off}" in report["system"]["paired_left_minus_right"]
+            assert report["supplement"]["r3"]["by_epsilon"]["0.0"]["pairs"][off][on]["ties"] == 2
+
+    opened.clear()
+    final = baseline_analysis.analyze_deepseek_runs(
+        flash, tmp_path / "joint-thinking", expected_runs=specs, thinking_runs=all_thinking,
+        base_analysis=(combined.path, combined.manifest_digest), **flash_kwargs)
+    report = json.loads((final.path / "analysis.json").read_bytes())
+    assert len(report["system"]["cells"]) == 22
+    assert report["base_analysis_seal"] == combined.manifest_digest
+    assert all(report["system"]["cells"][name] == cell for name, cell in scored["system"]["cells"].items())
+    assert len(opened) == 4 and snapshot() == originals
 
 
 def test_independent_supplement_ties_jsd_and_position_invariance():

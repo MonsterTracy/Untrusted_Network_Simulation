@@ -276,3 +276,21 @@ def test_set_scope_uses_fixed_public_smoke_and_seal_protocol(make_run, monkeypat
                for body, _ in replies.calls)
     with pytest.raises(ValueError, match="Set requires"):
         make_run(condition="raw-thinking", protocol=SET_PROTOCOL)
+def test_qwen3_thinking_uses_only_the_pinned_native_template(tmp_path, monkeypatch):
+    from hashlib import sha256
+    import json
+
+    from werewolf.tom_llm import model_spec
+
+    spec = model_spec.ModelSpec("qwen3")
+    historical = model_spec.template_bytes(spec)
+    raw = json.dumps({"chat_template": "frozen native template"}).encode()
+    path = tmp_path / "tokenizer_config.json"
+    path.write_bytes(raw)
+    monkeypatch.setitem(spec._record["assets"]["tokenizer_config.json"], "sha256", sha256(raw).hexdigest())
+    assert model_spec.template_bytes(spec, model_directory=tmp_path) == historical
+    assert model_spec.template_bytes(spec, model_directory=tmp_path,
+                                     reasoning_parser="qwen3") == b"frozen native template"
+    path.write_bytes(raw + b" ")
+    with pytest.raises(ValueError, match="native tokenizer config drift"):
+        model_spec.template_bytes(spec, model_directory=tmp_path, reasoning_parser="qwen3")

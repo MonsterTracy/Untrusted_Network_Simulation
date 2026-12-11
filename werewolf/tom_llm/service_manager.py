@@ -213,7 +213,8 @@ class Service:
         options = self.runtime['argv_options']
         configs = [('vllm.yaml', vllm_config_bytes(options))]
         if options.get('tokenizer-mode') != 'mistral':
-            configs.append(('chat_template.jinja', template_bytes(self.spec, model_directory=options['model'])))
+            configs.append(('chat_template.jinja', template_bytes(
+                self.spec, model_directory=options['model'], reasoning_parser=options.get('reasoning-parser'))))
         for name, raw in configs:
             path = safe_path(runtime/name)
             if path.exists():
