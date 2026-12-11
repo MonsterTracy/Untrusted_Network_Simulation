@@ -289,7 +289,8 @@ def formal_fee_guard(journal, limit):
             cost += (_peak_cost(usage["input_tokens"], usage["output_tokens"],
                                 usage.get("cached_input_tokens", 0)) if usage else reserve)
         seen = len(journal.rows)
-        require(cost + reserve <= limit, "DeepSeek Responses fee limit: insufficient peak reserve")
+        unknown = getattr(journal, "outcomes", {}).get("unknown", 0)
+        require(cost + reserve * (1 + unknown) <= limit, "DeepSeek Responses fee limit: insufficient peak reserve")
 
     return before_dispatch
 

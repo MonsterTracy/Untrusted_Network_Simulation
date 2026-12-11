@@ -75,13 +75,166 @@ def make_responses_run(development, tmp_path, monkeypatch):
         protocol: digest([digest(t) for t in public_tasks(prefixes, condition="raw-non-thinking", protocol=protocol)])
         for protocol in (SET_PROTOCOL, DISTRIBUTION_PROTOCOL)})
 
-    def make(name=SET, *, extra_attempts=0):
+    def make(name=SET, *, extra_attempts=0, live=False):
         spec = responses_spec(name)
         return experiment.prepare_run(tmp_path / name, run_id=name, cloud_spec=spec, protocol=spec.protocol,
-                                      scope=experiment.TEST_SCOPE, count_tokens=lambda _: 0, request_limit=len(keys),
+                                      scope=experiment.TEST_SCOPE, count_tokens=None if live else lambda _: 0,
+                                      request_limit=len(keys),
                                       physical_attempt_limit=len(keys) + extra_attempts, **development.kwargs)
 
     return make, prefixes
+
+
+@pytest.fixture(params=RUN_IDS)
+def replacement_case(request, make_responses_run, tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    from werewolf.tom_llm import multimodel, responses_recovery
+
+    prior_source = {"source_revision": "a" * 40, "source_inventory_clean": True}
+    new_source = {**prior_source, "source_revision": "b" * 40}
+    monkeypatch.setattr(experiment, "source_identity", lambda: prior_source)
+    monkeypatch.setattr(live_runner, "source_identity", lambda: new_source)
+    monkeypatch.setattr(multimodel, "source_identity", lambda: new_source)
+    check_window = responses_recovery.check_dispatch_window
+    monkeypatch.setattr(responses_recovery, "check_dispatch_window", lambda authority: check_window(
+        authority, datetime(2026, 12, 12, 12, tzinfo=timezone.utc)))
+    make, _ = make_responses_run
+    original = make(request.param, extra_attempts=3, live=True)
+
+    class Interrupted(MockResponses):
+        def send(self, request, request_id):
+            if len(self.calls) == 2:
+                raise OutcomeUnknown("simulated HTTP 522")
+            return super().send(request, request_id)
+
+    with pytest.raises(OutcomeUnknown, match="unknown"):
+        live_runner.run_model(original, Interrupted())
+    journal = Journal(original)
+    assert len(journal.rows) == 2 and journal.attempts == 3
+    binding = responses_recovery.replacement_binding(journal)
+    place = tmp_path / "continuation" / original.key
+    authority = responses_recovery.prepare_replacement(
+        original.root, place, protocol=original.protocol,
+        **{k: binding[k] for k in ("unknown_event", "task_id", "wire_digest")},
+        researcher_reference="test approval", dispatch_start="2026-12-11T18:00:00+08:00",
+        dispatch_end="2026-12-14T09:00:00+08:00", max_replacements=2)
+    run = experiment.open_run(place, protocol=original.protocol)
+    return SimpleNamespace(original=original, run=run, authority=authority.manifest_digest,
+                           before=journal.path.read_bytes(), rows=journal.rows, binding=binding,
+                           new_source=new_source)
+
+
+def test_set_replacement_preserves_prefix_counts_and_seals(replacement_case):
+    case = replacement_case
+    runner = MockResponses()
+    with pytest.raises(ValueError, match="unknown result"):
+        live_runner.run_model(case.run, runner, resume=True)
+    with pytest.raises(ValueError, match="authority mismatch"):
+        live_runner.run_model(case.run, runner, resume=True, before_dispatch=lambda: None,
+                              replacement_digest="0" * 64)
+    assert not runner.calls and Journal(case.run).path.read_bytes() == case.before
+    with pytest.raises(ValueError, match="insufficient peak reserve"):
+        journal = Journal(case.run)
+        live_runner.run_model(case.run, runner, resume=True, journal=journal, replacement_digest=case.authority,
+                              before_dispatch=api_smoke.formal_fee_guard(journal, Decimal("0.50")))
+    assert not runner.calls and Journal(case.run).path.read_bytes() == case.before
+    journal = Journal(case.run)
+    seal = live_runner.run_model(case.run, runner, resume=True, journal=journal, replacement_digest=case.authority,
+                                 before_dispatch=api_smoke.formal_fee_guard(journal, Decimal("7")))
+    _, rows = live_runner.read_predictions(case.run, seal.manifest_digest)
+    assert rows[:2] == case.rows and [r["task_digest"] for r in rows] == case.run.record["task_digests"]
+    assert Journal(case.original).path.read_bytes() == case.before
+    assert Journal(case.run).path.read_bytes().startswith(case.before)
+    assert runner.calls[0][1] == case.binding["task_id"] + "-2"
+    assert digest(runner.calls[0][0]) == case.binding["wire_digest"]
+    summary = seal.manifest["summary"]
+    assert summary["logical_requests"] == len(rows) and summary["physical_attempts"] == len(rows) + 1
+    assert summary["transport_outcomes"]["replacement_dispatches"] == summary["transport_outcomes"]["unknown"] == 1
+    assert summary["replacement"]["resume_source"] == case.new_source
+
+
+@pytest.mark.parametrize("failure", [OutcomeUnknown, NotExecuted])
+def test_set_replacement_second_attempt_is_terminal(replacement_case, failure):
+    case = replacement_case
+    sent = []
+
+    class Failing:
+        def send(self, request, request_id):
+            sent.append(request_id)
+            raise failure("second attempt failed")
+
+    opts = {"resume": True, "before_dispatch": lambda: None, "replacement_digest": case.authority}
+    with pytest.raises(failure):
+        live_runner.run_model(case.run, Failing(), **opts)
+    assert Journal(case.run).current == "replacement_stopped"
+    with pytest.raises(ValueError, match="unknown result"):
+        live_runner.run_model(case.run, Failing(), **opts)
+    assert sent == [case.binding["task_id"] + "-2"]
+    assert not (case.run.root / "seal").exists()
+
+
+def test_set_replacement_receipt_replays_without_another_dispatch(replacement_case):
+    case = replacement_case
+    sent = MockResponses()
+    opts = {"resume": True, "before_dispatch": lambda: None, "replacement_digest": case.authority}
+
+    def interrupt(_task):
+        raise RuntimeError("stopped after durable receipt")
+
+    with pytest.raises(RuntimeError, match="durable receipt"):
+        live_runner.run_model(case.run, sent, after_received=interrupt, **opts)
+    assert Journal(case.run).current == "received"
+    live_runner.run_model(case.run, sent, **opts)
+    assert [r for _, r in sent.calls].count(case.binding["task_id"] + "-2") == 1
+    assert Journal(case.run).attempts == len(case.run.tasks) + 1
+
+
+def test_replacement_cap_across_distinct_unknown_tasks(replacement_case):
+    case = replacement_case
+    calls = []
+    blocked_tasks = set()
+    mock = MockResponses()
+
+    class Interrupted:
+        def send(self, request, request_id):
+            calls.append(request_id)
+            task, attempt = request_id.rsplit("-", 1)
+            if attempt == "1" and task not in blocked_tasks:
+                blocked_tasks.add(task)
+                raise OutcomeUnknown("new task interrupted")
+            return mock.send(request, request_id)
+
+    def resume():
+        journal = Journal(case.run)
+        return live_runner.run_model(
+            case.run, Interrupted(), resume=True, journal=journal, replacement_digest=case.authority,
+            before_dispatch=api_smoke.formal_fee_guard(journal, Decimal("7")))
+
+    for _ in range(2):
+        with pytest.raises(OutcomeUnknown):
+            resume()
+    j = Journal(case.run)
+    assert [b["completed_count"] for b in j.replacement_bindings] == [2, 3]
+    assert j.outcomes["unknown"] == 3 and j.outcomes["replacement_dispatches"] == 2
+    assert len(j.rows) == 4 and len({b["unknown_event"] for b in j.replacement_bindings}) == 2
+    assert sum(call.endswith("-2") for call in calls) == 2
+    attempted = calls[:]
+    with pytest.raises(ValueError, match="authorization exhausted"):
+        resume()
+    assert calls == attempted
+    assert not (case.run.root / "seal").exists()
+
+
+def test_replacement_requires_enough_physical_attempts_for_suffix(replacement_case):
+    from werewolf.tom_llm.responses_recovery import replacement_binding
+
+    case = replacement_case
+    journal = Journal(case.run)
+    case.run.record["budget"]["physical_attempt_limit"] = len(case.run.tasks)
+    with pytest.raises(ValueError, match="insufficient physical attempts"):
+        replacement_binding(journal)
+    assert journal.path.read_bytes() == case.before
 
 
 @pytest.mark.parametrize("name", RUN_IDS)

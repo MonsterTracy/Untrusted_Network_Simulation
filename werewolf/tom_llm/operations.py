@@ -142,6 +142,9 @@ def execute(c, args):
     require(args.execute_live and sys.platform=='linux','explicit --execute-live on Ubuntu required')
     cloud = cloud_spec(c, args.run_id)
     responses = isinstance(cloud, DeepSeekResponsesSpec)
+    replacement = getattr(args, "replacement_authorization", None)
+    require(replacement is None or responses and args.resume,
+            "replacement authorization requires an explicit DeepSeek Responses resume")
     fee_option = getattr(args, "max_fee_usd", None)
     if responses:
         from werewolf.tom_llm.api_smoke import (
@@ -154,20 +157,30 @@ def execute(c, args):
     else:
         require(fee_option is None, "--max-fee-usd is specific to DeepSeek Responses")
     root = run_root(c, args.run_id)
-    run = configured_run(c, args.run_id, check_source=True)
+    run = configured_run(c, args.run_id, check_source=replacement is None)
     require(run.record["mode"] == "live", "CPU/Mock Run cannot start a real model")
     require(cloud == run.spec if isinstance(run.spec, CloudSpec) else cloud is None,
             "Run provider differs from current configuration")
+    if replacement is not None:
+        from werewolf.tom_llm.multimodel import source_identity
+        from werewolf.tom_llm.responses_recovery import read_authority
+
+        authority = read_authority(run, replacement)
+        require(formal_fee_limit(authority["fee_cap_usd"]) == limit
+                and authority["resume_source"] == source_identity(), "replacement fee cap or Source drift")
     with run_lock(root):
         if (root/'seal').exists():
             seal, _ = read_predictions(run)
             return seal
         journal = Journal(run)
         require(args.resume or journal.sequence==0,'existing journal requires explicit --resume')
-        recover_received(run,journal) if args.resume else None
-        require(not journal.summary()['blocked'],'unknown result; no restart/resend')
+        if args.resume and journal.current == "received":
+            recover_received(run, journal)
+        require(not journal.summary()['blocked'] or replacement is not None and journal.current == "unknown",
+                'unknown result; no restart/resend')
         if len(journal.rows)==run.record['request_count']:
-            return run_model(run,None,resume=True,journal=journal)
+            return run_model(run, None, resume=True, journal=journal, replacement_digest=replacement,
+                             before_dispatch=formal_fee_guard(journal, limit) if replacement else None)
         if cloud is not None:
             from werewolf.tom_llm.multimodel import public_games
             from werewolf.tom_llm.selection import open_selection
@@ -188,7 +201,7 @@ def execute(c, args):
             if responses:
                 transports, _ = _credential_transports(CREDENTIALS, {cloud.key: cloud})
                 return run_model(run, transports[cloud.key], resume=args.resume, journal=journal,
-                                 before_dispatch=formal_fee_guard(journal, limit))
+                                 before_dispatch=formal_fee_guard(journal, limit), replacement_digest=replacement)
             return run_model(run, HttpsTransport(run.spec, credentials=getattr(args, "credentials", None)),
                              resume=args.resume, journal=journal)
         from werewolf.tom_llm.service_manager import Service

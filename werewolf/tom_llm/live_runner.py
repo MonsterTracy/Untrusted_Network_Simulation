@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
 import fcntl
+from hashlib import sha256
 import http.client
 import math
 import os
@@ -352,11 +353,16 @@ class Journal:
         self.previous = '0'*64
         self.first_dispatch_at_ns = None
         self.last_event_at_ns = None
+        self.byte_digest = sha256()
+        self.last_wire_digest = None
+        self.replacement = None
+        self.replacement_bindings = []
         raw = self.path.read_bytes() if self.path.exists() else b''
         require(not raw or raw.endswith(b'\n'),'partial journal tail; stop without automatic repair/resend')
-        for line in raw.splitlines():
+        for line in raw.splitlines(keepends=True):
             event = strict_json(line)
             self._apply(event,replay=True)
+            self.byte_digest.update(line)
 
     def _apply(self, event, *, replay=False):
         fields = {'sequence','previous','run_digest','task_id','kind','attempt','payload','event_digest'}
@@ -371,7 +377,8 @@ class Journal:
             require(type(at) is int and at > 0, "missing cloud event timestamp")
             self.last_event_at_ns = at
         if kind=='dispatch':
-            require(self.current in ('pending','not_executed') and event['attempt']==self.attempt+1,
+            replacing = self.current == "replacement_ready"
+            require(self.current in ('pending','not_executed','replacement_ready') and event['attempt']==self.attempt+1,
                     'unknown/received/completed task cannot be dispatched again')
             if self.run.record["scope"] == API_SMOKE_SCOPE:
                 require(self.attempt == 0, "API Smoke permits one attempt per task")
@@ -381,7 +388,8 @@ class Journal:
             require(set(payload) == fields, 'dispatch wire identity missing')
             if self.cloud:
                 limit = self.run.record["budget"]["request_limit"]
-                require(self.attempts - self.outcomes["not_executed"] < limit, "cloud request limit reached")
+                require(self.attempts - self.outcomes["not_executed"] - self.outcomes["replacement_dispatches"]
+                        - replacing < limit, "cloud request limit reached")
                 if self.first_dispatch_at_ns is None:
                     self.first_dispatch_at_ns = at
             if self.responses:
@@ -395,6 +403,10 @@ class Journal:
                     request = wire(task, self.run.spec, self.run.record["execution"])
                     require(evidence == _responses_request_evidence(task, request, self.run.record["execution"]),
                             "DeepSeek dispatch evidence drift")
+                if replacing:
+                    require(payload["wire_digest"] == self.replacement_bindings[-1]["wire_digest"],
+                            "replacement Wire differs from the original")
+                    self.outcomes["replacement_dispatches"] += 1
                 if self.last_rejection is not None:
                     deadline = _retry_after_ns(self.last_rejection)
                     require(deadline is None or at >= deadline, "Retry-After has not elapsed")
@@ -403,12 +415,30 @@ class Journal:
             if not self.responses and replay and self.run.tasks is not None:
                 require(payload['wire_digest']==digest(wire(self.run.tasks[len(self.rows)],self.run.spec,self.run.record["execution"])),
                         'dispatched wire differs from task/model')
+            self.last_wire_digest = payload["wire_digest"]
             self.current = 'dispatched';self.attempt = event['attempt'];self.attempts += 1
         else:
             require(event['attempt']==self.attempt,'attempt identity drift')
-            if kind in ('not_executed','unknown'):
+            if kind == "replacement_authorized":
+                from werewolf.tom_llm.responses_recovery import read_authority, replacement_binding
+
+                require(self.responses and set(payload) == {"authorization_digest", "binding", "at_unix_ns"},
+                        "invalid replacement authorization event")
+                authority = read_authority(self.run, payload["authorization_digest"])
+                require(payload["binding"] == replacement_binding(self), "replacement journal binding mismatch")
+                if self.replacement is None:
+                    require(authority["binding"] == payload["binding"], "initial replacement journal binding mismatch")
+                    self.replacement = {**authority, "authorization_digest": payload["authorization_digest"]}
+                require(self.replacement["authorization_digest"] == payload["authorization_digest"]
+                        and len(self.replacement_bindings) < authority["max_replacements"],
+                        "replacement authorization changed or exhausted")
+                self.replacement_bindings.append(payload["binding"])
+                self.current = "replacement_ready"
+            elif kind in ('not_executed','unknown'):
                 require(self.current=='dispatched' and type(payload.get('error')) is str,'failure state drift')
                 self.current = kind;self.outcomes[kind] += 1
+                if self.replacement_bindings and event["task_id"] == self.replacement_bindings[-1]["task_id"]:
+                    self.current = "replacement_stopped"
                 if self.run.record["scope"] == API_SMOKE_SCOPE:
                     self.smoke_transport_failure = {k: payload.get(k) for k in
                                                     ("http_status", "body_incomplete", "credential_redacted")}
@@ -462,6 +492,7 @@ class Journal:
             os.fsync(fd)
         finally:
             os.close(fd)
+        self.byte_digest.update(raw)
         if self.sequence==1:
             _fsync_directory(self.path.parent)
 
@@ -469,7 +500,7 @@ class Journal:
         counts = output_counts((r["prediction"] for r in self.rows), protocol=self.run.protocol)
         summary = {"completed_requests": len(self.rows), "request_count": len(self.ids), **counts,
                 "attempts": self.attempts, "transport_outcomes": dict(self.outcomes),
-                "state": self.current, "blocked": self.current in ("dispatched", "unknown"),
+                "state": self.current, "blocked": self.current in ("dispatched", "unknown", "replacement_stopped"),
                 "elapsed_seconds": sum(r["elapsed_seconds"] for r in self.rows), "output_directory": str(self.run.root)}
         if self.cloud:
             start, end = self.first_dispatch_at_ns, self.last_event_at_ns
@@ -485,6 +516,8 @@ class Journal:
                            cost_estimated_requests=len(costs),
                            estimated_cost_usd={tier: str(sum(Decimal(c[tier]) for c in costs))
                                                for tier in costs[0]} if costs else None)
+        if self.replacement:
+            summary["replacement"] = {**self.replacement, "bindings": self.replacement_bindings}
         return summary
 
 
@@ -517,7 +550,7 @@ def recover_received(run, journal):
 
 
 def run_model(run, transport, *, resume=False, journal=None, after_received=None, after_completed=None,
-              before_dispatch=None, api_smoke_live=False):
+              before_dispatch=None, api_smoke_live=False, replacement_digest=None):
     """统一执行；恢复已收到的响应时只重解析，不重新发送。"""
     require(run.tasks is not None,'loaded public tasks required')
     if run.record["scope"] == API_SMOKE_SCOPE:
@@ -526,12 +559,43 @@ def run_model(run, transport, *, resume=False, journal=None, after_received=None
                 "API Smoke real dispatch requires separate authorization")
     journal = journal if journal is not None else Journal(run)
     require(resume or journal.sequence==0,'existing requests require explicit --resume')
+    execution_source = run.record["source"]
+    if replacement_digest is not None:
+        from werewolf.tom_llm.responses_recovery import check_dispatch_window, read_authority, replacement_binding
+
+        require(resume and callable(before_dispatch), "replacement requires explicit resume and a fee/dispatch guard")
+        authority = read_authority(run, replacement_digest)
+        execution_source = authority["resume_source"]
+        require(execution_source == source_identity(), "replacement execution Source changed")
+        fee_guard = before_dispatch
+
+        def before_dispatch():
+            fee_guard()
+            check_dispatch_window(authority)
+
+        require(journal.replacement is None or journal.replacement["authorization_digest"] == replacement_digest,
+                "replacement authorization changed")
+        if journal.current == "unknown":
+            binding = replacement_binding(journal)
+            require(journal.replacement is not None or authority["binding"] == binding,
+                    "initial replacement journal binding mismatch")
+            require(len(journal.replacement_bindings) < authority["max_replacements"],
+                    "replacement authorization exhausted")
+            before_dispatch()
+            journal.append("replacement_authorized", {"authorization_digest": replacement_digest, "binding": binding})
+        require(journal.replacement is not None, "replacement continuation requires a bound unknown attempt")
+    else:
+        require(journal.replacement is None, "replacement continuation requires explicit authorization")
     require(not journal.summary()['blocked'],'unknown result; no automatic resend')
     for task in run.tasks[len(journal.rows):]:
         task_id = run.record['task_digests'][len(journal.rows)]
         if journal.current=='received':
             received = journal.received
         else:
+            if replacement_digest is not None:
+                require(journal.attempts + len(journal.ids) - len(journal.rows)
+                        <= run.record["budget"]["physical_attempt_limit"],
+                        "remaining physical attempts cannot cover continuation")
             request = wire(task,run.spec,run.record['execution'])
             dispatch = {'wire_digest':digest(request)}
             if isinstance(run.spec, DeepSeekResponsesSpec):
@@ -573,7 +637,7 @@ def run_model(run, transport, *, resume=False, journal=None, after_received=None
         if after_completed:
             after_completed(task)
     if run.record['mode']=='live':
-        require(source_identity()==run.record['source'],'Source changed during Run; cannot seal')
+        require(source_identity()==execution_source,'Source changed during Run; cannot seal')
     return seal_run(run,journal)
 
 
